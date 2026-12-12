@@ -148,8 +148,8 @@ func (e *StallError) Unwrap() []error { return []error{ErrDeviceStalled, e.Err} 
 // tolerance plus one buffer.
 //
 // It unwraps to ErrDeviceStalled, so a caller that closes and reopens on a stall
-// handles it unchanged. Reopening with a larger PeriodFrames or Periods is the
-// remedy when the device keeps producing it.
+// handles it unchanged. Reopening with a larger PeriodFrames or Periods than
+// the negotiated values is the remedy when the device keeps producing it.
 type ShortfallError struct {
 	Rate         int
 	Window       time.Duration
@@ -267,8 +267,10 @@ func (e *BadFormatError) Error() string {
 //
 // Some USB devices only reveal at the commit that they cannot deliver a rate they
 // advertised, and then fail here rather than with *BadRateError. If trying other
-// PeriodFrames and Periods does not help, pick a rate from SupportedRatesVerified,
-// which lists the rates that commit at the default geometry.
+// PeriodFrames, Periods and BufferFrames does not help (a set BufferFrames decides
+// the smallest period count, whatever Periods is), pick a rate from
+// SupportedRatesVerified, which lists the rates that commit at the default
+// geometry.
 type GeometryError struct {
 	Rate         int
 	PeriodFrames int

@@ -315,7 +315,8 @@ func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
 // rate, period size, period count and buffer size filled in. Opening the returned
 // Config again gives the same geometry, except that a buffer under 20 ms is raised
 // when the device can do more. Its BufferFrames is a minimum like any other: set
-// it to 0 when reopening with a smaller PeriodFrames or Periods.
+// it to 0 when reopening with a smaller PeriodFrames or Periods. All three are
+// counts, not durations: at another Rate set them again, or to 0 for the defaults.
 func (s *Stream) Negotiated() Config { return s.cfg }
 
 // Start begins capture. Call it once before the first Read.

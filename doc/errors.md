@@ -6,10 +6,10 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()`,
 |---|---|---|
 | Rate not supported | `*BadRateError` (carries the supported range) | pick a supported rate; `SupportedRates` lists them on Linux |
 | Channel count or sample format not supported | `*BadFormatError` (Linux: carries the accepted channel range) | pick another layout |
-| Period geometry refused (Linux) | `*GeometryError` (wraps the driver's errno; `ENOMEM` when the buffer cannot be allocated) | pass other `PeriodFrames`/`Periods`, or another rate or format; on `ENOMEM` a smaller buffer, or retry later; `SupportedRatesVerified` lists the rates that commit at the default geometry |
+| Period geometry refused (Linux) | `*GeometryError` (wraps the driver's errno; `ENOMEM` when the buffer cannot be allocated) | pass other `PeriodFrames`/`Periods`/`BufferFrames` (a set `BufferFrames` decides the smallest count, whatever `Periods` is), or another rate or format; on `ENOMEM` a smaller buffer, or retry later; `SupportedRatesVerified` lists the rates that commit at the default geometry |
 | Non-negative period below 1 ms or buffer below 20 ms requested (Linux) | none: raised before negotiation; the device may still grant less, and `Negotiated` reports the result | read `Negotiated` |
 | Negative `PeriodFrames`, `Periods` or `BufferFrames`, or one of these, `Rate` or `Channels` above 2147483647 (Linux; `Channels` also in `SupportedRates` and `SupportedRatesVerified`) | `*ConfigError` | fix the configuration |
-| `BufferFrames` larger than the device allows (Linux) | none: `Open` uses the largest period count the device takes, and `Negotiated` reports the result | read `Negotiated` |
+| `BufferFrames` larger than the device allows (Linux) | none: `Open` uses the largest period count the device takes, and `Negotiated` reports the result; `*GeometryError` when that buffer cannot be allocated | read `Negotiated` |
 | Device held by another application | `ErrDeviceInUse`, returned at once (on Linux, a busy card that is no longer the unit a stable id resolved to is `ErrDeviceGone`) | retry later with a backoff |
 | Exclusive access disabled for the endpoint (Windows) | `ErrExclusiveNotAllowed` | the user changes the endpoint setting |
 | No ALSA on the host, or a container with neither sound devices nor `/proc/asound` (Linux) | none: `Devices` returns an empty list | nothing, or poll again later |
@@ -27,7 +27,7 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()`,
 | System suspend and resume (Linux) | none: recovered and counted | nothing |
 | Driver stops delivering audio (Linux) | one restart, counted; if it happens again, `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
 | Recovery keeps failing with no audio (Linux) | `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
-| Device delivers fewer frames than its rate, with no overrun (Linux; some small period geometries make the driver's pointer run slow), or stops delivering for longer than the tolerance plus one buffer and goes on without an error | `*ShortfallError` (carries the negotiated geometry; `ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone), checked over a window of at least 2 s and 20 buffers, 10% tolerance plus one buffer | close and reopen, with a larger `PeriodFrames`/`Periods` if it repeats |
+| Device delivers fewer frames than its rate, with no overrun (Linux; some small period geometries make the driver's pointer run slow), or stops delivering for longer than the tolerance plus one buffer and goes on without an error | `*ShortfallError` (carries the negotiated geometry; `ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone), checked over a window of at least 2 s and 20 buffers, 10% tolerance plus one buffer | close and reopen, with a larger `PeriodFrames`/`Periods` than the error carries if it repeats |
 | Device unplugged during capture | `ErrDeviceGone` | close, wait for the device to reappear |
 | `Close` called from another goroutine | `ErrClosed` | stop reading |
 

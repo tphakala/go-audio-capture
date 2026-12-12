@@ -49,9 +49,9 @@ for {
 
 On Linux, `Config.PeriodFrames` and `Config.Periods` default to a 20 ms period and 4 periods. They are targets: a period below 1 ms or a buffer below 20 ms is raised, the device may adjust the result to the nearest values it accepts, and `Negotiated` reports what it granted.
 
-A driver that grants a shorter period than requested also shortens the buffer. Set `Config.BufferFrames` to ask for a smallest buffer instead: 540 ms at 48 kHz is `BufferFrames: 25920`, and a device limited to 20 ms periods then gets 27 of them. The buffer is a target too: when the device allows no more, `Open` succeeds with the largest count it takes, and `Negotiated().BufferFrames` is what was granted. A deeper buffer also lengthens the window `Read` uses to notice a [device that falls short](errors.md#recovery-inside-read-linux).
+A driver that grants a shorter period than requested also shortens the buffer. Set `Config.BufferFrames` to ask for a smallest buffer instead: 540 ms at 48 kHz is `BufferFrames: 25920`, and a device limited to 20 ms periods then gets 27 of them. The buffer is a target too: when the device allows no more, `Open` succeeds with the largest count it takes, and `Negotiated().BufferFrames` is what was granted; a buffer the kernel cannot allocate is a `*GeometryError`. A deeper buffer also lengthens the window `Read` uses to notice a [device that falls short](errors.md#recovery-inside-read-linux).
 
-`Open` with a `Negotiated` config gives the same geometry again, except that a buffer under 20 ms is raised when the device can do more. Its `BufferFrames` is a minimum like any other, so set it to 0 when reopening with a smaller `PeriodFrames` or `Periods`.
+`Open` with a `Negotiated` config gives the same geometry again, except that a buffer under 20 ms is raised when the device can do more. Its `BufferFrames` is a minimum like any other, so set it to 0 when reopening with a smaller `PeriodFrames` or `Periods`. All three are counts, not durations: at another `Rate` set them again, or to 0 for the defaults.
 
 On Windows the endpoint dictates the period and all three fields are ignored.
 
