@@ -87,14 +87,16 @@ func useFixture(t *testing.T, cards []fakeCard) (proc, sys string) {
 }
 
 // setRoots points the package's procRoot and sysRoot at a fixture for the
-// duration of one test, restoring them on cleanup. It mutates package vars, so a
-// test that reaches it (directly or via useFixture) must NOT call t.Parallel:
-// parallel tests would race these globals and see each other's fixtures.
+// duration of one test, restoring them on cleanup. devSndRoot goes to an empty
+// directory, so the host's real sound nodes never decide a test. It mutates
+// package vars, so a test that reaches it (directly or via useFixture) must NOT
+// call t.Parallel: parallel tests would race these globals and see each other's
+// fixtures.
 func setRoots(t *testing.T, proc, sys string) {
 	t.Helper()
-	oldProc, oldSys := procRoot, sysRoot
-	procRoot, sysRoot = proc, sys
-	t.Cleanup(func() { procRoot, sysRoot = oldProc, oldSys })
+	oldProc, oldSys, oldDev := procRoot, sysRoot, devSndRoot
+	procRoot, sysRoot, devSndRoot = proc, sys, t.TempDir()
+	t.Cleanup(func() { procRoot, sysRoot, devSndRoot = oldProc, oldSys, oldDev })
 }
 
 func writeProcTree(t *testing.T, proc string, cards []fakeCard) {

@@ -3,7 +3,9 @@
 package capture
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,12 +15,14 @@ import (
 )
 
 // procRoot and sysRoot are the two kernel filesystems device identity is read
-// from. They are package vars, like openPCM, purely so a test can point
-// enumeration and the post-open identity re-check at fixture trees built under
-// t.TempDir(), including a swap driven exactly in the resolve-to-open window.
+// from, and devSndRoot holds the device nodes, which only alsaAbsent looks at.
+// They are package vars, like openPCM, purely so a test can point enumeration
+// and the post-open identity re-check at fixture trees built under t.TempDir(),
+// including a swap driven exactly in the resolve-to-open window.
 var (
-	procRoot = "/proc/asound"
-	sysRoot  = "/sys"
+	procRoot   = "/proc/asound"
+	sysRoot    = "/sys"
+	devSndRoot = "/dev/snd"
 )
 
 // Devices enumerates capture-capable PCM devices from /proc/asound. A device
@@ -26,6 +30,12 @@ var (
 // cards are skipped. The result is a point-in-time snapshot: there is no
 // appear/disappear event, so a caller that hot-adds devices as hardware is
 // plugged in must poll Devices (or watch /dev/snd) itself.
+//
+// A host with no ALSA at all has no capture devices: the list is empty and the
+// error nil. A host whose /proc/asound is hidden or not built is an error
+// instead, because its cards cannot be listed: Docker masks the directory by
+// default, and a kernel without CONFIG_SND_PROC_FS has none. There, a numeric
+// "hw:card,device" id still opens.
 func Devices() ([]DeviceInfo, error) {
 	return devicesFrom(procRoot, sysRoot)
 }
@@ -43,6 +53,9 @@ var captureNodeRe = regexp.MustCompile(`card(\d+)/pcm(\d+)c/info$`)
 func devicesFrom(procDir, sysDir string) ([]DeviceInfo, error) {
 	cards, err := os.ReadFile(filepath.Join(procDir, "cards"))
 	if err != nil {
+		if alsaAbsent(procDir) {
+			return []DeviceInfo{}, nil
+		}
 		return nil, fmt.Errorf("read %s/cards: %w", procDir, err)
 	}
 	names := parseCards(cards)
@@ -98,6 +111,19 @@ func devicesFrom(procDir, sysDir string) ([]DeviceInfo, error) {
 		return devs[i].Device < devs[j].Device
 	})
 	return devs, nil
+}
+
+// alsaAbsent reports whether the host has no ALSA, so that a missing "cards"
+// file means zero devices. The kernel creates procDir and "cards" together when
+// the snd module loads and keeps them while it is loaded, so a directory without
+// the file is a masked one (Docker mounts an empty tmpfs over it). A capture node
+// in devSndRoot shows that ALSA is there even though its procfs is not.
+func alsaAbsent(procDir string) bool {
+	if _, err := os.Stat(procDir); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	nodes, err := filepath.Glob(filepath.Join(quoteGlobMeta(devSndRoot), "pcmC*D*c"))
+	return err == nil && len(nodes) == 0
 }
 
 // quoteGlobMeta escapes the filepath.Match metacharacters ('*', '?', '[' and the

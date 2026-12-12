@@ -14,6 +14,10 @@ The backend talks to the ALSA PCM character devices under `/dev/snd` via kernel 
 
 A device held by another application fails `Open` at once with `ErrDeviceInUse` instead of waiting for it.
 
+### Containers
+
+Opening a device needs its nodes from `/dev/snd`. `Devices` and the stable ids also need `/proc/asound`, which Docker hides by default even when `/dev/snd` is passed in. `Devices` then returns an error and a stable id fails with `ErrDeviceGone`, while a numeric `hw:card,device` still opens. Running the container with `--security-opt systempaths=unconfined` makes `/proc/asound` visible.
+
 ### Validation
 
 The `snd-aloop` loopback uses the same kernel ioctl path as a physical card. It was tested at 48, 192 and 384 kHz S16 and at 48 kHz S32, verified by FFT: a 60 kHz tone at 384 kHz round-trips with all spectral energy above 24 kHz and zero xruns.

@@ -3,6 +3,8 @@
 package capture
 
 import (
+	"errors"
+	"io/fs"
 	"path/filepath"
 	"testing"
 )
@@ -26,6 +28,61 @@ func TestDevicesFromFixture(t *testing.T) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Errorf("device[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// TestDevicesWithoutProcCards separates a host with no ALSA, which has zero
+// capture devices, from a host whose ALSA procfs is missing or hidden, where an
+// empty list would claim that a present card does not exist.
+func TestDevicesWithoutProcCards(t *testing.T) {
+	tests := []struct {
+		name    string
+		procDir bool     // /proc/asound exists, but holds no "cards"
+		nodes   []string // entries in /dev/snd
+		wantErr bool
+	}{
+		{name: "no ALSA"},
+		{name: "no ALSA procfs, capture node present", nodes: []string{"controlC0", "pcmC0D0c"}, wantErr: true},
+		{name: "no ALSA procfs, playback only", nodes: []string{"controlC0", "pcmC0D0p"}},
+		{name: "proc masked by the container runtime", procDir: true, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proc := absentSysRoot(t)
+			if tt.procDir {
+				proc = t.TempDir()
+			}
+			setRoots(t, proc, absentSysRoot(t))
+			for _, n := range tt.nodes {
+				writeFile(t, filepath.Join(devSndRoot, n), "")
+			}
+
+			devs, err := Devices()
+			if tt.wantErr {
+				if !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("Devices() = %v, %v; want an error wrapping fs.ErrNotExist", devs, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Devices: %v", err)
+			}
+			if devs == nil || len(devs) != 0 {
+				t.Errorf("Devices() = %#v, want an empty, non-nil list", devs)
+			}
+		})
+	}
+}
+
+// TestResolveWithoutALSAIsNotFound checks that a persisted id on a host with no
+// ALSA reads as a device that is not attached, for both id forms.
+func TestResolveWithoutALSAIsNotFound(t *testing.T) {
+	setRoots(t, absentSysRoot(t), absentSysRoot(t))
+	for _, id := range []string{wantSerialID, hwAddrCard1} {
+		_, err := Resolve(id)
+		if _, ok := errors.AsType[*DeviceNotFoundError](err); !ok || !errors.Is(err, ErrDeviceGone) {
+			t.Errorf("Resolve(%q) err = %v, want *DeviceNotFoundError unwrapping to ErrDeviceGone", id, err)
 		}
 	}
 }
