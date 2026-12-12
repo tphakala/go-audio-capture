@@ -1,0 +1,41 @@
+# Failure handling
+
+Every failure is either recovered inside `Read` and counted in `Stream.Xruns()`, or returned as a specific error that tells the caller what to do. Anything `Read` returns as an error leaves the stream unusable: `Close` it, and open a new one when appropriate.
+
+| Condition | Error | What to do |
+|---|---|---|
+| Rate not supported | `*BadRateError` (carries the supported range) | pick a supported rate; `SupportedRates` lists them on Linux |
+| Channel count or sample format not supported | `*BadFormatError` (Linux: carries the accepted channel range) | pick another layout |
+| Period geometry refused (Linux) | `*GeometryError` (wraps the driver's errno) | pass other `PeriodFrames`/`Periods`, or another rate or format; `SupportedRatesVerified` lists the rates that commit at the default geometry |
+| Non-negative period below 1 ms or buffer below 20 ms requested (Linux) | none: raised before negotiation; the device may still grant less, and `Negotiated` reports the result | read `Negotiated` |
+| Negative `PeriodFrames` or `Periods` (Linux) | `*ConfigError` | fix the configuration |
+| Device held by another application | `ErrDeviceInUse`, returned at once (on Linux, a busy card that is no longer the unit a stable id resolved to is `ErrDeviceGone`) | retry later with a backoff |
+| Exclusive access disabled for the endpoint (Windows) | `ErrExclusiveNotAllowed` | the user changes the endpoint setting |
+| Configured device not attached, or the `DeviceInfo` passed to `OpenDevice` no longer names the card it was resolved to (Linux) | `ErrDeviceGone` (`*DeviceNotFoundError`, which unwraps to it, for a stable id on Linux and from `Resolve` on both platforms) | wait for it to reappear (`Resolve` again), then open |
+| `DeviceInfo` passed to `OpenDevice` is empty or inconsistent | `*ConfigError` (empty `ID`), `*BadDeviceError` (on Linux, fields that disagree before the open; a wrong `Card` with a stable `ID` is `ErrDeviceGone` after it; `Card` is not used for a serial-form `ID` without `PortID`) | pass a `DeviceInfo` from `Devices` or `Resolve` |
+| No such control, or no capture volume on the device (Linux; `OpenControls` and `Controls` elsewhere return `ErrCapabilitiesUnsupported`) | `*ControlNotFoundError` (`ErrControlNotFound`) | leave the gain alone, or pick another control |
+| Several controls match the capture volume rule (Linux) | `*AmbiguousControlError` | choose one from `List` and use `Set` |
+| Control read-only, inactive or write-locked by another application (Linux) | `*ControlAccessError` | nothing to set, or retry later if `Locked` |
+| Control value out of range, wrong count, off the step rule, unsupported type, or refused by the driver (Linux) | `*ControlValueError` (nothing written unless the driver refused) | pass a valid value |
+| Card unplugged during `OpenControls` or a control call, or a stable id's card swapped (Linux) | `ErrDeviceGone` | close, wait for the device to reappear |
+| `Controls` used after `Close` (Linux) | `ErrClosed` | stop using it |
+| Two identical units with one serial (Linux) | `*AmbiguousDeviceError` | configure one of the listed ids |
+| Overrun, consumer too slow | none: recovered and counted in `Xruns()` | watch the counter |
+| System suspend and resume (Linux) | none: recovered and counted | nothing |
+| Driver stops delivering audio (Linux) | one restart, counted; if it happens again, `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
+| Recovery keeps failing with no audio (Linux) | `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
+| Device delivers fewer frames than its rate, with no overrun (Linux; some small period geometries make the driver's pointer run slow) | `*ShortfallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone), checked over a window of at least 2 s and 20 buffers, 10% tolerance plus one buffer | close and reopen, with a larger `PeriodFrames`/`Periods` if it repeats |
+| Device unplugged during capture | `ErrDeviceGone` | close, wait for the device to reappear |
+| `Close` called from another goroutine | `ErrClosed` | stop reading |
+
+## Recovery inside Read (Linux)
+
+Overruns, resumes after a system suspend and restarted stalls are recovered without returning to the caller. Recovery is bounded per `Read` call: a repeated stall, or a ninth recoverable failure after 8 recoveries without any frames delivered, returns a `*StallError`, unless a probe at that point finds the device gone, in which case it returns `ErrDeviceGone`.
+
+`Read` also compares the frames it delivers with wall-clock time and returns a `*ShortfallError` when a device delivers markedly fewer frames than its rate implies. Both types match `errors.Is(err, capture.ErrDeviceStalled)`.
+
+A device unplugged while `Read` is parked returns `ErrDeviceGone`.
+
+## Platform gaps
+
+Windows does not detect a stalled driver or a delivery shortfall yet, and a Windows `Read` parked while the endpoint is unplugged is not woken until `Close`.

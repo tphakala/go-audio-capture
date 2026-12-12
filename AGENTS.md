@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Orientation for coding agents and automated reviewers working on this repository. README.md is the user-facing reference (API examples, device id formats, benchmarks); this file is the map for changing and reviewing the code.
+Orientation for coding agents and automated reviewers working on this repository. README.md is the short introduction and `doc/` the user-facing reference (usage, device id formats, failure handling, gain controls, platforms, performance); this file is the map for changing and reviewing the code.
 
 ## What this is
 
@@ -28,7 +28,7 @@ Validated on real hardware so far: 384 kHz AudioMoth (ultrasonic), ZOOM AMS-24, 
 
 ### API stability
 
-The public API is not stable before v1.0.0. Exported types, functions, struct fields and error types may change in any v0.x release when a cleaner design calls for it, and such a change ships as a minor version bump with a note in the release. Prefer the better API over compatibility: do not add deprecated aliases, compatibility shims or wrapper functions to keep an old signature working, and do not bend a design to avoid a breaking change. A changed signature still needs every caller in this repo updated, and a changed error type needs the failure-mode table, README and godoc updated with it.
+The public API is not stable before v1.0.0. Exported types, functions, struct fields and error types may change in any v0.x release when a cleaner design calls for it, and such a change ships as a minor version bump with a note in the release. Prefer the better API over compatibility: do not add deprecated aliases, compatibility shims or wrapper functions to keep an old signature working, and do not bend a design to avoid a breaking change. A changed signature still needs every caller in this repo updated, and a changed error type needs the failure-mode table, `doc/errors.md` and godoc updated with it.
 
 The design rules below are not part of this: they are the library's contract and hold across every release.
 
@@ -86,7 +86,8 @@ Any error returned by `Read` leaves the stream unusable; the caller must `Close`
 ```
 capture.go            Public types: Format, ParseFormat, DeviceInfo, USBInfo, RateSupport, Config
 errors.go             Sentinel errors and typed error structs (shared by all platforms)
-doc.go                Package godoc (keep in sync with README when scope changes)
+doc.go                Package godoc (keep in sync with README and doc/ when scope changes)
+doc/                  User documentation linked from README; detail goes here, README stays short
 
 devices_linux.go      Devices(): parses /proc/asound, builds DeviceInfo (procRoot/sysRoot vars)
 deviceid_linux.go     sysfs-derived stable ids, escaping, Resolve(), OpenDevice's resolveDeviceInfo, post-open re-verification
@@ -183,9 +184,9 @@ Run `task check` before pushing. Linux-only tooling does not compile or lint the
 - Error strings are prefixed `capture:` in the root package, `alsa:` and `wasapi:` in the internal packages. Wrap with `%w`.
 - Comments explain why (kernel or WASAPI behaviour, the failure being avoided), and name the ioctl, struct or COM call involved. Match the existing density.
 - Errno and HRESULT sets that classify errors live in one place each (`alsa.IsDeviceGone`, `alsa.IsRecoverable`, `hresultError.Unwrap`, and `alsa.IsCtlGone` for control fds, where `ENOENT` and `ENXIO` are element errors); extend those rather than adding a second list.
-- Behaviour that exists on one platform only is documented as such ("On Linux ...") in README, godoc and here.
-- Adding a sample format touches: `Format` constants and `ParseFormat`/`String`/`BytesPerSample`/`IsFloat` in `capture.go`, the ALSA format mapping in `internal/alsa`, the WASAPI `SampleFormat` mapping in `internal/wasapi/format.go` (or an explicit `*ConfigError` rejection), `cmd/gac-rec` WAV header handling, tests on each side, and the README "Sample formats" section.
-- Adding a Linux architecture means verifying the layout against `sound/asound.h` in C, adding the GOARCH to the `abi_*.go` build tags and layout test tags, and adding a cross-build to `Taskfile.yml` and CI.
+- Behaviour that exists on one platform only is documented as such ("On Linux ...") in README, `doc/`, godoc and here.
+- Adding a sample format touches: `Format` constants and `ParseFormat`/`String`/`BytesPerSample`/`IsFloat` in `capture.go`, the ALSA format mapping in `internal/alsa`, the WASAPI `SampleFormat` mapping in `internal/wasapi/format.go` (or an explicit `*ConfigError` rejection), `cmd/gac-rec` WAV header handling, tests on each side, and the "Sample formats" section of `doc/usage.md`.
+- Adding a Linux architecture means verifying the layout against `sound/asound.h` in C, adding the GOARCH to the `abi_*.go` build tags and layout test tags, adding a cross-build to `Taskfile.yml` and CI, and updating `doc/platforms.md`.
 - Commits follow Conventional Commits with a scope: `feat(alsa): ...`, `fix(wasapi): ...`, `docs: ...`.
 - Text style: no em or en dashes anywhere (code, comments, docs, commit messages); use commas, colons, parentheses or a plain hyphen.
 

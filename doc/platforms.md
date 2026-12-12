@@ -1,0 +1,68 @@
+# Platforms
+
+| Platform | Architectures | Backend | Status |
+|---|---|---|---|
+| Linux | amd64, arm64, riscv64, loong64, 386, arm | ALSA via kernel ioctl (`/dev/snd`), no libasound | implemented |
+| Windows | amd64, arm64 | WASAPI exclusive mode via hand-rolled COM | implemented |
+| macOS | | CoreAudio/AudioToolbox via purego (still cgo-free) | planned |
+
+Non-goals: playback, mobile platforms, full miniaudio parity, pro-audio latency.
+
+## Linux
+
+The backend talks to the ALSA PCM character devices under `/dev/snd` via kernel ioctls. This is `hw:`-level access only. `plug`, `dsnoop`, `dmix` and `default` are alsa-lib userspace plugins and are not available. That is deliberate: dsnoop's silent resampling is the failure this library exists to avoid, and `sysdefault` fails inside containers.
+
+A device held by another application fails `Open` at once with `ErrDeviceInUse` instead of waiting for it.
+
+### Validation
+
+The `snd-aloop` loopback uses the same kernel ioctl path as a physical card. It was tested at 48, 192 and 384 kHz S16 and at 48 kHz S32, verified by FFT: a 60 kHz tone at 384 kHz round-trips with all spectral energy above 24 kHz and zero xruns.
+
+On real hardware the backend has captured from a 384 kHz AudioMoth, a ZOOM AMS-24 and a Focusrite Scarlett Solo 4th Gen, on amd64 and on arm64 (Raspberry Pi 4), including unplug, busy-device and forced-overrun tests.
+
+### Architectures
+
+| | Architectures | Hardware-validated |
+|---|---|---|
+| LP64 | `amd64`, `arm64`, `riscv64`, `loong64` | `amd64`, `arm64` |
+| ILP32 | `386`, `arm` | both |
+
+All are little-endian and use the generic `asm-generic/ioctl.h` encoding. `riscv64` and `loong64` build on the same C-verified LP64 layout and ioctl numbers as `amd64` and `arm64`.
+
+The kernel's `snd_pcm_uframes_t` is a C `unsigned long`, so struct layouts and the size-encoded ioctl numbers differ between 64-bit and 32-bit builds. Both sets are pinned against `sound/asound.h` (the 32-bit set C-verified with `gcc -m32`) and asserted in the layout tests, with the ILP32 assertions run under `GOARCH=386`.
+
+A 32-bit binary captured from a 384 kHz AudioMoth and a ZOOM AMS-24 through the kernel's 32-bit compat path, negotiating byte-for-byte identically to the 64-bit build.
+
+The control interface's `snd_ctl_elem_value` differs on `arm` (712 bytes against 708 on `386`). That layout is derived from the kernel source and was checked live only through a `GOARCH=arm` binary on an aarch64 kernel, not on an armv7 kernel.
+
+Any other `GOARCH` fails to build rather than silently emitting wrong ioctl numbers:
+
+- big-endian targets, because the `snd_interval` flag bit-packing is little-endian only;
+- the PowerPC and MIPS families, including `ppc64le` and `mips64le`, because they use an architecture-specific ioctl encoding.
+
+## Windows
+
+The backend talks to WASAPI through hand-rolled COM over `golang.org/x/sys/windows`, with no cgo and no third-party COM or audio dependency. It captures in exclusive mode only (`AUDCLNT_SHAREMODE_EXCLUSIVE`), the WASAPI equivalent of ALSA `hw:` access. Shared mode is deliberately unsupported, because the OS mixer resamples to the engine mix rate and converts the sample format. `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` is never used.
+
+`Config.Device` takes an endpoint id from `Devices`, or `""` / `"default"` for the default capture endpoint:
+
+```go
+s, err := capture.Open(capture.Config{
+    Device:   "default",
+    Rate:     48000,
+    Channels: 2,
+    Format:   capture.FormatS16LE,
+})
+```
+
+The errors specific to exclusive mode:
+
+- `*BadRateError`: the exact rate is unsupported. It carries the endpoint's supported range when that can be determined.
+- `*BadFormatError`: the channel count and sample format combination is unsupported. Exclusive endpoints commonly accept only specific layouts, such as stereo S16 but not mono.
+- `ErrExclusiveNotAllowed`: exclusive access is disabled for the endpoint.
+
+Capture is event-driven: `Read` blocks on the audio-ready event and an internal close event, so `Close` unblocks a parked `Read` from another goroutine. `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` and device overruns are counted in `Stream.Xruns()`. Delivered frames are kept equal to the device's own advance (the packet `devicePosition`), so drivers that re-present buffers do not over-deliver and high-rate streams do not silently drop.
+
+### Validation
+
+Tested on a Sound Blaster ZxR (48 kHz) and a Solid State Logic SSL 2 MkII (48 and 192 kHz). Captured duration matches wall-clock time with zero xruns and no gaps, including at 192 kHz. `*BadRateError` and `*BadFormatError` were confirmed on unsupported rates and channel layouts.

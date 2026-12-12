@@ -1,0 +1,106 @@
+# Usage
+
+The API is the same on Linux and Windows; only the device string differs (see [Device ids](device-ids.md)). The full reference is on [pkg.go.dev](https://pkg.go.dev/github.com/tphakala/go-audio-capture).
+
+## Capturing
+
+```go
+devs, err := capture.Devices()
+if err != nil {
+    log.Fatal(err)
+}
+if len(devs) == 0 {
+    log.Fatal("no capture devices found")
+}
+// devs[0].ID: "usb:16d0:06f3:s=0384_2474750763FA81C9:if=0,0", HWAddr: "hw:2,0", ...
+
+s, err := capture.Open(capture.Config{
+    Device:   devs[0].ID, // persist this, not the hw: address
+    Rate:     256000,     // exact; a rate the device cannot do fails, never silently substitutes
+    Channels: 1,
+    Format:   capture.FormatS16LE,
+})
+if err != nil {
+    log.Fatal(err)
+}
+defer s.Close()
+
+if err := s.Start(); err != nil {
+    log.Fatal(err)
+}
+buf := make([]byte, s.Negotiated().PeriodFrames*2) // 1 ch * 2 bytes
+for {
+    frames, err := s.Read(buf) // blocks a period; recovers xruns internally
+    if errors.Is(err, capture.ErrClosed) {
+        break
+    }
+    if err != nil {
+        log.Fatal(err)
+    }
+    _ = frames // buf[:frames*2] is fresh S16LE PCM
+}
+```
+
+`Read` is blocking and single-consumer. `Close` may be called from another goroutine to unblock it. Overruns are recovered internally and counted in `Stream.Xruns()`; [Failure handling](errors.md) lists every error and what to do about it.
+
+`Stream.Negotiated` reports what the hardware agreed to.
+
+## Period size
+
+On Linux, `Config.PeriodFrames` and `Config.Periods` default to a 20 ms period and 4 periods. They are targets: a period below 1 ms or a buffer below 20 ms is raised, the device may adjust the result to the nearest values it accepts, and `Negotiated` reports what it granted.
+
+On Windows the endpoint dictates the period and both fields are ignored.
+
+## Sample formats
+
+| Format | Layout | Bytes per sample | Platforms |
+|---|---|---|---|
+| `FormatS16LE` | signed 16-bit integer | 2 | Linux, Windows |
+| `FormatS32LE` | signed 32-bit integer | 4 | Linux, Windows |
+| `FormatF32LE` | 32-bit IEEE-754 float | 4 | Linux, Windows |
+| `FormatS243LE` | 24-bit integer packed in 3 bytes (ALSA `S24_3LE`) | 3 | Linux |
+| `FormatS24LE` | 24 valid bits in the low 3 bytes of a 4-byte word (ALSA `S24_LE`) | 4 | Linux |
+
+All are little-endian. The requested format is negotiated with the hardware exactly or `Open` fails, and `Read` returns the raw samples. A consumer that needs another width converts them itself.
+
+- Float is accepted only when the hardware itself offers it, which many devices do not.
+- Many USB Audio Class microphones expose only `FormatS243LE`. Many professional USB and PCI interfaces deliver `FormatS24LE`; its padding byte is passed through as the device wrote it.
+- The Windows backend rejects both 24-bit formats with a `*ConfigError`: exclusive WASAPI exposes 24-bit as 24-in-32, and that negotiation is not implemented yet.
+
+## Supported rates (Linux)
+
+`SupportedRates` lists the rates a device accepts for a channel count and format, for example to offer the user a menu:
+
+```go
+rs, err := capture.SupportedRates(devs[0].ID, 1, capture.FormatS16LE)
+// rs.Rates == []int{192000, 256000, 384000}       // discrete, ascending
+// rs.Min, rs.Max == 192000, 384000                // raw HW_REFINE window
+```
+
+It opens the device once, non-blocking, and issues only `HW_REFINE` ioctls, one per candidate rate. It never runs `HW_PARAMS`, `PREPARE` or `START`, so it does not change the device state or disturb a stream another process holds.
+
+Some USB devices advertise a continuous rate window but commit only one rate. `SupportedRatesVerified` runs the same query and then commits each advertised rate with `HW_PARAMS` at the default period size, dropping the ones the device refuses. It costs one commit per rate, so use it for occasional discovery.
+
+Both return:
+
+- `ErrDeviceInUse` when another process holds the device (`ErrDeviceGone` if the busy card is no longer the unit a stable id resolved to);
+- `*BadFormatError` when the hardware cannot do the channel and format combination at any rate. `MinChannels` and `MaxChannels` carry the accepted range as bounds only: a device taking 1, 2 or 8 channels reports 1..8;
+- `ErrDeviceGone` when the device is missing or was removed during the query;
+- `ErrCapabilitiesUnsupported` on platforms other than Linux.
+
+In each case the caller should fall back to a static rate list.
+
+## gac-rec
+
+`cmd/gac-rec` is a small debug recorder used for hardware validation:
+
+```sh
+go run ./cmd/gac-rec -list
+go run ./cmd/gac-rec -d 'usb:16d0:06f3:s=0384_2474750763FA81C9:if=0,0' -r 256000 -c 1 -f s16 -t 10s -o out.wav
+go run ./cmd/gac-rec -d hw:1,0 -r 256000 -c 1 -f s16 -t 10s -o out.wav    # the unstable address still works
+go run ./cmd/gac-rec -d hw:1,0 -r 48000 -c 2 -f s16 -p 1000 -n 3 -t 10s   # request a period geometry (-p frames, -n periods)
+go run ./cmd/gac-rec -d hw:1,0 -c 2 -f s16 -rates                         # SupportedRates and SupportedRatesVerified, with timing
+go run ./cmd/gac-rec -d "default" -r 48000 -c 2 -f s16 -t 10s -o out.wav  # Windows: an endpoint id or "default"
+```
+
+`-controls`, `-set` and `-capture-volume` drive the [gain controls](controls.md) on Linux.
