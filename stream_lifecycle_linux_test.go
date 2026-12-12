@@ -249,15 +249,22 @@ func TestStartEBADFDProbe(t *testing.T) {
 	})
 }
 
-func TestOpenNegotiateEBADFDProbe(t *testing.T) {
-	fp := &fakePCM{negErr: &recoverError{unix.EBADFD}, probeFn: func() error { return unix.ENODEV }}
-	defer swapOpenPCM(fp)()
-	_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
-	if !errors.Is(err, ErrDeviceGone) {
-		t.Errorf("Open = %v, want ErrDeviceGone", err)
-	}
-	if fp.closeCalls != 1 {
-		t.Errorf("Close calls = %d, want 1", fp.closeCalls)
+// TestOpenNegotiateRemovalProbe pins that the errnos a removal can surface with
+// during Negotiate are settled by the probe: EBADFD, and the EIO snd-usb-audio
+// returns while its chip shuts down.
+func TestOpenNegotiateRemovalProbe(t *testing.T) {
+	for _, errno := range []unix.Errno{unix.EBADFD, unix.EIO} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			fp := &fakePCM{negErr: &recoverError{errno}, probeFn: func() error { return unix.ENODEV }}
+			defer swapOpenPCM(fp)()
+			_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
+			if !errors.Is(err, ErrDeviceGone) {
+				t.Errorf("Open = %v, want ErrDeviceGone", err)
+			}
+			if fp.closeCalls != 1 {
+				t.Errorf("Close calls = %d, want 1", fp.closeCalls)
+			}
+		})
 	}
 }
 

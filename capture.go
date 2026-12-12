@@ -192,19 +192,29 @@ type RateSupport struct {
 	Min, Max int
 }
 
-// Config requests a capture configuration. Rate is honored exactly or Open
-// fails with *BadRateError: there is no silent resampling. PeriodFrames and
-// Periods default to a 20 ms period (Rate/50) and 4 periods when left zero on
-// Linux; on Windows (WASAPI exclusive mode) the endpoint dictates the buffer
-// period, so both fields are ignored and Negotiated reports the actual period.
-// On Linux they are targets: the device may adjust them to the nearest values it
-// accepts (some drivers need the period in whole multiples of a block size),
-// Negotiated reports what it granted, and Open fails with *GeometryError when
-// nothing near them works. Before negotiating, Linux raises a period below 1 ms
-// to 1 ms and a buffer below 20 ms to 20 ms by adding periods, because smaller
-// geometries can capture fewer frames than real time without any overrun. The
-// device may still grant less than the raised values, and Negotiated reports
-// what it granted. Negative values are a *ConfigError on Linux.
+// Config requests a capture configuration. Rate is honored exactly or Open fails
+// with *BadRateError: there is no silent resampling. PeriodFrames and Periods
+// default to a 20 ms period (Rate/50) and 4 periods when left zero on Linux; on
+// Windows (WASAPI exclusive mode) the endpoint dictates the buffer period, so
+// PeriodFrames, Periods and BufferFrames are ignored and Negotiated reports the
+// actual values. On Linux they are targets: the device may adjust the period
+// size and count to the nearest values it accepts (some drivers need the period
+// in whole multiples of a block size), Negotiated reports what it granted, and
+// Open fails with *GeometryError when nothing near them works. Before
+// negotiating, Linux raises a period below 1 ms to 1 ms and a buffer below 20 ms
+// to 20 ms by adding periods, because smaller geometries can capture fewer
+// frames than real time without any overrun. The device may still grant less
+// than the raised values, and Negotiated reports what it granted.
+//
+// BufferFrames asks for a buffer of at least that many frames. A driver that
+// grants a shorter period than requested shortens the buffer with it; with
+// BufferFrames set, Open uses as many periods as the granted period size needs to
+// reach it, and never asks for fewer than Periods. It is a target as well: when the
+// device allows no more, Open succeeds with the largest count it takes. The kernel
+// can still fail to allocate the buffer, which is a *GeometryError.
+//
+// On Linux a negative PeriodFrames, Periods or BufferFrames, and any numeric field
+// above 2147483647, is a *ConfigError.
 type Config struct {
 	// Device names the capture device. On Linux it accepts a DeviceInfo.ID in
 	// any of its stable forms ("usb:...", "hw:CARD=name,DEV=0"), which is what a
@@ -218,4 +228,5 @@ type Config struct {
 	Format       Format
 	PeriodFrames int // frames per period; Linux: 0 => Rate/50 (20 ms), raised to at least 1 ms, negative rejected; ignored on Windows
 	Periods      int // periods per buffer; Linux: 0 => 4, raised to reach a 20 ms buffer, negative rejected; ignored on Windows
+	BufferFrames int // smallest buffer wanted in frames; Linux: 0 => PeriodFrames x Periods, raised to at least 20 ms, negative rejected; ignored on Windows
 }

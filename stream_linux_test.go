@@ -93,11 +93,11 @@ type fakePCM struct {
 	probeFn    func() error // result of Probe when set; nil means the device answers
 	probes     int
 
-	gotPeriodFrames, gotPeriods int // the geometry Negotiate was asked for
+	gotPeriodFrames, gotPeriods, gotMinBuffer int // the geometry Negotiate was asked for
 }
 
-func (f *fakePCM) Negotiate(rate, channels int, format uint32, periodFrames, periods int) (alsa.Negotiated, error) {
-	f.gotPeriodFrames, f.gotPeriods = periodFrames, periods
+func (f *fakePCM) Negotiate(rate, channels int, format uint32, periodFrames, periods, minBufferFrames int) (alsa.Negotiated, error) {
+	f.gotPeriodFrames, f.gotPeriods, f.gotMinBuffer = periodFrames, periods, minBufferFrames
 	if f.negErr != nil {
 		return alsa.Negotiated{}, f.negErr
 	}

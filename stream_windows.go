@@ -103,12 +103,14 @@ func openOn(cfg Config, sf wasapi.SampleFormat) (*Stream, error) {
 			Format:       cfg.Format,
 			PeriodFrames: n.PeriodFrames,
 			Periods:      n.Periods,
+			BufferFrames: n.BufferFrames,
 		},
 		frameBytes: cfg.Channels * cfg.Format.BytesPerSample(),
 	}, nil
 }
 
-// Negotiated returns the configuration the endpoint accepted.
+// Negotiated returns the configuration the endpoint accepted, with the actual
+// period and buffer size filled in.
 func (s *Stream) Negotiated() Config { return s.cfg }
 
 // Start begins capture. Call it once before the first Read.

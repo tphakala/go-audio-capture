@@ -104,6 +104,9 @@ func TestShortfallSlowDeviceFlagsWithTypedError(t *testing.T) {
 	if se.Rate != shortfallRate || se.Window != 2*time.Second {
 		t.Errorf("Rate, Window = %d, %v, want %d, 2s", se.Rate, se.Window, shortfallRate)
 	}
+	if se.PeriodFrames != 960 || se.Periods != 4 || se.BufferFrames != 3840 {
+		t.Errorf("geometry = %d x %d, buffer %d, want the negotiated 960 x 4, 3840", se.PeriodFrames, se.Periods, se.BufferFrames)
+	}
 	if se.Expected <= se.Delivered || se.Delivered <= 0 {
 		t.Errorf("Expected %d, Delivered %d: want 0 < Delivered < Expected", se.Expected, se.Delivered)
 	}

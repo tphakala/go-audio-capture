@@ -214,22 +214,24 @@ func TestVerifyRateOutsideWindow(t *testing.T) {
 }
 
 func TestVerifyRatePropagatesRealError(t *testing.T) {
-	// A non-EINVAL commit error (the device vanished mid-probe) surfaces rather
-	// than being read as "unsupported".
-	sentinel := unix.ENODEV
-	fake := func(_ int, req uintptr, arg unsafe.Pointer) error {
-		switch req {
-		case iocHwRefine:
-			return narrowDevice(arg, 48000, 384000)
-		case iocHwParams:
-			return sentinel
-		default:
-			return nil
+	// A non-EINVAL commit error surfaces rather than being read as "unsupported":
+	// the device vanished mid-probe (ENODEV), or an allocation failed (ENOMEM),
+	// which says nothing about the rate.
+	for _, errno := range []unix.Errno{unix.ENODEV, unix.ENOMEM} {
+		fake := func(_ int, req uintptr, arg unsafe.Pointer) error {
+			switch req {
+			case iocHwRefine:
+				return narrowDevice(arg, 48000, 384000)
+			case iocHwParams:
+				return errno
+			default:
+				return nil
+			}
 		}
-	}
-	p := newPCM(-1, fake)
-	if _, err := p.VerifyRate(1, FormatS32LE, 48000); !errors.Is(err, sentinel) {
-		t.Fatalf("VerifyRate err = %v, want ENODEV", err)
+		p := newPCM(-1, fake)
+		if _, err := p.VerifyRate(1, FormatS32LE, 48000); !errors.Is(err, errno) {
+			t.Errorf("VerifyRate err = %v, want %v", err, errno)
+		}
 	}
 }
 

@@ -243,28 +243,28 @@ func TestSupportedRatesSurfacesProbeError(t *testing.T) {
 		t.Errorf("Close called %d times, want 1 even on probe error", fake.closeCalls)
 	}
 	if fake.probes != 0 {
-		t.Errorf("probes = %d, want 0 (only EBADFD is probed)", fake.probes)
+		t.Errorf("probes = %d, want 0 (only EBADFD and EIO are probed)", fake.probes)
 	}
 }
 
-// TestSupportedRatesEBADFDIsProbed pins that an EBADFD from any post-open
-// ioctl of a capability query is classified by one PVERSION probe, run before
-// the query's deferred Close (a probe on a closed PCM fails with EBADF and
+// TestSupportedRatesRemovalErrnoIsProbed pins that an EBADFD or EIO from any
+// post-open ioctl of a capability query is classified by one PVERSION probe, run
+// before the query's deferred Close (a probe on a closed PCM fails with EBADF and
 // would read as a present device).
-func TestSupportedRatesEBADFDIsProbed(t *testing.T) {
-	ebadfd := &wrappedErrnoError{unix.EBADFD}
+func TestSupportedRatesRemovalErrnoIsProbed(t *testing.T) {
+	query := func() (RateSupport, error) { return SupportedRates("hw:0,0", 1, FormatS32LE) }
+	verified := func() (RateSupport, error) { return SupportedRatesVerified("hw:0,0", 1, FormatS32LE) }
+	refineFails := func(err error) *fakeRatePCM { return &fakeRatePCM{ratesErr: err} }
 	paths := []struct {
 		name string
-		fake func() *fakeRatePCM
+		fake func(err error) *fakeRatePCM
 		call func() (RateSupport, error)
 	}{
-		{"SupportedRates refine", func() *fakeRatePCM { return &fakeRatePCM{ratesErr: ebadfd} },
-			func() (RateSupport, error) { return SupportedRates("hw:0,0", 1, FormatS32LE) }},
-		{"SupportedRatesVerified refine", func() *fakeRatePCM { return &fakeRatePCM{ratesErr: ebadfd} },
-			func() (RateSupport, error) { return SupportedRatesVerified("hw:0,0", 1, FormatS32LE) }},
-		{"SupportedRatesVerified commit", func() *fakeRatePCM {
-			return &fakeRatePCM{rates: []int{48000}, lo: 48000, hi: 48000, verifyErr: ebadfd}
-		}, func() (RateSupport, error) { return SupportedRatesVerified("hw:0,0", 1, FormatS32LE) }},
+		{"SupportedRates refine", refineFails, query},
+		{"SupportedRatesVerified refine", refineFails, verified},
+		{"SupportedRatesVerified commit", func(err error) *fakeRatePCM {
+			return &fakeRatePCM{rates: []int{48000}, lo: 48000, hi: 48000, verifyErr: err}
+		}, verified},
 	}
 	probes := []struct {
 		name     string
@@ -275,27 +275,33 @@ func TestSupportedRatesEBADFDIsProbed(t *testing.T) {
 		{"probe EBADFD", func() error { return unix.EBADFD }, true},
 		{"probe answers", nil, false},
 	}
-	for _, p := range paths {
-		for _, pr := range probes {
-			t.Run(p.name+"/"+pr.name, func(t *testing.T) {
-				fake := p.fake()
-				fake.probeFn = pr.probeFn
-				withOpenRatePCM(t, func(int, int) (ratePCM, error) { return fake, nil })
-				_, err := p.call()
-				if pr.wantGone {
-					if !errors.Is(err, ErrDeviceGone) {
-						t.Errorf("err = %v, want ErrDeviceGone", err)
-					}
-				} else if !errors.Is(err, unix.EBADFD) || errors.Is(err, ErrDeviceGone) {
-					t.Errorf("err = %v, want the original EBADFD, not ErrDeviceGone", err)
-				}
-				if fake.probes != 1 || fake.closeCalls != 1 {
-					t.Errorf("probes = %d, Close calls = %d, want 1 each", fake.probes, fake.closeCalls)
-				}
-				if !slices.Equal(fake.events, []string{"probe", "close"}) {
-					t.Errorf("events = %v, want probe before close", fake.events)
-				}
-			})
+	check := func(t *testing.T, fake *fakeRatePCM, call func() (RateSupport, error), errno unix.Errno, wantGone bool) {
+		t.Helper()
+		withOpenRatePCM(t, func(int, int) (ratePCM, error) { return fake, nil })
+		_, err := call()
+		if wantGone {
+			if !errors.Is(err, ErrDeviceGone) {
+				t.Errorf("err = %v, want ErrDeviceGone", err)
+			}
+		} else if !errors.Is(err, errno) || errors.Is(err, ErrDeviceGone) {
+			t.Errorf("err = %v, want the original %v, not ErrDeviceGone", err, errno)
+		}
+		if fake.probes != 1 || fake.closeCalls != 1 {
+			t.Errorf("probes = %d, Close calls = %d, want 1 each", fake.probes, fake.closeCalls)
+		}
+		if !slices.Equal(fake.events, []string{"probe", "close"}) {
+			t.Errorf("events = %v, want probe before close", fake.events)
+		}
+	}
+	for _, errno := range []unix.Errno{unix.EBADFD, unix.EIO} {
+		for _, p := range paths {
+			for _, pr := range probes {
+				t.Run(unix.ErrnoName(errno)+"/"+p.name+"/"+pr.name, func(t *testing.T) {
+					fake := p.fake(&wrappedErrnoError{errno})
+					fake.probeFn = pr.probeFn
+					check(t, fake, p.call, errno, pr.wantGone)
+				})
+			}
 		}
 	}
 }

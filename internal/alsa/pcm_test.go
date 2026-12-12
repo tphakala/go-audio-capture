@@ -39,7 +39,7 @@ func TestNegotiateRefusesBadRate(t *testing.T) {
 		return nil
 	}
 	p := newPCM(-1, fake)
-	_, err := p.Negotiate(256000, 1, FormatS16LE, 960, 4)
+	_, err := p.Negotiate(256000, 1, FormatS16LE, 960, 4, 0)
 	bre, ok := errors.AsType[*BadRateError](err)
 	if !ok {
 		t.Fatalf("Negotiate(256000) err = %v, want *BadRateError", err)
@@ -63,7 +63,7 @@ func TestNegotiateRefusesBadFormat(t *testing.T) {
 		return nil
 	}
 	p := newPCM(-1, fake)
-	_, err := p.Negotiate(48000, 1, FormatS16LE, 960, 4)
+	_, err := p.Negotiate(48000, 1, FormatS16LE, 960, 4, 0)
 	bfe, ok := errors.AsType[*BadFormatError](err)
 	if !ok {
 		t.Fatalf("Negotiate with refine EINVAL err = %v, want *BadFormatError", err)
@@ -86,7 +86,7 @@ func TestNegotiateRefinePassesThroughDeviceGone(t *testing.T) {
 				return nil
 			}
 			p := newPCM(-1, fake)
-			_, err := p.Negotiate(48000, 1, FormatS16LE, 960, 4)
+			_, err := p.Negotiate(48000, 1, FormatS16LE, 960, 4, 0)
 			if _, ok := errors.AsType[*BadFormatError](err); ok {
 				t.Fatalf("Negotiate with refine %v = %v, want it NOT a *BadFormatError", errno, err)
 			}
@@ -117,7 +117,7 @@ func TestNegotiateRateGapIsBadRate(t *testing.T) {
 		return nil
 	}
 	p := newPCM(-1, fake)
-	_, err := p.Negotiate(44101, 2, FormatS32LE, 882, 4)
+	_, err := p.Negotiate(44101, 2, FormatS32LE, 882, 4, 0)
 	bre, ok := errors.AsType[*BadRateError](err)
 	if !ok {
 		t.Fatalf("Negotiate with rate-pinned refine EINVAL err = %v, want *BadRateError", err)
@@ -132,40 +132,10 @@ func TestNegotiateRateGapIsBadRate(t *testing.T) {
 
 func TestNegotiateCommitRefusalIsGeometryError(t *testing.T) {
 	// Every refine passes and the geometry is pinned, then HW_PARAMS is refused
-	// with EINVAL. That is a *GeometryError carrying the committed-with values,
-	// not a *BadRateError: the rate passed the rate-pinned refine.
-	fake := func(_ int, req uintptr, arg unsafe.Pointer) error {
-		switch req {
-		case iocHwRefine:
-			return narrowDevice(arg, 44100, 96000)
-		case iocHwParams:
-			return unix.EINVAL
-		}
-		return nil
-	}
-	p := newPCM(-1, fake)
-	_, err := p.Negotiate(44100, 2, FormatS32LE, 882, 4)
-	ge, ok := errors.AsType[*GeometryError](err)
-	if !ok {
-		t.Fatalf("Negotiate with HW_PARAMS EINVAL err = %v, want *GeometryError", err)
-	}
-	if ge.Rate != 44100 || ge.PeriodFrames != 882 || ge.Periods != 4 {
-		t.Errorf("GeometryError = %+v, want rate 44100, 882 frames x 4 periods", ge)
-	}
-	if !errors.Is(err, unix.EINVAL) {
-		t.Errorf("GeometryError does not unwrap to EINVAL: %v", err)
-	}
-	if _, ok := errors.AsType[*BadRateError](err); ok {
-		t.Errorf("commit refusal reported as *BadRateError: %v", err)
-	}
-}
-
-func TestNegotiateCommitPassesThroughDeviceGone(t *testing.T) {
-	// A device-gone errno at the HW_PARAMS commit (the rate cleared the window
-	// check, then the device vanished) must NOT be relabelled a bad rate or a
-	// geometry error: only EINVAL maps to *GeometryError there, so a device-gone
-	// errno passes through for the public layer to map to ErrDeviceGone.
-	for _, errno := range []unix.Errno{unix.ENODEV, unix.ENXIO, unix.ENOENT} {
+	// with EINVAL, or with ENOMEM because the ring cannot be allocated. That is a
+	// *GeometryError carrying the committed-with values, not a *BadRateError: the
+	// rate passed the rate-pinned refine.
+	for _, errno := range []unix.Errno{unix.EINVAL, unix.ENOMEM} {
 		t.Run(errno.Error(), func(t *testing.T) {
 			fake := func(_ int, req uintptr, arg unsafe.Pointer) error {
 				switch req {
@@ -177,7 +147,39 @@ func TestNegotiateCommitPassesThroughDeviceGone(t *testing.T) {
 				return nil
 			}
 			p := newPCM(-1, fake)
-			_, err := p.Negotiate(48000, 2, FormatS32LE, 960, 4)
+			_, err := p.Negotiate(44100, 2, FormatS32LE, 882, 4, 0)
+			ge, ok := errors.AsType[*GeometryError](err)
+			if !ok {
+				t.Fatalf("Negotiate err = %v, want *GeometryError", err)
+			}
+			if ge.Rate != 44100 || ge.PeriodFrames != 882 || ge.Periods != 4 {
+				t.Errorf("GeometryError = %+v, want rate 44100, 882 frames x 4 periods", ge)
+			}
+			if !errors.Is(err, errno) {
+				t.Errorf("GeometryError does not unwrap to %v: %v", errno, err)
+			}
+		})
+	}
+}
+
+func TestNegotiateCommitPassesThroughOtherErrnos(t *testing.T) {
+	// Only EINVAL and ENOMEM at the HW_PARAMS commit say something about the
+	// geometry. A vanished device, a busy one, missing USB bandwidth or a state
+	// error must not be relabelled a bad rate or a geometry error, so the public
+	// layer can classify it.
+	for _, errno := range []unix.Errno{unix.ENODEV, unix.ENXIO, unix.ENOENT, unix.EBUSY, unix.ENOSPC, unix.EBADFD, unix.EIO} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			fake := func(_ int, req uintptr, arg unsafe.Pointer) error {
+				switch req {
+				case iocHwRefine:
+					return narrowDevice(arg, 44100, 96000)
+				case iocHwParams:
+					return errno
+				}
+				return nil
+			}
+			p := newPCM(-1, fake)
+			_, err := p.Negotiate(48000, 2, FormatS32LE, 960, 4, 0)
 			_, isRate := errors.AsType[*BadRateError](err)
 			_, isGeometry := errors.AsType[*GeometryError](err)
 			if isRate || isGeometry {
@@ -211,7 +213,7 @@ func TestNegotiateSucceeds(t *testing.T) {
 		return nil
 	}
 	p := newPCM(-1, fake)
-	n, err := p.Negotiate(256000, 1, FormatS16LE, 5120, 4)
+	n, err := p.Negotiate(256000, 1, FormatS16LE, 5120, 4, 0)
 	if err != nil {
 		t.Fatalf("Negotiate = %v", err)
 	}

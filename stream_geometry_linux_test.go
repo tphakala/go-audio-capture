@@ -6,23 +6,33 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
+	"strconv"
 	"testing"
 
 	"github.com/tphakala/go-audio-capture/internal/alsa"
 )
 
-// openGeometry opens hwAddrCard1 through the fake PCM and returns the geometry
-// Negotiate received and the one Negotiated reports.
-func openGeometry(t *testing.T, rate, periodFrames, periods int) (gotFrames, gotPeriods int, neg Config) {
+// openGeometry opens cfg on hwAddrCard1 through the fake PCM and returns the fake,
+// which holds the geometry Negotiate was asked for, and the config Negotiated
+// reports.
+func openGeometry(t *testing.T, cfg Config) (*fakePCM, Config) {
 	t.Helper()
 	f := &fakePCM{}
 	defer swapOpenPCM(f)()
-	s, err := Open(Config{Device: hwAddrCard1, Rate: rate, Channels: 1, Format: FormatS16LE, PeriodFrames: periodFrames, Periods: periods})
+	cfg.Device = hwAddrCard1
+	s, err := Open(cfg)
 	if err != nil {
-		t.Fatalf("Open(%d Hz, %d x %d): %v", rate, periodFrames, periods, err)
+		t.Fatalf("Open(%+v): %v", cfg, err)
 	}
 	defer func() { _ = s.Close() }()
-	return f.gotPeriodFrames, f.gotPeriods, s.Negotiated()
+	return f, s.Negotiated()
+}
+
+// geometryConfig is odCfg at rate with a requested period size and count.
+func geometryConfig(rate, periodFrames, periods int) Config {
+	cfg := odCfg
+	cfg.Rate, cfg.PeriodFrames, cfg.Periods = rate, periodFrames, periods
+	return cfg
 }
 
 func TestOpenRaisesGeometryBelowFloor(t *testing.T) {
@@ -42,7 +52,8 @@ func TestOpenRaisesGeometryBelowFloor(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gf, gn, neg := openGeometry(t, tt.rate, tt.frames, tt.periods)
+			f, neg := openGeometry(t, geometryConfig(tt.rate, tt.frames, tt.periods))
+			gf, gn := f.gotPeriodFrames, f.gotPeriods
 			if gf != tt.wantFrames || gn != tt.wantN {
 				t.Errorf("Negotiate got %d x %d, want %d x %d", gf, gn, tt.wantFrames, tt.wantN)
 			}
@@ -61,6 +72,7 @@ func TestOpenRejectsNegativeGeometry(t *testing.T) {
 	}{
 		{"negative period", Config{PeriodFrames: -1}, "periodFrames"},
 		{"negative periods", Config{Periods: -1}, "periods"},
+		{"negative buffer", Config{BufferFrames: -1}, "bufferFrames"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -85,7 +97,8 @@ func TestOpenRejectsNegativeGeometry(t *testing.T) {
 
 func TestOpenDefaultGeometryUnchangedByFloor(t *testing.T) {
 	for _, rate := range []int{1, 49, 99, 100, 8000, 22050, 44100, 48000, 96000, 192000, 384000, 768000} {
-		gf, gn, _ := openGeometry(t, rate, 0, 0)
+		f, _ := openGeometry(t, geometryConfig(rate, 0, 0))
+		gf, gn := f.gotPeriodFrames, f.gotPeriods
 		if wf := alsa.DefaultPeriodFrames(rate); gf != wf || gn != alsa.DefaultPeriods {
 			t.Errorf("rate %d: Negotiate got %d x %d, want default %d x %d", rate, gf, gn, wf, alsa.DefaultPeriods)
 		}
@@ -94,7 +107,8 @@ func TestOpenDefaultGeometryUnchangedByFloor(t *testing.T) {
 
 func TestOpenGeometryAtOrAboveFloorUnchanged(t *testing.T) {
 	for _, g := range [][2]int{{48, 20}, {960, 1}, {96, 10}, {960, 2}, {4096, 8}} {
-		gf, gn, neg := openGeometry(t, 48000, g[0], g[1])
+		f, neg := openGeometry(t, geometryConfig(48000, g[0], g[1]))
+		gf, gn := f.gotPeriodFrames, f.gotPeriods
 		if gf != g[0] || gn != g[1] || neg.PeriodFrames != g[0] || neg.Periods != g[1] {
 			t.Errorf("48000 %d x %d: Negotiate %d x %d, Negotiated %d x %d, want unchanged", g[0], g[1], gf, gn, neg.PeriodFrames, neg.Periods)
 		}
@@ -160,27 +174,67 @@ func TestOpenDeviceAppliesGeometryFloor(t *testing.T) {
 }
 
 func TestReopenWithNegotiatedKeepsGeometry(t *testing.T) {
-	f1 := &fakePCM{}
-	restore := swapOpenPCM(f1)
-	s, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE, PeriodFrames: 8, Periods: 4})
-	restore()
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	neg := s.Negotiated()
-	_ = s.Close()
-
-	f2 := &fakePCM{}
-	defer swapOpenPCM(f2)()
-	s2, err := Open(neg)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	_ = s2.Close()
+	f1, neg := openGeometry(t, geometryConfig(48000, 8, 4))
+	f2, _ := openGeometry(t, neg)
 	if f2.gotPeriodFrames != f1.gotPeriodFrames || f2.gotPeriods != f1.gotPeriods {
 		t.Errorf("reopen Negotiate got %d x %d, first open got %d x %d", f2.gotPeriodFrames, f2.gotPeriods, f1.gotPeriodFrames, f1.gotPeriods)
+	}
+	if neg.BufferFrames != 960 || f2.gotMinBuffer != 960 {
+		t.Errorf("Negotiated buffer = %d, reopen asked for a minimum of %d, want 960 both", neg.BufferFrames, f2.gotMinBuffer)
 	}
 	if f2.gotPeriodFrames != 48 || f2.gotPeriods != 20 {
 		t.Errorf("reopen Negotiate got %d x %d, want 48 x 20", f2.gotPeriodFrames, f2.gotPeriods)
 	}
+}
+
+func TestOpenMinBufferRequest(t *testing.T) {
+	// The 20 ms floor reaches Negotiate as part of the minimum buffer, so it holds
+	// on the period size the driver grants; without BufferFrames no minimum is sent.
+	for _, tt := range []struct{ rate, buffer, want int }{
+		{48000, 0, 0},
+		{48000, 1, 960},
+		{44100, 1, 882},
+		{48000, math.MaxInt32, math.MaxInt32},
+	} {
+		cfg := geometryConfig(tt.rate, 0, 0)
+		cfg.BufferFrames = tt.buffer
+		f, _ := openGeometry(t, cfg)
+		if f.gotMinBuffer != tt.want {
+			t.Errorf("%d Hz, BufferFrames %d: Negotiate got minimum %d, want %d", tt.rate, tt.buffer, f.gotMinBuffer, tt.want)
+		}
+	}
+}
+
+func TestRejectsValuesPastInt32(t *testing.T) {
+	if strconv.IntSize == 32 {
+		t.Skip("an int cannot exceed the limit on this build")
+	}
+	// Each value wraps to a valid one when narrowed to 32 bits, which is how
+	// 2^32+48000 opened at 48 kHz. The addition is done in int64 so the file
+	// compiles on 32-bit builds.
+	wrap := func(v int64) int { return int(1<<32 + v) }
+	withOpenPCM(t, func(_, _ int) (pcm, error) {
+		t.Error("openPCM called for an invalid config")
+		return nil, errShouldNotOpen
+	})
+	wantField := func(field string, err error) {
+		t.Helper()
+		if ce, ok := errors.AsType[*ConfigError](err); !ok || ce.Field != field {
+			t.Errorf("err = %v, want *ConfigError for %s", err, field)
+		}
+	}
+	openWith := func(set func(c *Config)) error {
+		cfg := odCfg
+		cfg.Device = hwAddrCard1
+		set(&cfg)
+		_, err := Open(cfg)
+		return err
+	}
+	wantField("rate", openWith(func(c *Config) { c.Rate = wrap(48000) }))
+	wantField("channels", openWith(func(c *Config) { c.Channels = wrap(1) }))
+	wantField("periodFrames", openWith(func(c *Config) { c.PeriodFrames = wrap(480) }))
+	wantField("periods", openWith(func(c *Config) { c.Periods = wrap(4) }))
+	wantField("bufferFrames", openWith(func(c *Config) { c.BufferFrames = wrap(3840) }))
+	_, err := SupportedRates(hwAddrCard1, wrap(1), FormatS16LE)
+	wantField("channels", err)
 }

@@ -4,6 +4,7 @@ package capture
 
 import (
 	"errors"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 // tests inject a fake. openPCM is a package var so tests can substitute a
 // hardware-free implementation.
 type pcm interface {
-	Negotiate(rate, channels int, format uint32, periodFrames, periods int) (alsa.Negotiated, error)
+	Negotiate(rate, channels int, format uint32, periodFrames, periods, minBufferFrames int) (alsa.Negotiated, error)
 	Start() error
 	ReadI(buf []byte, frames int) (int, error)
 	Recover(err error) error
@@ -75,16 +76,16 @@ type Stream struct {
 	closed     atomic.Bool
 
 	// Shortfall window, touched only by Read (single-consumer). See checkShortfall.
-	bufferFrames int64 // negotiated buffer size, the slack the check allows for
-	window       int64 // window length in ns: max(2 s, 20 x buffer duration)
-	winOn        bool  // the window has started (lazily, at a successful read)
-	winStart     int64 // monoNow at the window start
-	winFrames    int64 // frames Read returned since winStart
+	window    int64 // window length in ns: max(2 s, 20 x buffer duration)
+	winOn     bool  // the window has started (lazily, at a successful read)
+	winStart  int64 // monoNow at the window start
+	winFrames int64 // frames Read returned since winStart
 }
 
 // shortfallWindow returns the shortfall window length in nanoseconds for a
 // stream that negotiated rate (always positive: validateStreamConfig) and
-// bufferFrames, in int64 so 32-bit builds do not overflow.
+// bufferFrames, in int64 so 32-bit builds do not overflow. int64 holds the window
+// of any int32 buffer at 5 Hz or more.
 func shortfallWindow(rate, bufferFrames int) int64 {
 	bufferNs := int64(bufferFrames) * int64(time.Second) / int64(rate)
 	return max(minShortfallWindow, shortfallWindowBufs*bufferNs)
@@ -95,20 +96,23 @@ func shortfallWindow(rate, bufferFrames int) int64 {
 // defaults, and returns a stream that is prepared but not yet started; call
 // Start before Read. The period size and count are buffering parameters: they
 // are raised to the floor in applyGeometryFloor, the device may then move them
-// to the nearest values it accepts, and Negotiated reports the result. A
-// negative PeriodFrames or Periods fails with *ConfigError. On failure it
-// returns a typed error: *BadDeviceError for a
-// malformed device id, *DeviceNotFoundError (which unwraps to ErrDeviceGone) when
-// a well-formed stable id matches no present device, *AmbiguousDeviceError when
-// it matches more than one, *BadRateError for an unsupported rate,
-// *BadFormatError for an unsupported channel/format combination,
-// *GeometryError when the device refuses every period geometry near the
-// requested one, ErrDeviceInUse when another application holds the device (Open
+// to the nearest values it accepts, and Negotiated reports the result.
+// BufferFrames, when set, raises the count further until the buffer holds that
+// many frames at the period size the device granted, or is as large as the
+// device allows. A negative PeriodFrames, Periods or BufferFrames, or any
+// numeric field above 2147483647, fails with *ConfigError. On failure Open
+// returns a typed error: *BadDeviceError for a malformed device id,
+// *DeviceNotFoundError (which unwraps to ErrDeviceGone) when a well-formed
+// stable id matches no present device, *AmbiguousDeviceError when it matches
+// more than one, *BadRateError for an unsupported rate, *BadFormatError for an
+// unsupported channel/format combination, *GeometryError when the device refuses
+// every period geometry near the requested one or the buffer cannot be
+// allocated, ErrDeviceInUse when another application holds the device (Open
 // fails at once rather than waiting for it to be released), and ErrDeviceGone
 // when the device is missing or was removed. A busy card that is no longer the
 // unit a stable id resolved to reports ErrDeviceGone, not ErrDeviceInUse. A
-// caller that already holds a DeviceInfo can use OpenDevice, which usually
-// skips the id resolution.
+// caller that already holds a DeviceInfo can use OpenDevice, which usually skips
+// the id resolution.
 func Open(cfg Config) (*Stream, error) {
 	// Cheap, device-independent checks first, so an obviously invalid config is
 	// rejected before a /proc + /sys enumeration resolves the id. SupportedRates
@@ -173,15 +177,25 @@ func validateStreamConfig(cfg Config) (uint32, error) {
 	if cfg.Rate <= 0 {
 		return 0, &ConfigError{Field: "rate", Reason: "must be positive"}
 	}
-	if cfg.Channels < 1 {
-		return 0, &ConfigError{Field: "channels", Reason: "must be at least 1"}
+	if err := checkChannels(cfg.Channels); err != nil {
+		return 0, err
 	}
-	// Zero means default; negative is rejected, not coerced.
-	if cfg.PeriodFrames < 0 {
-		return 0, &ConfigError{Field: "periodFrames", Reason: "must not be negative"}
-	}
-	if cfg.Periods < 0 {
-		return 0, &ConfigError{Field: "periods", Reason: "must not be negative"}
+	for _, f := range []struct {
+		name string
+		v    int
+	}{
+		{"rate", cfg.Rate},
+		{"periodFrames", cfg.PeriodFrames},
+		{"periods", cfg.Periods},
+		{"bufferFrames", cfg.BufferFrames},
+	} {
+		// Zero means default; negative is rejected, not coerced.
+		if f.v < 0 {
+			return 0, &ConfigError{Field: f.name, Reason: "must not be negative"}
+		}
+		if err := checkMax(f.name, f.v); err != nil {
+			return 0, err
+		}
 	}
 	return alsaFormat(cfg.Format)
 }
@@ -201,10 +215,30 @@ func validateStreamConfig(cfg Config) (uint32, error) {
 // periodFrames * periods or rate + 999, so it cannot overflow a 32-bit int.
 func applyGeometryFloor(rate, periodFrames, periods int) (frames, count int) {
 	periodFloor := 1 + (rate-1)/1000 // ceil(rate/1000): 1 ms
-	bufferFloor := 1 + (rate-1)/50   // ceil(rate/50): 20 ms
 	frames = max(periodFrames, periodFloor)
-	minPeriods := 1 + (bufferFloor-1)/frames
+	minPeriods := 1 + (bufferFloor(rate)-1)/frames
 	return frames, max(periods, minPeriods)
+}
+
+// bufferFloor returns the 20 ms buffer floor in frames: ceil(rate/50).
+func bufferFloor(rate int) int { return 1 + (rate-1)/50 }
+
+// checkChannels validates a channel count for Open and the capability queries.
+func checkChannels(channels int) error {
+	if channels < 1 {
+		return &ConfigError{Field: "channels", Reason: "must be at least 1"}
+	}
+	return checkMax("channels", channels)
+}
+
+// checkMax rejects a stream parameter too large for the ALSA fields, which are 32
+// bits wide: on a 64-bit build 2^32+48000 would wrap to 48000 when narrowed and
+// open at a rate nobody asked for.
+func checkMax(field string, v int) error {
+	if v > math.MaxInt32 {
+		return &ConfigError{Field: field, Reason: "must be at most 2147483647"}
+	}
+	return nil
 }
 
 // openResolved opens the card r names, confirms it is still the unit r was
@@ -220,6 +254,12 @@ func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
 		periods = alsa.DefaultPeriods
 	}
 	periodFrames, periods = applyGeometryFloor(cfg.Rate, periodFrames, periods)
+	// The floor above counts periods of the requested size. Folding the 20 ms floor
+	// into the minimum buffer makes it hold for the size the driver grants as well.
+	minBuffer := 0
+	if cfg.BufferFrames > 0 {
+		minBuffer = max(cfg.BufferFrames, bufferFloor(cfg.Rate))
+	}
 
 	p, err := openPCM(r.card, r.device)
 	if err != nil {
@@ -245,12 +285,11 @@ func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
 		_ = p.Close()
 		return nil, err
 	}
-	n, err := p.Negotiate(cfg.Rate, cfg.Channels, format, periodFrames, periods)
+	n, err := p.Negotiate(cfg.Rate, cfg.Channels, format, periodFrames, periods, minBuffer)
 	if err != nil {
-		// EBADFD from a negotiate ioctl means the PCM left the state the call
-		// needs; probe before closing to tell a device that vanished mid-open
-		// from any other cause.
-		if errors.Is(err, unix.EBADFD) && deviceDisconnected(p) {
+		// Probe before closing to tell a device that vanished mid-open from any
+		// other cause.
+		if removedDuringSetup(p, err) {
 			err = ErrDeviceGone
 		}
 		_ = p.Close()
@@ -265,15 +304,18 @@ func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
 			Format:       cfg.Format,
 			PeriodFrames: n.PeriodFrames,
 			Periods:      n.Periods,
+			BufferFrames: n.BufferFrames,
 		},
-		frameBytes:   cfg.Channels * cfg.Format.BytesPerSample(),
-		bufferFrames: int64(n.BufferFrames),
-		window:       shortfallWindow(n.Rate, n.BufferFrames),
+		frameBytes: cfg.Channels * cfg.Format.BytesPerSample(),
+		window:     shortfallWindow(n.Rate, n.BufferFrames),
 	}, nil
 }
 
 // Negotiated returns the configuration the hardware accepted, with the actual
-// rate, period size, and period count filled in.
+// rate, period size, period count and buffer size filled in. Opening the returned
+// Config again gives the same geometry, except that a buffer under 20 ms is raised
+// when the device can do more. Its BufferFrames is a minimum like any other: set
+// it to 0 when reopening with a smaller PeriodFrames or Periods.
 func (s *Stream) Negotiated() Config { return s.cfg }
 
 // Start begins capture. Call it once before the first Read.
@@ -297,19 +339,20 @@ func (s *Stream) Start() error {
 // more than a handful of recoveries without any frames being delivered, returns
 // a *StallError (which unwraps to ErrDeviceStalled and to the last errno); if
 // one PVERSION probe at that point finds the device gone, it returns
-// ErrDeviceGone instead. Read also compares the frames it delivers with wall-clock
-// time: over a window of at least 2 s (and 20 buffers) it returns a *ShortfallError,
-// which also unwraps to ErrDeviceStalled, when the device delivered more than 10%
-// plus one buffer fewer frames than the rate implies (a period geometry the driver
-// accepts can make its hardware pointer run slower than real time without any
-// overrun). The window starts at the first successful Read and restarts after every
-// recovery. Read returns ErrClosed when the stream is closed and
-// ErrDeviceGone when the device disappears (e.g. a USB capture device
-// unplugged mid-stream, including while Read is parked in the driver); any
-// other unrecoverable error is returned unchanged. Any returned error leaves
-// the stream unusable (a short read, fewer frames than requested, is not an
-// error and returns a nil error): the caller must Close it (Read does not
-// release the device fd on its own) and, to resume, Open a new stream.
+// ErrDeviceGone instead. Read also compares the frames it delivers with
+// wall-clock time: over a window of at least 2 s (and 20 buffers) it returns a
+// *ShortfallError, which also unwraps to ErrDeviceStalled, when the device
+// delivered more than 10% plus one buffer fewer frames than the rate implies (a
+// period geometry the driver accepts can make its hardware pointer run slower
+// than real time without any overrun, and delivery can stop for longer than that
+// and go on with no error). The window starts at the first successful Read and
+// restarts after every recovery. Read returns ErrClosed when the stream is
+// closed and ErrDeviceGone when the device disappears (e.g. a USB capture device
+// unplugged mid-stream, including while Read is parked in the driver); any other
+// unrecoverable error is returned unchanged. Any returned error leaves the
+// stream unusable (a short read, fewer frames than requested, is not an error
+// and returns a nil error): the caller must Close it (Read does not release the
+// device fd on its own) and, to resume, Open a new stream.
 func (s *Stream) Read(buf []byte) (int, error) {
 	if s.closed.Load() {
 		return 0, ErrClosed
@@ -383,7 +426,7 @@ func (s *Stream) checkShortfall(n int) error {
 	expected := secs*rate + rem*rate/int64(time.Second)
 	delivered := s.winFrames
 	s.winStart, s.winFrames = now, 0
-	if delivered+s.bufferFrames >= expected-expected*shortfallTolPercent/100 {
+	if delivered+int64(s.cfg.BufferFrames) >= expected-expected*shortfallTolPercent/100 {
 		return nil
 	}
 	// Same classification as a recovery that keeps failing: one probe separates a
@@ -395,7 +438,10 @@ func (s *Stream) checkShortfall(n int) error {
 	if gone {
 		return ErrDeviceGone
 	}
-	return &ShortfallError{Rate: s.cfg.Rate, Window: time.Duration(elapsed), Expected: expected, Delivered: delivered}
+	return &ShortfallError{
+		Rate: s.cfg.Rate, Window: time.Duration(elapsed), Expected: expected, Delivered: delivered,
+		PeriodFrames: s.cfg.PeriodFrames, Periods: s.cfg.Periods, BufferFrames: s.cfg.BufferFrames,
+	}
 }
 
 // terminalError maps an error that ends Start or Read onto the public errors.
@@ -441,6 +487,19 @@ func (s *Stream) stallError(recoveries int, err error) error {
 		return ErrDeviceGone
 	}
 	return &StallError{Recoveries: recoveries, Err: err}
+}
+
+// removedDuringSetup reports whether err, from a negotiation or query ioctl on
+// p, is a device removal. Two errnos can be one, and a PVERSION probe decides:
+// EBADFD (the PCM is no longer in the state the ioctl needs) and EIO
+// (snd-usb-audio refuses HW_PARAMS and PREPARE with it once the chip is shutting
+// down). It must run before p is closed: a probe on a closed PCM fails with
+// EBADF, which does not read as gone. The probe cannot see all of a removal: the
+// driver's disconnect sets chip->shutdown before it calls snd_card_disconnect,
+// PVERSION still answers in between, and an EIO in that short window is returned
+// as is. Start and Read do not use this: there EIO is a stall or a driver fault.
+func removedDuringSetup(p prober, err error) bool {
+	return (errors.Is(err, unix.EBADFD) || errors.Is(err, unix.EIO)) && deviceDisconnected(p)
 }
 
 // prober is the one method deviceDisconnected needs; both the stream seam (pcm)
@@ -495,12 +554,13 @@ func alsaFormat(f Format) (uint32, error) {
 // into the public typed errors so callers never import internal/alsa: an
 // unsupported rate becomes *BadRateError, an unsupported channel/format
 // combination becomes *BadFormatError (with the channel range the device
-// accepts), a period geometry the device refuses becomes *GeometryError, a device held by another application
-// becomes ErrDeviceInUse, and a device that is missing or was removed becomes
-// ErrDeviceGone. channels and format come from the requested Config so the
-// public *BadFormatError carries them. The EBUSY and device-gone mapping mirrors
-// translateQueryError so Open and SupportedRates classify a busy or lost device
-// the same way. Anything else is returned unchanged.
+// accepts), a period geometry the device refuses or cannot allocate becomes
+// *GeometryError, a device held by another application becomes ErrDeviceInUse,
+// and a device that is missing or was removed becomes ErrDeviceGone. channels
+// and format come from the requested Config so the public *BadFormatError
+// carries them. The EBUSY and device-gone mapping mirrors translateQueryError so
+// Open and SupportedRates classify a busy or lost device the same way. Anything
+// else is returned unchanged.
 func translateOpenError(err error, channels int, format Format) error {
 	if bre, ok := errors.AsType[*alsa.BadRateError](err); ok {
 		return &BadRateError{Requested: bre.Requested, Min: bre.Min, Max: bre.Max}

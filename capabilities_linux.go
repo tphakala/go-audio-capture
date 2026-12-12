@@ -77,8 +77,8 @@ func SupportedRates(device string, channels int, format Format) (RateSupport, er
 // once here and is shared across a query's passes: resolving per pass would let a
 // device swapped in between them be refined as one unit and verified as another.
 func prepareQuery(device string, channels int, format Format) (resolved, error) {
-	if channels < 1 {
-		return resolved{}, &ConfigError{Field: "channels", Reason: "must be at least 1"}
+	if err := checkChannels(channels); err != nil {
+		return resolved{}, err
 	}
 	if _, err := alsaFormat(format); err != nil {
 		return resolved{}, err
@@ -146,7 +146,7 @@ func queryRates(p ratePCM, channels int, format Format) (RateSupport, error) {
 // rates the device silently rejects at open; the HW_PARAMS pass drops them. A
 // rate is verified at the default period geometry (Rate/50 frames x 4 periods,
 // moved to the nearest values the device accepts), the same one Open uses when
-// Config leaves PeriodFrames and Periods zero.
+// Config leaves PeriodFrames, Periods and BufferFrames zero.
 //
 // It is more expensive than SupportedRates (one commit per advertised rate) so it
 // is meant for occasional capability discovery, not a hot path. The open is
@@ -154,7 +154,8 @@ func queryRates(p ratePCM, channels int, format Format) (RateSupport, error) {
 // device. Errors map exactly as SupportedRates: a busy or missing device yields
 // ErrDeviceInUse / ErrDeviceGone (a device removed during the HW_REFINE or
 // HW_PARAMS passes included) and the caller should fall back to a static
-// list.
+// list. An ENOMEM from a commit is returned unchanged: it can be temporary, and
+// dropping the rate for it would silently shorten the list.
 func SupportedRatesVerified(device string, channels int, format Format) (RateSupport, error) {
 	r, err := prepareQuery(device, channels, format)
 	if err != nil {
@@ -194,14 +195,11 @@ func SupportedRatesVerified(device string, channels int, format Format) (RateSup
 	return RateSupport{Rates: verified, Min: rs.Min, Max: rs.Max}, nil
 }
 
-// queryError classifies an error from an ioctl on an open query fd. EBADFD
-// means the PCM left the state the ioctl needs; as in Open, Start and Read,
-// one PVERSION probe tells a device removed mid-query (ErrDeviceGone) from an
-// ordinary state error, which is returned unchanged. It must run before the
-// query's deferred Close: a probe on a closed PCM fails with EBADF and would
-// not read as gone.
+// queryError classifies an error from an ioctl on an open query fd. As in Open,
+// removedDuringSetup tells a device removed mid-query (ErrDeviceGone) from any
+// other cause; it has to run before the query's deferred Close.
 func queryError(p prober, err error) error {
-	if errors.Is(err, unix.EBADFD) && deviceDisconnected(p) {
+	if removedDuringSetup(p, err) {
 		return ErrDeviceGone
 	}
 	return translateQueryError(err)
@@ -210,7 +208,7 @@ func queryError(p prober, err error) error {
 // translateQueryError maps the raw errnos a capability query can hit onto the
 // package's typed errors, so callers never import internal/alsa or match bare
 // errnos. It is the mapping for when there is no fd to probe (a failed open);
-// queryError adds the EBADFD probe. Anything else is returned unchanged.
+// queryError adds the removal probe. Anything else is returned unchanged.
 func translateQueryError(err error) error {
 	switch {
 	case errors.Is(err, unix.EBUSY):
