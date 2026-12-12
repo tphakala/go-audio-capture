@@ -32,12 +32,12 @@ var (
 // appear/disappear event, so a caller that hot-adds devices as hardware is
 // plugged in must poll Devices (or watch /dev/snd) itself.
 //
-// A host with no ALSA, or a container without sound devices, has nothing to
-// capture from: the list is empty and the error nil. When /dev/snd does hold a
-// capture node but /proc/asound is missing or hidden, Devices returns an error,
-// because the card is there and cannot be described: Docker masks the directory
-// by default, and a kernel without CONFIG_SND_PROC_FS has none. A numeric
-// "hw:card,device" id still opens then.
+// When /proc/asound/cards does not exist, /dev/snd decides. With no capture node
+// there either (a host with no ALSA, or a container given no sound devices),
+// there is nothing to capture from: the list is empty and the error nil. With a
+// capture node Devices returns an error, because a card is there that cannot be
+// described: Docker masks /proc/asound by default, and a kernel without
+// CONFIG_SND_PROC_FS has none. A numeric "hw:card,device" id still opens then.
 func Devices() ([]DeviceInfo, error) {
 	return devicesFrom(procRoot, sysRoot)
 }
