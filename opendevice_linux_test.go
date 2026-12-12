@@ -4,6 +4,7 @@ package capture
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -99,11 +100,12 @@ func twinLayout(swap bool) []fakeCard {
 	return []fakeCard{twin(1, "3"), twin(2, "4")}
 }
 
-// breakEnumeration points procRoot at a tree that does not exist, so Devices
-// fails, while leaving sysfs readable for the post-open identity check.
+// breakEnumeration hides /proc/asound while a capture node is there, so Devices
+// fails, and leaves sysfs readable for the post-open identity check.
 func breakEnumeration(t *testing.T, sys string) {
 	t.Helper()
 	setRoots(t, absentSysRoot(t), sys)
+	writeFile(t, filepath.Join(devSndRoot, "pcmC1D0c"), "")
 }
 
 func recordOpen(t *testing.T) (card, device *int) {

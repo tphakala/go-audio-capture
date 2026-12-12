@@ -257,6 +257,8 @@ func (p *PCM) guardedIoctl(req uintptr, arg unsafe.Pointer) error {
 // Negotiate configures the hardware for the requested format via HW_REFINE then
 // HW_PARAMS, then sets the software params. periodFrames and periods must be
 // concrete positive values (the public layer computes defaults before calling).
+// No int may exceed math.MaxInt32, which the public layer rejects: the kernel
+// fields are 32-bit, and a larger value would wrap.
 // The requested rate, channel count and format are honored exactly or the call
 // fails with *BadRateError or *BadFormatError. The period size and count are
 // buffering parameters, not audio conversion: they move to the nearest values the

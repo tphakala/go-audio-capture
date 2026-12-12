@@ -267,10 +267,10 @@ func (e *BadFormatError) Error() string {
 //
 // Some USB devices only reveal at the commit that they cannot deliver a rate they
 // advertised, and then fail here rather than with *BadRateError. If trying other
-// PeriodFrames, Periods and BufferFrames does not help (a set BufferFrames decides
-// the smallest period count, whatever Periods is), pick a rate from
+// PeriodFrames, Periods and BufferFrames does not help, pick a rate from
 // SupportedRatesVerified, which lists the rates that commit at the default
-// geometry.
+// geometry. The period count asked for is the larger of Periods and what
+// BufferFrames needs, so a smaller buffer takes lowering both.
 type GeometryError struct {
 	Rate         int
 	PeriodFrames int
