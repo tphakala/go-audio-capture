@@ -16,11 +16,11 @@ const (
 	nsPerSec        = int64(time.Second)
 )
 
-// fakeClock replaces the monoNow seam so a test advances time by exactly the
+// fakeClock replaces the clockNow seam so a test advances time by exactly the
 // amount each simulated read takes, with no sleeps. Start is far from zero so a
 // window that started at "time 0" by mistake would show.
 type fakeClock struct {
-	now, slept int64 // monoNow and sleepTime
+	now, slept int64 // CLOCK_MONOTONIC, and what CLOCK_BOOTTIME is ahead of it
 	pauseIn    int   // the process is paused right after this many more reads of the clock; 0 is never
 	pauseFor   int64
 }
@@ -28,9 +28,12 @@ type fakeClock struct {
 func withFakeClock(t *testing.T) *fakeClock {
 	t.Helper()
 	c := &fakeClock{now: 1_000_000 * nsPerSec, slept: 3600 * nsPerSec} // a host that has been suspended before
-	prevNow, prevSleep := monoNow, sleepTime
-	monoNow = func() int64 {
+	prev := clockNow
+	clockNow = func(id int32) int64 {
 		now := c.now
+		if id == unix.CLOCK_BOOTTIME {
+			now += c.slept
+		}
 		if c.pauseIn > 0 {
 			c.pauseIn--
 			if c.pauseIn == 0 {
@@ -39,8 +42,7 @@ func withFakeClock(t *testing.T) *fakeClock {
 		}
 		return now
 	}
-	sleepTime = func() int64 { return c.slept }
-	t.Cleanup(func() { monoNow, sleepTime = prevNow, prevSleep })
+	t.Cleanup(func() { clockNow = prev })
 	return c
 }
 

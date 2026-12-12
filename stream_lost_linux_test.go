@@ -250,7 +250,7 @@ func TestLostFramesKeepsTheTimeline(t *testing.T) {
 				r.resumes = rng.IntN(2) == 0
 			case 3: // the process is paused around one of the clock reads
 				if !exact {
-					r.c.pauseIn, r.c.pauseFor = 1+rng.IntN(6), rng.Int64N(240*ms)
+					r.c.pauseIn, r.c.pauseFor = 1+rng.IntN(12), rng.Int64N(240*ms)
 					r.statusIn, r.statusLate = 1+rng.IntN(3), rng.Int64N(240*ms)
 				}
 			case 4: // a system suspend during the read
@@ -390,6 +390,34 @@ func TestLostFramesFromTheFirstFrame(t *testing.T) {
 				t.Errorf("delivered %d + lost %d = %d, want %d", delivered, s.LostFrames(), got, want)
 			}
 		})
+	}
+}
+
+// TestClocks pins which clocks the estimate reads: trigger_tstamp is on
+// CLOCK_MONOTONIC, and only CLOCK_BOOTTIME goes on in a system suspend.
+func TestClocks(t *testing.T) {
+	read := func(id int32) int64 {
+		var ts unix.Timespec
+		if err := unix.ClockGettime(id, &ts); err != nil {
+			t.Fatalf("ClockGettime(%d): %v", id, err)
+		}
+		return ts.Nano()
+	}
+	before := read(unix.CLOCK_MONOTONIC)
+	now := monoNow()
+	if after := read(unix.CLOCK_MONOTONIC); now < before || now > after {
+		t.Errorf("monoNow = %d, want CLOCK_MONOTONIC, between %d and %d", now, before, after)
+	}
+	mono := read(unix.CLOCK_MONOTONIC)
+	slept := sleepTime()
+	// The reads of mono and boot enclose those of sleepTime, so a slow run only
+	// widens the bound.
+	if most := read(unix.CLOCK_BOOTTIME) - mono; slept < 0 || slept > most {
+		t.Errorf("sleepTime = %d, want at most %d and not negative", slept, most)
+	}
+	withFakeClock(t).slept = 5 * nsPerSec
+	if got := sleepTime(); got != 5*nsPerSec {
+		t.Errorf("sleepTime = %d with CLOCK_BOOTTIME 5 s ahead of CLOCK_MONOTONIC, want %d", got, 5*nsPerSec)
 	}
 }
 

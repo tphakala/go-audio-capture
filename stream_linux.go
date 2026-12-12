@@ -46,22 +46,27 @@ var openPCM = func(card, device int) (pcm, error) {
 
 // monoNow returns CLOCK_MONOTONIC in nanoseconds: the clock that setSwParams in
 // internal/alsa selects for trigger_tstamp, so the two compare directly, and one
-// that wall-clock steps (NTP, a manual change) do not move. It is a package var so
-// tests drive the shortfall window and the loss estimate with a fake clock instead
-// of sleeping.
-var monoNow = func() int64 { return clockNow(unix.CLOCK_MONOTONIC) }
+// that wall-clock steps (NTP, a manual change) do not move.
+func monoNow() int64 { return clockNow(unix.CLOCK_MONOTONIC) }
 
 // sleepTime returns how long the system has been suspended since boot, in
 // nanoseconds: CLOCK_MONOTONIC stops during a suspend and CLOCK_BOOTTIME does not.
-// It is a package var so tests can suspend the fake clock.
-var sleepTime = func() int64 {
-	mono := clockNow(unix.CLOCK_MONOTONIC)
-	return clockNow(unix.CLOCK_BOOTTIME) - mono
+// A pause of the process between the two reads only makes the difference larger, so
+// the smallest of a few is the one without a pause.
+func sleepTime() int64 {
+	slept := int64(math.MaxInt64)
+	for range 3 {
+		mono := clockNow(unix.CLOCK_MONOTONIC)
+		slept = min(slept, clockNow(unix.CLOCK_BOOTTIME)-mono)
+	}
+	return slept
 }
 
 // clockNow reads a kernel clock in nanoseconds. It is a system call and does not
-// allocate. It cannot fail here: both clocks exist on every supported kernel.
-func clockNow(id int32) int64 {
+// allocate. It cannot fail here: both clocks exist on every supported kernel. It is
+// a package var so tests drive the shortfall window and the loss estimate with a
+// fake clock instead of sleeping.
+var clockNow = func(id int32) int64 {
 	var ts unix.Timespec
 	_ = unix.ClockGettime(id, &ts)
 	return ts.Nano()
