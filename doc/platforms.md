@@ -16,7 +16,7 @@ A device held by another application fails `Open` at once with `ErrDeviceInUse` 
 
 ### Containers
 
-Opening a device needs its nodes from `/dev/snd`. `Devices` and the stable ids also need `/proc/asound`, which Docker hides by default even when `/dev/snd` is passed in. `Devices` then returns an error and a stable id fails with `ErrDeviceGone`, while a numeric `hw:card,device` still opens. A container without `/dev/snd` has nothing to capture from. `Devices` returns an empty list there when `/proc/asound` is hidden too; where the runtime leaves it visible, as rootless Podman does, `Devices` lists the cards of the host although none of them can be opened. Running a Docker container with `--security-opt systempaths=unconfined` makes `/proc/asound` visible.
+Opening a device needs its nodes from `/dev/snd`. `Devices` and the stable ids also need `/proc/asound`, which Docker hides by default even when `/dev/snd` is passed in. `Devices` then returns an error and a stable id fails with `ErrDeviceGone`, while a numeric `hw:card,device` still opens. A container without `/dev/snd` has nothing to capture from. `Devices` returns an empty list there when `/proc/asound` is hidden too; where the runtime leaves it visible, as rootless Podman does, `Devices` lists the cards of the host although none of them can be opened. Running a Docker container with `--security-opt systempaths=unconfined` makes `/proc/asound` visible, but it also lifts the protection Docker puts on other sensitive paths under `/proc` and `/sys`. Where a card number is enough, open by `hw:card,device` instead.
 
 ### Validation
 
