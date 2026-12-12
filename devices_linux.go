@@ -3,22 +3,27 @@
 package capture
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 )
 
 // procRoot and sysRoot are the two kernel filesystems device identity is read
-// from. They are package vars, like openPCM, purely so a test can point
-// enumeration and the post-open identity re-check at fixture trees built under
-// t.TempDir(), including a swap driven exactly in the resolve-to-open window.
+// from, and devSndRoot holds the device nodes, which only noCaptureNodes lists.
+// They are package vars, like openPCM, purely so a test can point enumeration
+// and the post-open identity re-check at fixture trees built under t.TempDir(),
+// including a swap driven exactly in the resolve-to-open window.
 var (
-	procRoot = "/proc/asound"
-	sysRoot  = "/sys"
+	procRoot   = "/proc/asound"
+	sysRoot    = "/sys"
+	devSndRoot = "/dev/snd"
 )
 
 // Devices enumerates capture-capable PCM devices from /proc/asound. A device
@@ -26,6 +31,13 @@ var (
 // cards are skipped. The result is a point-in-time snapshot: there is no
 // appear/disappear event, so a caller that hot-adds devices as hardware is
 // plugged in must poll Devices (or watch /dev/snd) itself.
+//
+// When /proc/asound/cards does not exist, /dev/snd decides. With no capture node
+// there either (a host with no ALSA, or a container given no sound devices),
+// there is nothing to capture from: the list is empty and the error nil. With a
+// capture node Devices returns an error, because a card is there that cannot be
+// described: Docker masks /proc/asound by default, and a kernel without
+// CONFIG_SND_PROC_FS has none. A numeric "hw:card,device" id still opens then.
 func Devices() ([]DeviceInfo, error) {
 	return devicesFrom(procRoot, sysRoot)
 }
@@ -43,6 +55,9 @@ var captureNodeRe = regexp.MustCompile(`card(\d+)/pcm(\d+)c/info$`)
 func devicesFrom(procDir, sysDir string) ([]DeviceInfo, error) {
 	cards, err := os.ReadFile(filepath.Join(procDir, "cards"))
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) && noCaptureNodes() {
+			return []DeviceInfo{}, nil
+		}
 		return nil, fmt.Errorf("read %s/cards: %w", procDir, err)
 	}
 	names := parseCards(cards)
@@ -98,6 +113,21 @@ func devicesFrom(procDir, sysDir string) ([]DeviceInfo, error) {
 		return devs[i].Device < devs[j].Device
 	})
 	return devs, nil
+}
+
+// noCaptureNodes reports whether /dev/snd shows that there is nothing to capture
+// from: it does not exist, or it lists no capture PCM node. It is what tells an
+// absent "cards" file that means "no devices" from one that is only hidden. A
+// directory that cannot be listed proves nothing, so it reports false.
+func noCaptureNodes() bool {
+	nodes, err := os.ReadDir(devSndRoot)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	return !slices.ContainsFunc(nodes, func(e os.DirEntry) bool {
+		ok, _ := filepath.Match("pcmC*D*c", e.Name())
+		return ok
+	})
 }
 
 // quoteGlobMeta escapes the filepath.Match metacharacters ('*', '?', '[' and the

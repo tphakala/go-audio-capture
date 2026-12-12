@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -549,7 +550,8 @@ func TestSupportedRatesVerifiedResolvesOnce(t *testing.T) {
 // never fire its retire branch for the very id form the README tells it to
 // persist.
 func TestResolveEnumerationFailureIsDeviceGone(t *testing.T) {
-	setRoots(t, absentSysRoot(t), absentSysRoot(t))
+	setRoots(t, t.TempDir(), absentSysRoot(t)) // a container masks /proc/asound
+	writeFile(t, filepath.Join(devSndRoot, "pcmC1D0c"), "")
 
 	_, err := Resolve(wantSerialID)
 	if err == nil {
@@ -613,7 +615,8 @@ func TestResolveAmbiguousFallsBackToHWAddr(t *testing.T) {
 // retiring on ErrDeviceGone behaves differently depending on which id form it
 // happens to hold.
 func TestResolveNumericEnumerationFailureIsDeviceGone(t *testing.T) {
-	setRoots(t, absentSysRoot(t), absentSysRoot(t))
+	setRoots(t, t.TempDir(), absentSysRoot(t)) // a container masks /proc/asound
+	writeFile(t, filepath.Join(devSndRoot, "pcmC1D0c"), "")
 
 	_, err := Resolve(hwAddrCard1)
 	if err == nil {
