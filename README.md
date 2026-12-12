@@ -72,6 +72,12 @@ for {
 - [Performance](doc/performance.md): CPU and memory compared with malgo/miniaudio
 - [API reference](https://pkg.go.dev/github.com/tphakala/go-audio-capture) on pkg.go.dev
 
+## Sponsor
+
+go-audio-capture is maintained in my own time. If it is useful to you or your project, you can support continued maintenance through GitHub Sponsors; sponsorship is entirely optional and never gates any feature.
+
+[![Sponsor on GitHub](https://img.shields.io/github/sponsors/tphakala?logo=githubsponsors&color=ea4aaa&label=Sponsor%20%40tphakala)](https://github.com/sponsors/tphakala)
+
 ## License
 
 [MIT](LICENSE)
