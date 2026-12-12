@@ -45,6 +45,22 @@ for {
 
 `Stream.Negotiated` reports what the hardware agreed to.
 
+### Lost frames (Linux)
+
+`Read` returns the next audio after an overrun, so frames counted from its results alone fall behind the clock. `Stream.LostFrames()` is the running total of frames lost to overruns, system suspends and restarted stalls. It is updated before the `Read` that recovered returns, so adding it keeps a position on the capture clock:
+
+```go
+// var delivered int64, declared before the read loop
+frames, err := s.Read(buf)
+if err != nil {
+    log.Fatal(err)
+}
+pos := delivered + int64(s.LostFrames()) // frames from Start to buf[0]
+delivered += int64(frames)
+```
+
+The number is an estimate, not a sample count ([how exact it is](errors.md#recovery-inside-read-linux)). On Windows it is always 0.
+
 ## Period and buffer size
 
 On Linux, `Config.PeriodFrames` and `Config.Periods` default to a 20 ms period and 4 periods. They are targets: a period below 1 ms or a buffer below 20 ms is raised, the device may adjust the result to the nearest values it accepts, and `Negotiated` reports what it granted.

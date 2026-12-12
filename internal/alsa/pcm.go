@@ -340,7 +340,7 @@ func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods
 	}
 
 	// Software params: wake once per period, and set the start threshold above
-	// the buffer so capture starts only on an explicit Start, never implicitly.
+	// the buffer so that only START starts capture, or a read of more than the buffer.
 	if err := p.setSwParams(n); err != nil {
 		return Negotiated{}, err
 	}
@@ -353,19 +353,24 @@ func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods
 }
 
 // setSwParams sets avail_min to the period size and start_threshold past the
-// buffer boundary so START is always explicit. stop_threshold is the buffer
-// size (the alsa-lib default): once the buffer fills, the kernel stops the
-// stream in XRUN, the next read fails with EPIPE, and Recover restarts it and
-// counts the overrun. A threshold at or past sw_params.Boundary (the
-// pointer-wrap boundary, far larger than the buffer) never stops the stream,
-// so the hardware silently overwrites unread audio and no overrun is ever
-// reported.
+// buffer size, so a read starts capture by itself only when it asks for more than
+// the buffer; otherwise START does. stop_threshold is the buffer size (the
+// alsa-lib default): once the buffer fills, the kernel stops the stream in XRUN,
+// the next read fails with EPIPE, and Recover restarts it and counts the overrun.
+// A threshold at or past sw_params.Boundary (the pointer-wrap boundary, far
+// larger than the buffer) never stops the stream, so the hardware silently
+// overwrites unread audio and no overrun is ever reported. tstamp_type selects
+// CLOCK_MONOTONIC for trigger_tstamp, because the default is wall-clock time,
+// which NTP steps; the kernel reads the field only from a caller whose proto
+// states protocol 2.0.12 or later, and uses proto for nothing else.
 func (p *PCM) setSwParams(n Negotiated) error {
 	sw := SwParams{
 		AvailMin:       uframes(n.PeriodFrames),
 		StartThreshold: uframes(n.BufferFrames) + 1,
 		StopThreshold:  uframes(n.BufferFrames),
 		Boundary:       boundary(uframes(n.BufferFrames)),
+		Proto:          swProtoTstampType,
+		TstampType:     tstampMonotonic,
 	}
 	if err := p.guardedIoctl(iocSwParams, unsafe.Pointer(&sw)); err != nil {
 		return &ioctlError{Op: "SW_PARAMS", Err: err}

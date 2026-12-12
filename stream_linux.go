@@ -21,6 +21,7 @@ type pcm interface {
 	Start() error
 	ReadI(buf []byte, frames int) (int, error)
 	Recover(err error) error
+	Status() (alsa.Status, error)
 	Probe() error
 	Close() error
 }
@@ -43,15 +44,33 @@ var openPCM = func(card, device int) (pcm, error) {
 	return p, nil
 }
 
-// monoBase anchors monoNow. time.Since reads the monotonic clock, so wall-clock
-// steps (NTP, a manual change) cannot make the shortfall window look short or
-// long.
-var monoBase = time.Now()
+// monoNow returns CLOCK_MONOTONIC in nanoseconds: the clock that setSwParams in
+// internal/alsa selects for trigger_tstamp, so the two compare directly, and one
+// that wall-clock steps (NTP, a manual change) do not move.
+func monoNow() int64 { return clockNow(unix.CLOCK_MONOTONIC) }
 
-// monoNow returns monotonic nanoseconds. It is a package var so tests drive the
-// shortfall window with a fake clock instead of sleeping; the real one is a vDSO
-// read and does not allocate.
-var monoNow = func() int64 { return int64(time.Since(monoBase)) }
+// sleepTime returns how long the system has been suspended since boot, in
+// nanoseconds: CLOCK_MONOTONIC stops during a suspend and CLOCK_BOOTTIME does not.
+// A pause of the process between the two reads only makes the difference larger, so
+// the smallest of a few is the one without a pause.
+func sleepTime() int64 {
+	slept := int64(math.MaxInt64)
+	for range 3 {
+		mono := clockNow(unix.CLOCK_MONOTONIC)
+		slept = min(slept, clockNow(unix.CLOCK_BOOTTIME)-mono)
+	}
+	return slept
+}
+
+// clockNow reads a kernel clock in nanoseconds. It is a system call and does not
+// allocate. It cannot fail here: both clocks exist on every supported kernel. It is
+// a package var so tests drive the shortfall window and the loss estimate with a
+// fake clock instead of sleeping.
+var clockNow = func(id int32) int64 {
+	var ts unix.Timespec
+	_ = unix.ClockGettime(id, &ts)
+	return ts.Nano()
+}
 
 // Shortfall check parameters. The hardware pointer of some drivers advances
 // slower than real time for a small period geometry, so ReadI keeps succeeding on
@@ -73,13 +92,19 @@ type Stream struct {
 	cfg        Config
 	frameBytes int
 	xruns      atomic.Uint64
+	lost       atomic.Uint64
 	closed     atomic.Bool
 
 	// Shortfall window, touched only by Read (single-consumer). See checkShortfall.
 	window    int64 // window length in ns: max(2 s, 20 x buffer duration)
 	winOn     bool  // the window has started (lazily, at a successful read)
-	winStart  int64 // monoNow at the window start
-	winFrames int64 // frames Read returned since winStart
+	winStart  int64 // entry of the ReadI that opened the window
+	winFrames int64 // frames returned by that ReadI and the ones after it
+
+	// Loss accounting, set by Start before the first Read and touched only by Read
+	// after that. See countLost.
+	last  position // the entry of the last successful ReadI, or the end of the last counted gap when that is later; at is 0 before Start
+	slept int64    // sleepTime already accounted for
 }
 
 // shortfallWindow returns the shortfall window length in nanoseconds for a
@@ -324,12 +349,16 @@ func (s *Stream) Start() error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
+	// Taken before START: capture may overrun or be suspended before the process
+	// gets to run again.
+	origin, slept := s.originAt(monoNow()), sleepTime()
 	if err := s.pcm.Start(); err != nil {
 		// A device unplugged between Open and Start surfaces as ErrDeviceGone when
 		// START fails with ENODEV, or with EBADFD confirmed by the probe, as in Read.
 		// Unlike Open, an EIO is not probed and is returned as is.
 		return s.terminalError(err)
 	}
+	s.last, s.slept = origin, slept
 	return nil
 }
 
@@ -337,23 +366,25 @@ func (s *Stream) Start() error {
 // read. It blocks until at least one period is available. Recoverable failures
 // are handled internally and counted (see Xruns): an overrun is restarted, a
 // system suspend is resumed, and a stalled stream (EIO, the kernel's read
-// timeout) gets one restart. Recovery is bounded per call: a second stall, or
-// more than a handful of recoveries without any frames being delivered, returns
-// a *StallError (which unwraps to ErrDeviceStalled and to the last errno); if
-// one PVERSION probe at that point finds the device gone, it returns
-// ErrDeviceGone instead. Read also compares the frames it delivers with
+// timeout) gets one restart. A process that was paused for longer than the buffer
+// (SIGSTOP, the freezer) comes back to an overrun. LostFrames (Linux only)
+// estimates the frames lost to each of these. Recovery is bounded per call: a
+// second stall, or more than a handful of recoveries without any frames being
+// delivered, returns a *StallError (which unwraps to ErrDeviceStalled and to the
+// last errno); if one PVERSION probe at that point finds the device gone, it
+// returns ErrDeviceGone instead. Read also compares the frames it delivers with
 // wall-clock time: over a window of at least 2 s (and 20 buffers) it returns a
 // *ShortfallError, which also unwraps to ErrDeviceStalled, when the device
 // delivered more than 10% plus one buffer fewer frames than the rate implies (a
 // period geometry the driver accepts can make its hardware pointer run slower
 // than real time without any overrun, and delivery can stop for longer than that
 // and go on with no error). The window starts at the first successful Read and
-// restarts after every recovery. Read returns ErrClosed when the stream is
-// closed and ErrDeviceGone when the device disappears (e.g. a USB capture device
+// restarts after every recovery. Read returns ErrClosed when the stream is closed
+// and ErrDeviceGone when the device disappears (e.g. a USB capture device
 // unplugged mid-stream, including while Read is parked in the driver); any other
-// unrecoverable error is returned unchanged. Any returned error leaves the
-// stream unusable (a short read, fewer frames than requested, is not an error
-// and returns a nil error): the caller must Close it (Read does not release the
+// unrecoverable error is returned unchanged. Any returned error leaves the stream
+// unusable (a short read, fewer frames than requested, is not an error and
+// returns a nil error): the caller must Close it (Read does not release the
 // device fd on its own) and, to resume, Open a new stream.
 func (s *Stream) Read(buf []byte) (int, error) {
 	if s.closed.Load() {
@@ -364,10 +395,26 @@ func (s *Stream) Read(buf []byte) (int, error) {
 		return 0, nil
 	}
 	var recoveries, stalls int
+	var brk position
+	var slept int64
 	for {
+		unstarted := s.last.at == 0
+		if unstarted || recoveries > 0 {
+			slept = sleepTime() // before ReadI: a suspend during it is the next gap's
+		}
+		entered := monoNow()
 		n, err := s.pcm.ReadI(buf, frames)
 		if err == nil {
-			if serr := s.checkShortfall(n); serr != nil {
+			s.last = position{at: entered}
+			if unstarted {
+				// A read of more than the buffer starts a prepared stream by itself.
+				s.last, s.slept = s.originAt(entered), slept
+			}
+			s.last.unread -= int64(n)
+			if recoveries > 0 {
+				s.countLost(brk, slept, n)
+			}
+			if serr := s.checkShortfall(entered, n); serr != nil {
 				return 0, serr
 			}
 			return n, nil
@@ -384,6 +431,9 @@ func (s *Stream) Read(buf []byte) (int, error) {
 		if stall {
 			stalls++
 		}
+		if recoveries == 0 {
+			brk = s.breakPoint(stall)
+		}
 		recoveries++
 		if rerr := s.pcm.Recover(err); rerr != nil {
 			// A recovery ioctl failed: a concurrent Close fails it with EBADF,
@@ -399,36 +449,38 @@ func (s *Stream) Read(buf []byte) (int, error) {
 	}
 }
 
-// checkShortfall accounts n frames returned by a successful ReadI and, once a
-// window has elapsed, returns a *ShortfallError when the stream fell short of its
-// rate by more than the buffer plus the tolerance. The window starts at the first
-// successful read, not at Open or Start: a stream read without Start, or one that
+// checkShortfall accounts n frames returned by a successful ReadI that was entered
+// at entered and, once a window has elapsed, returns a *ShortfallError when the
+// stream fell short of its rate by more than the buffer plus the tolerance. The
+// window starts at the first successful read, not at Open or Start: a stream read without Start, or one that
 // sat idle before its first Read, would otherwise look like a long stretch with
 // nothing delivered. It restarts after every evaluation and after every Recover.
 // Frames that arrive while the caller is away from Read stay in the ring and the
 // next Read returns them, so a slow consumer does not trip it; one that is away
 // longer than the buffer gets an overrun, and the Recover restarts the window.
-// Everything is int64 integer arithmetic and one monotonic clock read, with no
+//
+// A window runs from the entry of one ReadI to the entry of another, and holds the
+// frames of every ReadI in between: those of the one just entered belong to the
+// next window. The return time would not do, because a process paused inside ReadI
+// (SIGSTOP, the freezer) gets its frames only after the pause. The ring overran
+// meanwhile, and the next ReadI fails with EPIPE, so no window spans the pause.
+// The price is that a gap is seen by the read after the one that waited.
+//
+// Everything is int64 integer arithmetic, with no clock read of its own and no
 // allocation on the passing path.
-func (s *Stream) checkShortfall(n int) error {
-	now := monoNow()
+func (s *Stream) checkShortfall(entered int64, n int) error {
 	if !s.winOn {
-		s.winOn, s.winStart, s.winFrames = true, now, 0
+		s.winOn, s.winStart, s.winFrames = true, entered, int64(n)
 		return nil
 	}
-	s.winFrames += int64(n)
-	elapsed := now - s.winStart
+	elapsed := entered - s.winStart
 	if elapsed < s.window {
+		s.winFrames += int64(n)
 		return nil
 	}
-	rate := int64(s.cfg.Rate)
-	// Whole seconds and the remainder are scaled apart: elapsed is the gap since
-	// the last evaluation, and elapsed * rate overflows int64 once that gap passes
-	// a few hours at 384 kHz.
-	secs, rem := elapsed/int64(time.Second), elapsed%int64(time.Second)
-	expected := secs*rate + rem*rate/int64(time.Second)
+	expected := framesIn(elapsed, s.cfg.Rate)
 	delivered := s.winFrames
-	s.winStart, s.winFrames = now, 0
+	s.winStart, s.winFrames = entered, int64(n)
 	if delivered+int64(s.cfg.BufferFrames) >= expected-expected*shortfallTolPercent/100 {
 		return nil
 	}
@@ -521,7 +573,8 @@ func deviceDisconnected(p prober) bool {
 }
 
 // Xruns returns the number of capture discontinuities recovered so far:
-// overruns, resumes after a system suspend, and restarted stalls.
+// overruns, resumes after a system suspend, and restarted stalls. LostFrames
+// gives their length, on Linux only.
 func (s *Stream) Xruns() uint64 { return s.xruns.Load() }
 
 // Close stops and closes the stream. It is idempotent and may be called from

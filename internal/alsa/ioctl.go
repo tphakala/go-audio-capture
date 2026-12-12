@@ -60,6 +60,7 @@ var (
 	iocHwParams    = ioc(iocRead|iocWrite, iocMagic, 0x11, unsafe.Sizeof(HwParams{}))
 	iocHwFree      = ioc(iocNone, iocMagic, 0x12, 0)
 	iocSwParams    = ioc(iocRead|iocWrite, iocMagic, 0x13, unsafe.Sizeof(SwParams{}))
+	iocStatus      = ioc(iocRead, iocMagic, 0x20, unsafe.Sizeof(pcmStatus{}))
 	iocPrepare     = ioc(iocNone, iocMagic, 0x40, 0)
 	iocStart       = ioc(iocNone, iocMagic, 0x42, 0)
 	iocDrop        = ioc(iocNone, iocMagic, 0x43, 0)

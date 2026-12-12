@@ -16,17 +16,33 @@ const (
 	nsPerSec        = int64(time.Second)
 )
 
-// fakeClock replaces the monoNow seam so a test advances time by exactly the
+// fakeClock replaces the clockNow seam so a test advances time by exactly the
 // amount each simulated read takes, with no sleeps. Start is far from zero so a
 // window that started at "time 0" by mistake would show.
-type fakeClock struct{ now int64 }
+type fakeClock struct {
+	now, slept int64 // CLOCK_MONOTONIC, and what CLOCK_BOOTTIME is ahead of it
+	pauseIn    int   // the process is paused right after this many more reads of the clock; 0 is never
+	pauseFor   int64
+}
 
 func withFakeClock(t *testing.T) *fakeClock {
 	t.Helper()
-	c := &fakeClock{now: 1_000_000 * nsPerSec}
-	prev := monoNow
-	monoNow = func() int64 { return c.now }
-	t.Cleanup(func() { monoNow = prev })
+	c := &fakeClock{now: 1_000_000 * nsPerSec, slept: 3600 * nsPerSec} // a host that has been suspended before
+	prev := clockNow
+	clockNow = func(id int32) int64 {
+		now := c.now
+		if id == unix.CLOCK_BOOTTIME {
+			now += c.slept
+		}
+		if c.pauseIn > 0 {
+			c.pauseIn--
+			if c.pauseIn == 0 {
+				c.now += c.pauseFor
+			}
+		}
+		return now
+	}
+	t.Cleanup(func() { clockNow = prev })
 	return c
 }
 
@@ -133,9 +149,10 @@ func TestShortfallCloseWinsOverFlag(t *testing.T) {
 	var s *Stream
 	paceFn := paced(c, 65, 100)
 	fp.readFn = func() (int, error) {
+		entered := c.now
 		n, err := paceFn()
-		// Close lands while the read that crosses the window is in flight.
-		if s.winOn && c.now-s.winStart >= s.window {
+		// Close lands while the read that ends the window is in flight.
+		if s.winOn && entered-s.winStart >= s.window {
 			_ = s.Close()
 		}
 		return n, err
@@ -346,6 +363,28 @@ func TestShortfallThresholdIsTolerancePlusBuffer(t *testing.T) {
 				t.Errorf("flagged = %v (err %v), want %v", flagged, err, tc.wantFlag)
 			}
 		})
+	}
+}
+
+func TestShortfallReadSizesMayDiffer(t *testing.T) {
+	// The frames of a window must be the ones its time covers: a read that blocks
+	// for longer than a window, followed by one of a single period, is real time.
+	c := withFakeClock(t)
+	fp := &fakePCM{}
+	calls := 0
+	fp.readFn = func() (int, error) {
+		n := int64(shortfallPeriod)
+		if calls%2 == 0 {
+			n = 3 * shortfallRate
+		}
+		calls++
+		c.now += n * nsPerSec / shortfallRate
+		return int(n), nil
+	}
+	s, _ := newShortfallStream(t, fp, 0, 0)
+	buf := make([]byte, 3*shortfallRate*s.frameBytes)
+	if err := readFor(c, s, buf, time.Minute); err != nil {
+		t.Fatalf("reads of different sizes at real time flagged: %v", err)
 	}
 }
 

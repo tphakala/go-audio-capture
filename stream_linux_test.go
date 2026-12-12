@@ -118,6 +118,10 @@ func (f *fakePCM) Recover(err error) error {
 	}
 	return err
 }
+func (f *fakePCM) Status() (alsa.Status, error) {
+	return alsa.Status{Running: true}, nil
+}
+
 func (f *fakePCM) Probe() error {
 	f.probes++
 	if f.probeFn != nil {

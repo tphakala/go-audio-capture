@@ -1,0 +1,483 @@
+//go:build linux
+
+package capture
+
+import (
+	"errors"
+	"math/rand/v2"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/tphakala/go-audio-capture/internal/alsa"
+)
+
+const ms = int64(time.Millisecond)
+
+// ringPCM models a capture stream on the fake clock: the device fills the ring at
+// exactly the nominal rate from START, an unread buffer's worth stops it, and the
+// pointers freeze at the stop. That is the part of the kernel LostFrames relies
+// on, so a test can compare the count with what the model really lost.
+type ringPCM struct {
+	fakePCM
+	c         *fakeClock
+	started   int64 // START, where both pointers were zero; 0 before it
+	read      int64 // frames returned since then
+	stopped   int64 // when the stream stopped; 0 while it runs
+	stopErr   error // what ReadI returns once stopped: EPIPE or ESTRPIPE
+	stalled   int64 // from when the device is silent although the stream runs; 0 is never
+	restamped bool  // a suspend overwrote the time of an earlier overrun
+	sleptThen int64 // what the system had slept when a suspend stopped the stream
+
+	inStart    func()                 // happens between the device's start and the return of Start
+	lateBy     int64                  // the next successful ReadI returns this much later than its copy
+	sleepBy    int64                  // the system suspends for this long during the next successful ReadI
+	restartFor int64                  // the next Recover returns this long after START
+	silentIn   int64                  // the device goes silent this long after the next restart
+	statusIn   int                    // which of the next Status calls is late; 0 is none
+	statusLate int64                  // it returns this much later than its snapshot
+	resumes    bool                   // Recover resumes a suspend in place: the ring survives
+	stamp      func(stop int64) int64 // what trigger_tstamp reports for a stop; nil is the stop itself
+	statusErr  error
+}
+
+const ringFrames = 4 * shortfallPeriod
+
+// readTimeout is what READI_FRAMES waits for a silent device: 1.1 buffers, at
+// least 100 ms.
+const readTimeout = 100 * ms
+
+// end is the time up to which the device has captured.
+func (r *ringPCM) end() int64 {
+	switch {
+	case r.stopped != 0:
+		return r.stopped
+	case r.stalled != 0 && r.stalled < r.c.now:
+		return r.stalled
+	}
+	return r.c.now
+}
+
+// slept is what the system had slept at end.
+func (r *ringPCM) slept() int64 {
+	if r.stopped != 0 && errors.Is(r.stopErr, unix.ESTRPIPE) {
+		return r.sleptThen
+	}
+	return r.c.slept
+}
+
+func (r *ringPCM) avail() int64 {
+	return framesIn(r.end()-r.started, shortfallRate) - r.read
+}
+
+// update stops the stream at the moment the ring filled, as a period interrupt
+// would have.
+func (r *ringPCM) update() {
+	if r.stopped == 0 && r.avail() >= ringFrames {
+		r.stopped = r.started + (r.read+ringFrames)*nsPerSec/shortfallRate
+		r.stopErr = unix.EPIPE
+	}
+}
+
+// suspend is a system suspend, which also suspends and stamps a stream that an
+// overrun had stopped.
+func (r *ringPCM) suspend() {
+	r.update()
+	if r.stopped == 0 {
+		r.stopped, r.sleptThen = r.end(), r.c.slept
+	} else {
+		r.restamped = true
+	}
+	r.stopErr = unix.ESTRPIPE
+}
+
+func (r *ringPCM) restart() {
+	r.started, r.read, r.stopped, r.stalled, r.restamped = r.c.now, 0, 0, 0, false
+}
+
+func (r *ringPCM) Start() error {
+	r.c.now += 1000 // the device starts after the call did
+	r.restart()
+	if r.inStart != nil {
+		r.inStart()
+	}
+	return nil
+}
+
+func (r *ringPCM) ReadI(_ []byte, frames int) (int, error) {
+	r.c.now += 1000 // a system call takes time, so no two events share a stamp
+	if r.started == 0 {
+		r.restart() // a read past start_threshold starts a prepared stream
+		if r.inStart != nil {
+			r.c.now += 2 * ms
+			r.inStart() // the freezer's signal ends the wait
+			n := r.avail()
+			r.read += n
+			return int(n), nil
+		}
+	}
+	r.update()
+	if r.stopped != 0 {
+		return 0, r.stopErr
+	}
+	n := int64(frames)
+	if short := n - r.avail(); short > 0 {
+		full := r.c.now + (short*nsPerSec+shortfallRate-1)/shortfallRate
+		if r.stalled != 0 && full > r.stalled {
+			r.c.now = max(r.c.now, r.stalled) + readTimeout
+			if n = r.avail(); n == 0 {
+				return 0, unix.EIO
+			}
+		} else {
+			r.c.now = full
+		}
+	}
+	if r.lateBy != 0 || r.sleepBy != 0 { // the signal that stops the process also ends the wait
+		n = (n + 1) / 2
+	}
+	r.read += n
+	if r.sleepBy != 0 {
+		r.suspend()
+		r.c.slept += r.sleepBy
+		r.sleepBy = 0
+	}
+	r.c.now += r.lateBy
+	r.lateBy = 0
+	return int(n), nil
+}
+
+func (r *ringPCM) Recover(error) error {
+	r.c.now += ms // the restart takes time too
+	if r.resumes && errors.Is(r.stopErr, unix.ESTRPIPE) && r.stopped != 0 && !r.restamped {
+		// The device did not capture while stopped; move its origin past the gap.
+		r.started += r.c.now - r.stopped
+		r.stopped = 0
+		return nil
+	}
+	r.restart()
+	if r.silentIn != 0 {
+		r.stalled = r.c.now + r.silentIn
+	}
+	r.c.now += r.restartFor
+	r.restartFor, r.silentIn = 0, 0
+	return nil
+}
+
+func (r *ringPCM) Status() (alsa.Status, error) {
+	if r.statusErr != nil {
+		return alsa.Status{}, r.statusErr
+	}
+	r.update()
+	st := alsa.Status{Running: r.stopped == 0, Avail: r.avail(), Trigger: r.started}
+	switch {
+	case r.restamped:
+		st.Trigger = 0
+	case r.stopped != 0 && r.stamp != nil:
+		st.Trigger = r.stamp(r.stopped)
+	case r.stopped != 0:
+		st.Trigger = r.stopped
+	}
+	if r.statusIn > 0 {
+		r.statusIn--
+		if r.statusIn == 0 {
+			r.c.now += r.statusLate
+		}
+	}
+	return st, nil
+}
+
+// newRingStream opens and starts a stream on a fresh ringPCM with the default
+// geometry (960 x 4 at 48 kHz) and a fake clock.
+func newRingStream(t *testing.T) (*Stream, *ringPCM) {
+	t.Helper()
+	r := &ringPCM{c: withFakeClock(t)}
+	s := openLifecycleStream(t, r)
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return s, r
+}
+
+func mustRead(t *testing.T, s *Stream, buf []byte) int64 {
+	t.Helper()
+	n, err := s.Read(buf)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	return int64(n)
+}
+
+// TestLostFramesKeepsTheTimeline is the contract a consumer builds on: whatever
+// happens between reads, delivered + lost + still unread equals the time since
+// Start at the nominal rate. Where the kernel does not say when capture stopped,
+// or the process is paused while the loss is being taken, the count may fall short
+// by a buffer for that gap, but it never counts a moment twice.
+func TestLostFramesKeepsTheTimeline(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	for stream := range 8000 {
+		s, r := newRingStream(t)
+		begin, sleptBefore := r.started, r.c.slept
+		exact := stream%2 == 0
+		if !exact {
+			switch rng.IntN(3) {
+			case 0: // latched at START
+				r.stamp = func(int64) int64 { return r.started }
+			case 1: // on another clock
+				r.stamp = func(stop int64) int64 { return stop + 1<<60 }
+			}
+		}
+		var delivered, recoveries, short, allowed int64
+		for range 60 {
+			if rng.IntN(4) == 0 { // a second overrun before the first one's data arrives
+				r.restartFor = 100 * ms
+			}
+			event := rng.IntN(6)
+			if r.stalled != 0 {
+				event = -1
+			}
+			switch event {
+			case 0: // the consumer is away, for up to three buffers
+				r.c.now += rng.Int64N(240 * ms)
+			case 1: // the process is paused inside ReadI after the copy
+				r.lateBy = 1 + rng.Int64N(240*ms)
+			case 2:
+				r.update()
+				if exact && r.stopped != 0 {
+					break // the suspend would hide when the overrun was
+				}
+				r.suspend()
+				r.c.slept += rng.Int64N(10 * nsPerSec)
+				r.resumes = rng.IntN(2) == 0
+			case 3: // the process is paused around one of the clock reads
+				if !exact {
+					r.c.pauseIn, r.c.pauseFor = 1+rng.IntN(12), rng.Int64N(240*ms)
+					r.statusIn, r.statusLate = 1+rng.IntN(3), rng.Int64N(240*ms)
+				}
+			case 4: // a system suspend during the read
+				r.sleepBy = 1 + rng.Int64N(10*nsPerSec)
+			case 5: // the device goes silent, until a restart or again soon after it
+				r.update()
+				if !exact && r.stopped == 0 {
+					r.stalled, r.silentIn = r.c.now, rng.Int64N(2)*(ms+rng.Int64N(60*ms))
+					// The consumer keeps reading meanwhile: silence that passes between two
+					// reads that still find frames is not counted.
+					r.lateBy, r.sleepBy, r.statusIn, r.c.pauseIn = 0, 0, 0, 0
+				}
+			}
+			before := s.Xruns()
+			delivered += mustRead(t, s, make([]byte, 2*(1+rng.IntN(1920))))
+			events := int64(s.Xruns() - before)
+			recoveries += events
+			if !exact && events > 0 {
+				allowed += 2 * ringFrames // one at each end of the gap
+			}
+			r.update()
+			if r.stalled != 0 || !exact && r.stopped != 0 {
+				continue // how far this gap is counted shows only once it has ended
+			}
+			want := framesIn(r.end()-begin+r.slept()-sleptBefore, shortfallRate)
+			diff := delivered + int64(s.LostFrames()) + r.avail() - want
+			// Each recovery rounds its times to whole frames.
+			rounding := 3*recoveries + 1
+			if diff > rounding || diff < short-rounding-allowed {
+				t.Fatalf("stream %d after %d recoveries: delivered %d + lost %d + unread %d is %+d off, was %+d", stream, recoveries, delivered, s.LostFrames(), r.avail(), diff, short)
+			}
+			short, allowed = min(diff, 0), 0
+		}
+	}
+}
+
+// TestLostFramesWithoutAStopTime covers the gaps where the kernel does not say
+// when delivery broke. The estimate then counts from the last read, which for a
+// reader that keeps up is the same number.
+func TestLostFramesWithoutAStopTime(t *testing.T) {
+	overrun := func(r *ringPCM, _ func()) { r.c.now += 300 * ms }
+	latched := func(r *ringPCM) { r.stamp = func(int64) int64 { return r.started } }
+	for _, tt := range []struct {
+		name    string
+		setup   func(r *ringPCM)
+		gap     func(r *ringPCM, read func())
+		missing int64 // frames each gap may be short by
+	}{
+		{"stamp latched at START", latched, overrun, 0},
+		{"stamp on another clock", func(r *ringPCM) { r.stamp = func(stop int64) int64 { return stop + 1<<60 } }, overrun, 0},
+		{"STATUS fails", func(r *ringPCM) { r.statusErr = unix.EIO }, overrun, 0},
+		{"stall", func(*ringPCM) {}, func(r *ringPCM, _ func()) { r.stalled = r.c.now }, 0},
+		{"stamp latched, short read", latched, func(r *ringPCM, read func()) {
+			r.lateBy = 1
+			read()
+			r.c.now += 300 * ms
+		}, 0},
+		// 40 ms of the ring is unread after the read, so it fills 40 ms later and the
+		// 5 ms until the next Read is all the estimate cannot see.
+		{"stamp latched, reader behind", latched, func(r *ringPCM, read func()) {
+			r.c.now += 60 * ms
+			read()
+			r.c.now += 45 * ms
+		}, 6 * shortfallRate / 1000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, r := newRingStream(t)
+			tt.setup(r)
+			buf := make([]byte, shortfallPeriod*s.frameBytes)
+			begin := r.c.now
+			var delivered int64
+			read := func() { delivered += mustRead(t, s, buf) }
+			// Two gaps, so the second one meets the state the first recovery left.
+			for range 2 {
+				for range 5 {
+					read()
+				}
+				tt.gap(r, read)
+				read()
+			}
+			if s.Xruns() != 2 {
+				t.Fatalf("Xruns = %d, want 2", s.Xruns())
+			}
+			want := framesIn(r.c.now-begin, shortfallRate)
+			if got := delivered + int64(s.LostFrames()); got < want-2*tt.missing-10 || got > want+10 {
+				t.Errorf("delivered %d + lost %d = %d, want %d", delivered, s.LostFrames(), got, want)
+			}
+		})
+	}
+}
+
+// TestLostFramesFromTheFirstFrame covers the first gap of a stream, where no Read
+// has fixed a point on the timeline yet, or none but the one that started it.
+func TestLostFramesFromTheFirstFrame(t *testing.T) {
+	pause := func(r *ringPCM) { r.c.now += 1500 * ms }
+	suspend := func(r *ringPCM) {
+		r.c.now += ms
+		r.suspend()
+		r.c.slept += 10 * nsPerSec
+	}
+	for _, tt := range []struct {
+		name    string
+		latched bool             // the stop is stamped with the time of START
+		noStart bool             // the first Read starts the stream
+		inStart func(r *ringPCM) // what happens before the call that starts it returns
+	}{
+		{name: "plain"},
+		{name: "paused in Start", inStart: pause},
+		{name: "paused in Start, stamp latched", latched: true, inStart: pause},
+		{name: "suspended in Start", inStart: suspend},
+		{name: "silent from Start", inStart: func(r *ringPCM) { r.stalled = r.c.now }},
+		{name: "Read without Start", noStart: true},
+		{name: "Read without Start, stamp latched", latched: true, noStart: true},
+		{name: "suspended in a Read without Start", noStart: true, inStart: suspend},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &ringPCM{c: withFakeClock(t)}
+			s := openLifecycleStream(t, r)
+			sleptBefore := r.c.slept
+			var delivered int64
+			if tt.latched {
+				r.stamp = func(int64) int64 { return r.started }
+			}
+			if tt.inStart != nil {
+				r.inStart = func() { tt.inStart(r) }
+			}
+			if tt.noStart {
+				delivered = mustRead(t, s, make([]byte, (ringFrames+1)*s.frameBytes))
+			} else if err := s.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			begin := r.started
+			r.c.now += 300 * ms
+			delivered += mustRead(t, s, make([]byte, shortfallPeriod*s.frameBytes))
+			want := framesIn(r.c.now-begin+r.c.slept-sleptBefore, shortfallRate)
+			if got := delivered + int64(s.LostFrames()); got < want-ms*shortfallRate/nsPerSec-5 || got > want+5 {
+				t.Errorf("delivered %d + lost %d = %d, want %d", delivered, s.LostFrames(), got, want)
+			}
+		})
+	}
+}
+
+// TestClocks pins which clocks the estimate reads: trigger_tstamp is on
+// CLOCK_MONOTONIC, and only CLOCK_BOOTTIME goes on in a system suspend.
+func TestClocks(t *testing.T) {
+	read := func(id int32) int64 {
+		var ts unix.Timespec
+		if err := unix.ClockGettime(id, &ts); err != nil {
+			t.Fatalf("ClockGettime(%d): %v", id, err)
+		}
+		return ts.Nano()
+	}
+	before := read(unix.CLOCK_MONOTONIC)
+	now := monoNow()
+	if after := read(unix.CLOCK_MONOTONIC); now < before || now > after {
+		t.Errorf("monoNow = %d, want CLOCK_MONOTONIC, between %d and %d", now, before, after)
+	}
+	mono := read(unix.CLOCK_MONOTONIC)
+	slept := sleepTime()
+	// The reads of mono and boot enclose those of sleepTime, so a slow run only
+	// widens the bound.
+	if most := read(unix.CLOCK_BOOTTIME) - mono; slept < 0 || slept > most {
+		t.Errorf("sleepTime = %d, want at most %d and not negative", slept, most)
+	}
+	withFakeClock(t).slept = 5 * nsPerSec
+	if got := sleepTime(); got != 5*nsPerSec {
+		t.Errorf("sleepTime = %d with CLOCK_BOOTTIME 5 s ahead of CLOCK_MONOTONIC, want %d", got, 5*nsPerSec)
+	}
+}
+
+func TestLostFramesIgnoresFailedAndUnstartedReads(t *testing.T) {
+	c := withFakeClock(t)
+	fails, each := 0, int64(0) // how many reads fail next, and how long each takes
+	f := &fakePCM{readFn: func() (int, error) {
+		if fails > 0 {
+			fails--
+			c.now += each
+			return 0, unix.EPIPE
+		}
+		return 480, nil
+	}}
+	s := openLifecycleStream(t, f)
+	buf := make([]byte, 480*2)
+	// Nothing was being captured before Start, so a recovery there loses nothing.
+	// The recovery starts the stream, so the next one is a gap like any other.
+	for range 2 {
+		fails = 1
+		if _, err := s.Read(buf); err != nil {
+			t.Fatalf("Read before Start: %v", err)
+		}
+	}
+	if got := s.LostFrames(); got != 0 {
+		t.Errorf("LostFrames = %d after two recoveries before Start, want 0", got)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	fails, each = maxRecoveriesWithoutData+1, 100*ms
+	if _, err := s.Read(buf); err == nil {
+		t.Fatal("Read = nil error, want a stall")
+	}
+	if got := s.LostFrames(); got != 0 {
+		t.Errorf("LostFrames = %d after a failed Read, want 0", got)
+	}
+}
+
+// TestPausedProcessIsAnOverrunNotAShortfall pins a partial READI_FRAMES that
+// returns only when the paused process runs again (SIGSTOP, the freezer), past the
+// end of the shortfall window. The stream has stopped with an overrun by then,
+// which the next Read recovers.
+func TestPausedProcessIsAnOverrunNotAShortfall(t *testing.T) {
+	s, r := newRingStream(t)
+	buf := make([]byte, shortfallPeriod*s.frameBytes)
+	begin := r.c.now
+	var delivered int64
+	for r.c.now-begin < 1900*ms {
+		delivered += mustRead(t, s, buf)
+	}
+	r.lateBy = 1500 * ms
+	delivered += mustRead(t, s, buf)
+	delivered += mustRead(t, s, buf)
+	if s.Xruns() != 1 {
+		t.Errorf("Xruns = %d, want 1", s.Xruns())
+	}
+	want := framesIn(r.c.now-begin, shortfallRate)
+	if got := delivered + int64(s.LostFrames()); got < want-10 || got > want+10 {
+		t.Errorf("delivered %d + lost %d = %d, want %d", delivered, s.LostFrames(), got, want)
+	}
+}

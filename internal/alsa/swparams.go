@@ -2,11 +2,18 @@
 
 package alsa
 
+const (
+	swProtoTstampType = 2<<16 | 0<<8 | 12 // SNDRV_PROTOCOL_VERSION(2, 0, 12)
+	tstampMonotonic   = 1                 // SNDRV_PCM_TSTAMP_TYPE_MONOTONIC
+)
+
 // SwParams mirrors struct snd_pcm_sw_params. This backend configures AvailMin
-// (wakeup threshold), StartThreshold (set high so capture starts only on an
-// explicit START), StopThreshold (the buffer size, so an overrun stops the
-// stream and is reported) and Boundary (the pointer-wrap boundary); the rest
-// are carried so the struct matches the kernel ABI. Boundary and the threshold fields are snd_pcm_uframes_t (see
+// (wakeup threshold), StartThreshold (above the buffer size, so capture starts on
+// an explicit START or on a read of more than the buffer), StopThreshold (the
+// buffer size, so an overrun stops the stream and is reported), Boundary (the
+// pointer-wrap boundary), and Proto and TstampType (together the clock of
+// trigger_tstamp in STATUS); the rest are carried so the struct matches the
+// kernel ABI. Boundary and the threshold fields are snd_pcm_uframes_t (see
 // uframes: 8-byte unsigned long on LP64, 4-byte on ILP32), which changes the
 // field offsets and the struct size between word sizes. Offsets are asserted per
 // word size in layout_{lp64,ilp32}_test.go.
