@@ -325,8 +325,9 @@ func (s *Stream) Start() error {
 		return ErrClosed
 	}
 	if err := s.pcm.Start(); err != nil {
-		// A device unplugged between Open and Start surfaces as ErrDeviceGone
-		// (ENODEV, or EBADFD confirmed by the probe), as it does at Open and Read.
+		// A device unplugged between Open and Start surfaces as ErrDeviceGone when
+		// START fails with ENODEV, or with EBADFD confirmed by the probe, as in Read.
+		// Unlike Open, an EIO is not probed and is returned as is.
 		return s.terminalError(err)
 	}
 	return nil
