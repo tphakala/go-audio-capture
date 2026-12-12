@@ -96,6 +96,20 @@ func TestDevicesWithNoCards(t *testing.T) {
 	}
 }
 
+// TestDevicesUnreadableCardsIsError checks that a "cards" file that exists but
+// cannot be read is never taken for zero devices, even with no capture node to
+// contradict it. A directory in its place fails the read for root too.
+func TestDevicesUnreadableCardsIsError(t *testing.T) {
+	proc := t.TempDir()
+	mkdirAll(t, filepath.Join(proc, "cards"))
+	setRoots(t, proc, absentSysRoot(t))
+
+	devs, err := Devices()
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Devices() = %v, %v; want the read error", devs, err)
+	}
+}
+
 // TestDeviceIDWithoutALSAIsNotFound checks that a persisted id on a host with no
 // ALSA reads as a device that is not attached, for both id forms and from Open.
 func TestDeviceIDWithoutALSAIsNotFound(t *testing.T) {
