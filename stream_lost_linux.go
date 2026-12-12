@@ -68,12 +68,13 @@ func (s *Stream) breakPoint(stall bool) position {
 	return last
 }
 
-// isStop reports whether st.Trigger is the time the stream stopped. The stream had
-// not stopped by s.last (READI_FRAMES succeeds only on a stream that was running
-// when it was entered; see originAt for the first one), so the stop is later than
-// that. An earlier stamp is the START one (HDA latches it there on v5.10 and
-// v6.1), and one after now is on another clock. The return of that ReadI would not
-// do as the bound: a process paused inside it gets its frames long after the stop.
+// isStop reports whether st.Trigger is the time the stream stopped. The stream
+// had not stopped before s.last (READI_FRAMES succeeds only on a stream that was
+// running when it was entered; see originAt for the first one), so a new stop is
+// later than that. An earlier stamp is the START one (HDA latches it there on
+// v5.10 and v6.1), and one after now is on another clock. The return of that
+// ReadI would not do as the bound: a process paused inside it gets its frames
+// long after the stop.
 func (s *Stream) isStop(st alsa.Status, now int64) bool {
 	return !st.Running && st.Trigger > s.last.at && st.Trigger <= now
 }
