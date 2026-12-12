@@ -209,8 +209,8 @@ func TestRejectsValuesPastInt32(t *testing.T) {
 	if strconv.IntSize == 32 {
 		t.Skip("an int cannot exceed the limit on this build")
 	}
-	// Each value wraps to a valid one when narrowed to 32 bits, which is how
-	// 2^32+48000 opened at 48 kHz. The addition is done in int64 so the file
+	// Each value past 2^32 wraps to a valid one when narrowed to 32 bits, which is
+	// how 2^32+48000 opened at 48 kHz. The addition is done in int64 so the file
 	// compiles on 32-bit builds.
 	wrap := func(v int64) int { return int(1<<32 + v) }
 	withOpenPCM(t, func(_, _ int) (pcm, error) {
@@ -235,6 +235,8 @@ func TestRejectsValuesPastInt32(t *testing.T) {
 	wantField("periodFrames", openWith(func(c *Config) { c.PeriodFrames = wrap(480) }))
 	wantField("periods", openWith(func(c *Config) { c.Periods = wrap(4) }))
 	wantField("bufferFrames", openWith(func(c *Config) { c.BufferFrames = wrap(3840) }))
+	// 2^31, the first value above the limit, fits the kernel's unsigned fields.
+	wantField("bufferFrames", openWith(func(c *Config) { c.BufferFrames = wrap(-1 << 31) }))
 	_, err := SupportedRates(hwAddrCard1, wrap(1), FormatS16LE)
 	wantField("channels", err)
 }

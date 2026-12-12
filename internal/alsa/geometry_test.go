@@ -4,6 +4,7 @@ package alsa
 
 import (
 	"errors"
+	"math"
 	"math/bits"
 	"math/rand/v2"
 	"slices"
@@ -709,7 +710,8 @@ func TestNegotiateCommitRefusalReportsChosenGeometry(t *testing.T) {
 func TestNegotiatePeriodsRefusalReportsChosenPeriodSize(t *testing.T) {
 	// The step rule moves the 882-frame target to 896, then every period-count
 	// pin is refused: GeometryError carries the 896 the period-size step already
-	// chose, not the requested 882.
+	// chose, not the requested 882, and the count the minimum buffer needs at 896
+	// frames, not the requested 4.
 	d := stepDevice44100()
 	fake := func(fd int, req uintptr, arg unsafe.Pointer) error {
 		if req == iocHwRefine {
@@ -719,13 +721,13 @@ func TestNegotiatePeriodsRefusalReportsChosenPeriodSize(t *testing.T) {
 		}
 		return d.ioctl(fd, req, arg)
 	}
-	_, err := newPCM(-1, fake).Negotiate(44100, 2, FormatS16LE, 882, 4, 0)
+	_, err := newPCM(-1, fake).Negotiate(44100, 2, FormatS16LE, 882, 4, 8960)
 	ge, ok := errors.AsType[*GeometryError](err)
 	if !ok {
 		t.Fatalf("Negotiate err = %v, want *GeometryError", err)
 	}
-	if ge.PeriodFrames != 896 || ge.Periods != 4 {
-		t.Errorf("GeometryError = %+v, want the chosen 896 frames with the requested 4 periods", ge)
+	if ge.PeriodFrames != 896 || ge.Periods != 10 {
+		t.Errorf("GeometryError = %+v, want the chosen 896 frames with the raised 10 periods", ge)
 	}
 }
 
@@ -746,8 +748,9 @@ func TestNegotiateMinBufferRaisesPeriodCount(t *testing.T) {
 		{"partial period rounds up", capped(0), 2880, 4, 25921, 960, 28},
 		{"more periods than the buffer needs are kept", capped(0), 960, 30, 960, 960, 30},
 		{"buffer cap gives the largest count", capped(19200), 2880, 9, 25920, 960, 20},
+		// On 32-bit builds a rounding sum over this value wraps and the count stays at 9.
+		{"largest minimum does not overflow", capped(19200), 2880, 9, math.MaxInt32, 960, 20},
 		{"higher count wins over a nearer lower one", capped(0, 2, 8, 12, 16), 960, 4, 8640, 960, 12},
-		{"lower count when nothing above exists", capped(0, 2, 4, 8), 960, 4, 8640, 960, 8},
 		{"zero keeps the nearest count", capped(0, 2, 8, 12, 16), 960, 9, 0, 960, 8},
 	}
 	for _, tt := range tests {

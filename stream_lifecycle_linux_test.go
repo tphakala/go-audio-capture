@@ -255,7 +255,13 @@ func TestStartEBADFDProbe(t *testing.T) {
 func TestOpenNegotiateRemovalProbe(t *testing.T) {
 	for _, errno := range []unix.Errno{unix.EBADFD, unix.EIO} {
 		t.Run(errno.Error(), func(t *testing.T) {
-			fp := &fakePCM{negErr: &recoverError{errno}, probeFn: func() error { return unix.ENODEV }}
+			fp := &fakePCM{negErr: &recoverError{errno}}
+			fp.probeFn = func() error {
+				if fp.closeCalls > 0 {
+					return unix.EBADF // a closed PCM cannot tell that the device is gone
+				}
+				return unix.ENODEV
+			}
 			defer swapOpenPCM(fp)()
 			_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
 			if !errors.Is(err, ErrDeviceGone) {
