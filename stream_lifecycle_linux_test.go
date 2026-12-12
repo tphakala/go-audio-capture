@@ -18,11 +18,11 @@ var errLoopGuard = errors.New("test: loop guard tripped")
 
 const loopGuardReads = 1000
 
-// openLifecycleStream opens a stream on fp with a 1-channel S16 config (2 bytes
+// openLifecycleStream opens a stream on p with a 1-channel S16 config (2 bytes
 // per frame) and registers Close for cleanup.
-func openLifecycleStream(t *testing.T, fp *fakePCM) *Stream {
+func openLifecycleStream(t *testing.T, p pcm) *Stream {
 	t.Helper()
-	withOpenPCM(t, func(_, _ int) (pcm, error) { return fp, nil })
+	withOpenPCM(t, func(_, _ int) (pcm, error) { return p, nil })
 	s, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
 	if err != nil {
 		t.Fatalf("Open: %v", err)

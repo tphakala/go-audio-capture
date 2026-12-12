@@ -551,7 +551,7 @@ func TestStatusDecodesPosition(t *testing.T) {
 			if req != iocStatus {
 				return unix.ENOTTY
 			}
-			*(*pcmStatus)(arg) = pcmStatus{State: tt.state, TriggerTstamp: timespec{Sec: 5000, Nsec: 7}, Avail: 1968}
+			*(*pcmStatus)(arg) = pcmStatus{State: tt.state, TriggerTstamp: unix.Timespec{Sec: 5000, Nsec: 7}, Avail: 1968}
 			return nil
 		})
 		st, err := p.Status()

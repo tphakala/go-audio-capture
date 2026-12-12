@@ -62,8 +62,7 @@ func (s *Stream) breakPoint(stall bool) position {
 // succeeds only on a stream that was running when it was entered, so the stop is
 // later than that. An earlier stamp is the START one (HDA latches it there on
 // v5.10 and v6.1), and one after now is on another clock. The return of that
-// ReadI would not do as the bound: a signal (SIGSTOP, the freezer before a
-// suspend) makes it return a partial count only when the process runs again, long
+// ReadI would not do as the bound: a process paused inside it gets its frames long
 // after the stop.
 func (s *Stream) isStop(st alsa.Status, now int64) bool {
 	return !st.Running && st.Trigger > s.readAt && st.Trigger <= now

@@ -35,12 +35,16 @@ type ringPCM struct {
 	statusErr  error
 }
 
-func (r *ringPCM) avail() int64 {
-	end := r.c.now
+// end is the time up to which the device has captured.
+func (r *ringPCM) end() int64 {
 	if r.stopped != 0 {
-		end = r.stopped
+		return r.stopped
 	}
-	return framesIn(end-r.started, shortfallRate) - r.read
+	return r.c.now
+}
+
+func (r *ringPCM) avail() int64 {
+	return framesIn(r.end()-r.started, shortfallRate) - r.read
 }
 
 // update stops the stream at the moment the ring filled, as a period interrupt
@@ -107,24 +111,15 @@ func (r *ringPCM) Status() (alsa.Status, error) {
 }
 
 // newRingStream opens and starts a stream on a fresh ringPCM with the default
-// geometry (960 x 4 at 48 kHz) and a fake suspend clock.
-func newRingStream(t *testing.T) (s *Stream, r *ringPCM, slept *int64) {
+// geometry (960 x 4 at 48 kHz) and a fake clock.
+func newRingStream(t *testing.T) (*Stream, *ringPCM) {
 	t.Helper()
-	r = &ringPCM{c: withFakeClock(t)}
-	slept = new(int64)
-	prev := sleepTime
-	sleepTime = func() int64 { return *slept }
-	t.Cleanup(func() { sleepTime = prev })
-	withOpenPCM(t, func(_, _ int) (pcm, error) { return r, nil })
-	s, err := Open(Config{Device: hwAddrCard1, Rate: shortfallRate, Channels: 1, Format: FormatS16LE})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
+	r := &ringPCM{c: withFakeClock(t)}
+	s := openLifecycleStream(t, r)
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	return s, r, slept
+	return s, r
 }
 
 func mustRead(t *testing.T, s *Stream, buf []byte) int64 {
@@ -142,7 +137,7 @@ func mustRead(t *testing.T, s *Stream, buf []byte) int64 {
 func TestLostFramesKeepsTheTimeline(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	for range 200 {
-		s, r, slept := newRingStream(t)
+		s, r := newRingStream(t)
 		begin := r.c.now
 		var delivered, events int64
 		for range 60 {
@@ -159,18 +154,14 @@ func TestLostFramesKeepsTheTimeline(t *testing.T) {
 				if r.stopped == 0 {
 					r.stopped, r.stopErr = r.c.now, unix.ESTRPIPE
 				}
-				*slept += rng.Int64N(10 * nsPerSec)
+				r.c.slept += rng.Int64N(10 * nsPerSec)
 				r.resumes = rng.IntN(2) == 0
 			}
 			before := s.Xruns()
 			delivered += mustRead(t, s, make([]byte, 2*(1+rng.IntN(1920))))
 			events += int64(s.Xruns() - before)
 			r.update()
-			now := r.c.now
-			if r.stopped != 0 {
-				now = r.stopped
-			}
-			want := framesIn(now-begin+s.slept, shortfallRate)
+			want := framesIn(r.end()-begin+r.c.slept, shortfallRate)
 			got := delivered + int64(s.LostFrames()) + r.avail()
 			// Each recovery rounds its times to whole frames.
 			if diff := got - want; diff < -3*events-1 || diff > 3*events+1 {
@@ -205,7 +196,7 @@ func TestLostFramesWithoutAStopTime(t *testing.T) {
 		}, 6 * shortfallRate / 1000},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			s, r, _ := newRingStream(t)
+			s, r := newRingStream(t)
 			tt.setup(r)
 			buf := make([]byte, shortfallPeriod*s.frameBytes)
 			begin := r.c.now
@@ -231,7 +222,7 @@ func TestLostFramesWithoutAStopTime(t *testing.T) {
 }
 
 func TestLostFramesIgnoresFailedAndUnstartedReads(t *testing.T) {
-	withFakeClock(t)
+	withFakeClock(t).slept = 3600 * nsPerSec
 	fails := 0
 	f := &fakePCM{readFn: func() (int, error) {
 		if fails > 0 {
@@ -245,9 +236,6 @@ func TestLostFramesIgnoresFailedAndUnstartedReads(t *testing.T) {
 	// Nothing was being captured before Start, so a recovery there loses nothing.
 	// The recovery starts the stream, so the next one is a gap like any other: what
 	// the system slept before this stream existed is not part of it.
-	prev := sleepTime
-	sleepTime = func() int64 { return 3600 * nsPerSec }
-	t.Cleanup(func() { sleepTime = prev })
 	for range 2 {
 		fails = 1
 		if _, err := s.Read(buf); err != nil {
@@ -274,7 +262,7 @@ func TestLostFramesIgnoresFailedAndUnstartedReads(t *testing.T) {
 // window then spans the pause, but the stream has already stopped with an overrun,
 // which the next Read recovers.
 func TestPausedProcessIsAnOverrunNotAShortfall(t *testing.T) {
-	s, r, _ := newRingStream(t)
+	s, r := newRingStream(t)
 	buf := make([]byte, shortfallPeriod*s.frameBytes)
 	begin := r.c.now
 	var delivered int64

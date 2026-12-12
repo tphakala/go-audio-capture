@@ -19,14 +19,15 @@ const (
 // fakeClock replaces the monoNow seam so a test advances time by exactly the
 // amount each simulated read takes, with no sleeps. Start is far from zero so a
 // window that started at "time 0" by mistake would show.
-type fakeClock struct{ now int64 }
+type fakeClock struct{ now, slept int64 } // monoNow and sleepTime
 
 func withFakeClock(t *testing.T) *fakeClock {
 	t.Helper()
 	c := &fakeClock{now: 1_000_000 * nsPerSec}
-	prev := monoNow
+	prevNow, prevSleep := monoNow, sleepTime
 	monoNow = func() int64 { return c.now }
-	t.Cleanup(func() { monoNow = prev })
+	sleepTime = func() int64 { return c.slept }
+	t.Cleanup(func() { monoNow, sleepTime = prevNow, prevSleep })
 	return c
 }
 

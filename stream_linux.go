@@ -441,7 +441,6 @@ func (s *Stream) Read(buf []byte) (int, error) {
 // Frames that arrive while the caller is away from Read stay in the ring and the
 // next Read returns them, so a slow consumer does not trip it; one that is away
 // longer than the buffer gets an overrun, and the Recover restarts the window.
-// A stream the kernel has already stopped is never a shortfall, see below.
 // Everything is int64 integer arithmetic and one monotonic clock read, with no
 // allocation and no ioctl on the passing path.
 func (s *Stream) checkShortfall(n int) error {
@@ -461,11 +460,9 @@ func (s *Stream) checkShortfall(n int) error {
 	if delivered+int64(s.cfg.BufferFrames) >= expected-expected*shortfallTolPercent/100 {
 		return nil
 	}
-	// A signal ends the wait inside READI_FRAMES, which then returns the frames it
-	// has already copied. When that signal pauses the process (SIGSTOP, the
-	// freezer), ReadI returns them only once the process runs again, so the window
-	// spans the pause. The ring overran meanwhile: that is the next ReadI's EPIPE
-	// to recover and count, not a device running slow. A slow device is RUNNING.
+	// A process paused inside ReadI (SIGSTOP, the freezer) gets its frames only
+	// after the pause, so the window spans it. The ring overran meanwhile: that is
+	// the next ReadI's EPIPE to recover and count. A slow device is still RUNNING.
 	if st, err := s.pcm.Status(); err == nil && !st.Running {
 		return nil
 	}
