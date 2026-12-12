@@ -367,24 +367,24 @@ func (s *Stream) Start() error {
 // are handled internally and counted (see Xruns): an overrun is restarted, a
 // system suspend is resumed, and a stalled stream (EIO, the kernel's read
 // timeout) gets one restart. A process that was paused for longer than the buffer
-// (SIGSTOP, the freezer) comes back to an overrun. LostFrames estimates the
-// frames lost to each of these. Recovery is bounded per call: a second stall, or
-// more than a handful of recoveries without any frames being delivered, returns
-// a *StallError (which unwraps to ErrDeviceStalled and to the last errno); if
-// one PVERSION probe at that point finds the device gone, it returns
-// ErrDeviceGone instead. Read also compares the frames it delivers with
+// (SIGSTOP, the freezer) comes back to an overrun. LostFrames (Linux only)
+// estimates the frames lost to each of these. Recovery is bounded per call: a
+// second stall, or more than a handful of recoveries without any frames being
+// delivered, returns a *StallError (which unwraps to ErrDeviceStalled and to the
+// last errno); if one PVERSION probe at that point finds the device gone, it
+// returns ErrDeviceGone instead. Read also compares the frames it delivers with
 // wall-clock time: over a window of at least 2 s (and 20 buffers) it returns a
 // *ShortfallError, which also unwraps to ErrDeviceStalled, when the device
 // delivered more than 10% plus one buffer fewer frames than the rate implies (a
 // period geometry the driver accepts can make its hardware pointer run slower
 // than real time without any overrun, and delivery can stop for longer than that
 // and go on with no error). The window starts at the first successful Read and
-// restarts after every recovery. Read returns ErrClosed when the stream is
-// closed and ErrDeviceGone when the device disappears (e.g. a USB capture device
+// restarts after every recovery. Read returns ErrClosed when the stream is closed
+// and ErrDeviceGone when the device disappears (e.g. a USB capture device
 // unplugged mid-stream, including while Read is parked in the driver); any other
-// unrecoverable error is returned unchanged. Any returned error leaves the
-// stream unusable (a short read, fewer frames than requested, is not an error
-// and returns a nil error): the caller must Close it (Read does not release the
+// unrecoverable error is returned unchanged. Any returned error leaves the stream
+// unusable (a short read, fewer frames than requested, is not an error and
+// returns a nil error): the caller must Close it (Read does not release the
 // device fd on its own) and, to resume, Open a new stream.
 func (s *Stream) Read(buf []byte) (int, error) {
 	if s.closed.Load() {
@@ -574,7 +574,7 @@ func deviceDisconnected(p prober) bool {
 
 // Xruns returns the number of capture discontinuities recovered so far:
 // overruns, resumes after a system suspend, and restarted stalls. LostFrames
-// gives their length.
+// gives their length, on Linux only.
 func (s *Stream) Xruns() uint64 { return s.xruns.Load() }
 
 // Close stops and closes the stream. It is idempotent and may be called from

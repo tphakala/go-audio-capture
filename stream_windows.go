@@ -161,8 +161,8 @@ func (s *Stream) Read(buf []byte) (int, error) {
 // does not give their length on Windows.
 func (s *Stream) Xruns() uint64 { return s.xruns.Load() }
 
-// LostFrames always returns 0 on Windows: WASAPI reports that a discontinuity
-// happened, which Xruns counts, but not how much was lost.
+// LostFrames always returns 0 on Windows: this backend counts discontinuities in
+// Xruns but does not measure yet how much audio they lost.
 func (s *Stream) LostFrames() uint64 { return 0 }
 
 // Close stops and closes the stream. It is idempotent and unblocks a Read

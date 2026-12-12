@@ -19,14 +19,16 @@ type position struct{ at, unread int64 }
 // and is updated before the Read that recovered returns, so the difference
 // between two calls around a Read is the loss just before the first frame of that
 // Read. It stays at zero while nothing goes wrong, and a Read that returns an
-// error adds nothing. Like Xruns it may be called from any goroutine.
+// error adds nothing. Like Xruns it may be called from any goroutine. It works on
+// Linux only: on Windows it returns 0 even when Xruns shows that audio was lost.
 //
 // The number is an estimate from the sample rate and the kernel's timestamps,
-// not a count of samples. When the kernel does not say when capture stopped (a
-// stall, or a driver that does not stamp the stop), it can be up to one buffer
-// too low for that gap. After a suspend on a device that resumes in place, the
-// frames still in the buffer are delivered first, so there the loss sits up to
-// one buffer later than reported.
+// not a count of samples. It can be too low, usually by at most one buffer for a
+// gap, when it is not known when capture stopped (a stall, a driver that does not
+// stamp the stop, a suspend that follows an overrun) or when the process is paused
+// while Read counts. After a suspend on a device that resumes in place, the frames
+// still in the buffer are delivered first, so there the loss sits up to one buffer
+// later than reported.
 func (s *Stream) LostFrames() uint64 { return s.lost.Load() }
 
 // originAt returns the position of a stream that starts at at with an empty ring,
