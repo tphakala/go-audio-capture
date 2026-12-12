@@ -386,7 +386,8 @@ func (s *Stream) Read(buf []byte) (int, error) {
 		recoveries++
 		if rerr := s.pcm.Recover(err); rerr != nil {
 			// A recovery ioctl failed: a concurrent Close fails it with EBADF,
-			// an unplug with ENODEV or EBADFD, which terminalError classifies.
+			// an unplug with ENODEV or EBADFD, which terminalError classifies. An
+			// unplug can also fail PREPARE with EIO, which is returned as is.
 			return 0, s.terminalError(rerr)
 		}
 		// A restart or resume is a discontinuity the window must not span: frames
@@ -498,7 +499,9 @@ func (s *Stream) stallError(recoveries int, err error) error {
 // EBADF, which does not read as gone. The probe cannot see all of a removal: the
 // driver's disconnect sets chip->shutdown before it calls snd_card_disconnect,
 // PVERSION still answers in between, and an EIO in that short window is returned
-// as is. Start and Read do not use this: there EIO is a stall or a driver fault.
+// as is. Start and Read do not use this: Read treats an EIO from READI_FRAMES as
+// a stall, and an EIO from Start, or from the PREPARE in Read's recovery, is
+// returned unprobed even when a removal caused it.
 func removedDuringSetup(p prober, err error) bool {
 	return (errors.Is(err, unix.EBADFD) || errors.Is(err, unix.EIO)) && deviceDisconnected(p)
 }
