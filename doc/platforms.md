@@ -16,7 +16,7 @@ A device held by another application fails `Open` at once with `ErrDeviceInUse` 
 
 ### Containers
 
-Opening a device needs its nodes from `/dev/snd`. `Devices` and the stable ids also need `/proc/asound`, which Docker hides by default even when `/dev/snd` is passed in. `Devices` then returns an error and a stable id fails with `ErrDeviceGone`, while a numeric `hw:card,device` still opens. Running the container with `--security-opt systempaths=unconfined` makes `/proc/asound` visible.
+Opening a device needs its nodes from `/dev/snd`. `Devices` and the stable ids also need `/proc/asound`, which Docker hides by default even when `/dev/snd` is passed in. `Devices` then returns an error and a stable id fails with `ErrDeviceGone`, while a numeric `hw:card,device` still opens. A container without `/dev/snd` has no capture devices, and `Devices` returns an empty list. Running the container with `--security-opt systempaths=unconfined` makes `/proc/asound` visible.
 
 ### Validation
 

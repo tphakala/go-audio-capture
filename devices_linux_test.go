@@ -32,36 +32,44 @@ func TestDevicesFromFixture(t *testing.T) {
 	}
 }
 
-// TestDevicesWithoutProcCards separates a host with no ALSA, which has zero
-// capture devices, from a host whose ALSA procfs is missing or hidden, where an
-// empty list would claim that a present card does not exist.
+// TestDevicesWithoutProcCards separates a host with nothing to capture from,
+// which has zero devices, from one whose ALSA procfs is missing or hidden while
+// its capture nodes are there, where an empty list would claim that a present
+// card does not exist.
 func TestDevicesWithoutProcCards(t *testing.T) {
 	tests := []struct {
-		name    string
-		procDir bool     // /proc/asound exists, but holds no "cards"
-		nodes   []string // entries in /dev/snd
-		wantErr bool
+		name       string
+		masked     bool     // /proc/asound exists, but holds no "cards"
+		nodes      []string // entries in /dev/snd; none means no /dev/snd
+		unlistable bool     // /dev/snd exists, but cannot be read as a directory
+		wantErr    bool
 	}{
 		{name: "no ALSA"},
-		{name: "no ALSA procfs, capture node present", nodes: []string{"controlC0", "pcmC0D0c"}, wantErr: true},
-		{name: "no ALSA procfs, playback only", nodes: []string{"controlC0", "pcmC0D0p"}},
-		{name: "proc masked by the container runtime", procDir: true, wantErr: true},
+		{name: "container without sound devices", masked: true},
+		{name: "container with a playback card", masked: true, nodes: []string{"controlC0", "pcmC0D0p"}},
+		{name: "container with a capture card", masked: true, nodes: []string{"controlC0", "pcmC0D0c"}, wantErr: true},
+		{name: "kernel without ALSA procfs", nodes: []string{"pcmC1D0c"}, wantErr: true},
+		{name: "dev/snd cannot be listed", unlistable: true, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			proc := absentSysRoot(t)
-			if tt.procDir {
+			if tt.masked {
 				proc = t.TempDir()
 			}
 			setRoots(t, proc, absentSysRoot(t))
+			devSndRoot = filepath.Join(devSndRoot, "snd")
 			for _, n := range tt.nodes {
 				writeFile(t, filepath.Join(devSndRoot, n), "")
+			}
+			if tt.unlistable {
+				writeFile(t, devSndRoot, "")
 			}
 
 			devs, err := Devices()
 			if tt.wantErr {
 				if !errors.Is(err, fs.ErrNotExist) {
-					t.Errorf("Devices() = %v, %v; want an error wrapping fs.ErrNotExist", devs, err)
+					t.Errorf("Devices() = %v, %v; want the error of reading cards", devs, err)
 				}
 				return
 			}

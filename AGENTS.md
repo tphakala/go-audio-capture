@@ -54,8 +54,8 @@ This is the robustness contract. A change to any row is a behaviour change and n
 |---|---|---|---|
 | Malformed device id | `*BadDeviceError` | n/a (endpoint ids are opaque) | fix the configuration |
 | Stable id matches no present device | `*DeviceNotFoundError` (unwraps to `ErrDeviceGone`) | `ErrDeviceGone` from `Open`; `*DeviceNotFoundError` (unwraps to `ErrDeviceGone`) from `Resolve` | wait for the device to reappear, then reopen |
-| No ALSA (no `/proc/asound` directory and no capture node in `/dev/snd`) | empty list and nil error from `Devices` | n/a | nothing, or poll again later |
-| `/proc/asound` without `cards` (masked by Docker), or missing while `/dev/snd` has a capture node (`CONFIG_SND_PROC_FS=n`) | the read error from `Devices`; `ErrDeviceGone` wrapping it from `Resolve` and from `Open` with a stable id | n/a | expose `/proc/asound`, or open by `hw:N,D` |
+| `/proc/asound/cards` missing and no capture node in `/dev/snd` (no ALSA, or a container without sound devices) | empty list and nil error from `Devices` | n/a | nothing, or poll again later |
+| `/proc/asound/cards` missing while `/dev/snd` has a capture node (masked by Docker, or `CONFIG_SND_PROC_FS=n`) | the read error from `Devices`; `ErrDeviceGone` wrapping it from `Resolve` and from `Open` with a stable id | n/a | expose `/proc/asound`, or open by `hw:N,D` |
 | `DeviceInfo` given to `OpenDevice` no longer at its card (swapped, replugged elsewhere, stale) | `ErrDeviceGone` | `ErrDeviceGone` from the endpoint lookup | `Resolve` again, then reopen |
 | Empty or inconsistent `DeviceInfo` given to `OpenDevice` | `*ConfigError` (empty `ID`), `*BadDeviceError` (fields disagree before the open; a wrong `Card` with a stable `ID` is `ErrDeviceGone` after it; `Card` is not used for a serial-form `ID` without `PortID`) | `*ConfigError` (empty `ID`) | pass a `DeviceInfo` from `Devices` or `Resolve` |
 | Two units report the same serial | `*AmbiguousDeviceError` | n/a | pin one with a listed id |
