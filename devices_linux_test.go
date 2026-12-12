@@ -83,16 +83,35 @@ func TestDevicesWithoutProcCards(t *testing.T) {
 	}
 }
 
-// TestResolveWithoutALSAIsNotFound checks that a persisted id on a host with no
-// ALSA reads as a device that is not attached, for both id forms.
-func TestResolveWithoutALSAIsNotFound(t *testing.T) {
+// TestDevicesWithNoCards covers a host whose sound subsystem is loaded but has no
+// card: the kernel then writes a placeholder line into "cards".
+func TestDevicesWithNoCards(t *testing.T) {
+	proc := t.TempDir()
+	writeFile(t, filepath.Join(proc, "cards"), "--- no soundcards ---\n")
+	setRoots(t, proc, absentSysRoot(t))
+
+	devs, err := Devices()
+	if err != nil || len(devs) != 0 {
+		t.Errorf("Devices() = %v, %v; want an empty list and no error", devs, err)
+	}
+}
+
+// TestDeviceIDWithoutALSAIsNotFound checks that a persisted id on a host with no
+// ALSA reads as a device that is not attached, for both id forms and from Open.
+func TestDeviceIDWithoutALSAIsNotFound(t *testing.T) {
 	setRoots(t, absentSysRoot(t), absentSysRoot(t))
-	for _, id := range []string{wantSerialID, hwAddrCard1} {
-		_, err := Resolve(id)
+	check := func(call string, err error) {
+		t.Helper()
 		if _, ok := errors.AsType[*DeviceNotFoundError](err); !ok || !errors.Is(err, ErrDeviceGone) {
-			t.Errorf("Resolve(%q) err = %v, want *DeviceNotFoundError unwrapping to ErrDeviceGone", id, err)
+			t.Errorf("%s err = %v, want *DeviceNotFoundError unwrapping to ErrDeviceGone", call, err)
 		}
 	}
+	_, err := Resolve(wantSerialID)
+	check("Resolve(stable id)", err)
+	_, err = Resolve(hwAddrCard1)
+	check("Resolve(numeric id)", err)
+	_, err = Open(Config{Device: wantSerialID, Rate: 48000, Channels: 1, Format: FormatS16LE})
+	check("Open(stable id)", err)
 }
 
 func TestParseCards(t *testing.T) {
