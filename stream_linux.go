@@ -93,8 +93,8 @@ type Stream struct {
 	// Shortfall window, touched only by Read (single-consumer). See checkShortfall.
 	window    int64 // window length in ns: max(2 s, 20 x buffer duration)
 	winOn     bool  // the window has started (lazily, at a successful read)
-	winStart  int64 // monoNow at the window start
-	winFrames int64 // frames Read returned since winStart
+	winStart  int64 // entry of the ReadI that opened the window
+	winFrames int64 // frames returned by that ReadI and the ones after it
 
 	// Loss accounting, set by Start before the first Read and touched only by Read
 	// after that. See countLost.
@@ -397,7 +397,7 @@ func (s *Stream) Read(buf []byte) (int, error) {
 			if recoveries > 0 {
 				s.countLost(brk, n)
 			}
-			if serr := s.checkShortfall(n); serr != nil {
+			if serr := s.checkShortfall(entered, n); serr != nil {
 				return 0, serr
 			}
 			return n, nil
@@ -432,38 +432,39 @@ func (s *Stream) Read(buf []byte) (int, error) {
 	}
 }
 
-// checkShortfall accounts n frames returned by a successful ReadI and, once a
-// window has elapsed, returns a *ShortfallError when the stream fell short of its
-// rate by more than the buffer plus the tolerance. The window starts at the first
-// successful read, not at Open or Start: a stream read without Start, or one that
+// checkShortfall accounts n frames returned by a successful ReadI that was entered
+// at entered and, once a window has elapsed, returns a *ShortfallError when the
+// stream fell short of its rate by more than the buffer plus the tolerance. The
+// window starts at the first successful read, not at Open or Start: a stream read without Start, or one that
 // sat idle before its first Read, would otherwise look like a long stretch with
 // nothing delivered. It restarts after every evaluation and after every Recover.
 // Frames that arrive while the caller is away from Read stay in the ring and the
 // next Read returns them, so a slow consumer does not trip it; one that is away
 // longer than the buffer gets an overrun, and the Recover restarts the window.
-// Everything is int64 integer arithmetic and one monotonic clock read, with no
-// allocation and no ioctl on the passing path.
-func (s *Stream) checkShortfall(n int) error {
-	now := monoNow()
+//
+// A window runs from the entry of one ReadI to the entry of another, and holds the
+// frames of every ReadI in between: those of the one just entered belong to the
+// next window. The return time would not do, because a process paused inside ReadI
+// (SIGSTOP, the freezer) gets its frames only after the pause. The ring overran
+// meanwhile, and the next ReadI fails with EPIPE, so no window spans the pause.
+// The price is that a gap is seen by the read after the one that waited.
+//
+// Everything is int64 integer arithmetic, with no clock read of its own and no
+// allocation on the passing path.
+func (s *Stream) checkShortfall(entered int64, n int) error {
 	if !s.winOn {
-		s.winOn, s.winStart, s.winFrames = true, now, 0
+		s.winOn, s.winStart, s.winFrames = true, entered, int64(n)
 		return nil
 	}
-	s.winFrames += int64(n)
-	elapsed := now - s.winStart
+	elapsed := entered - s.winStart
 	if elapsed < s.window {
+		s.winFrames += int64(n)
 		return nil
 	}
 	expected := framesIn(elapsed, s.cfg.Rate)
 	delivered := s.winFrames
-	s.winStart, s.winFrames = now, 0
+	s.winStart, s.winFrames = entered, int64(n)
 	if delivered+int64(s.cfg.BufferFrames) >= expected-expected*shortfallTolPercent/100 {
-		return nil
-	}
-	// A process paused inside ReadI (SIGSTOP, the freezer) gets its frames only
-	// after the pause, so the window spans it. The ring overran meanwhile: that is
-	// the next ReadI's EPIPE to recover and count. A slow device is still RUNNING.
-	if st, err := s.pcm.Status(); err == nil && !st.Running {
 		return nil
 	}
 	// Same classification as a recovery that keeps failing: one probe separates a

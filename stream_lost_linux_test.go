@@ -258,8 +258,8 @@ func TestLostFramesIgnoresFailedAndUnstartedReads(t *testing.T) {
 }
 
 // TestPausedProcessIsAnOverrunNotAShortfall pins a partial READI_FRAMES that
-// returns only when the paused process runs again (SIGSTOP, the freezer): the
-// window then spans the pause, but the stream has already stopped with an overrun,
+// returns only when the paused process runs again (SIGSTOP, the freezer), past the
+// end of the shortfall window. The stream has stopped with an overrun by then,
 // which the next Read recovers.
 func TestPausedProcessIsAnOverrunNotAShortfall(t *testing.T) {
 	s, r := newRingStream(t)

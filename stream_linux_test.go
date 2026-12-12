@@ -88,8 +88,7 @@ type fakePCM struct {
 	readFn     func() (int, error)
 	recoverFn  func(error) error // overrides Recover when set
 	recovered  int
-	statusFn   func() (alsa.Status, error) // result of Status when set; nil means a running stream
-	block      chan struct{}               // closed by Close to unblock a parked ReadI
+	block      chan struct{} // closed by Close to unblock a parked ReadI
 	closeCalls int
 	probeFn    func() error // result of Probe when set; nil means the device answers
 	probes     int
@@ -120,9 +119,6 @@ func (f *fakePCM) Recover(err error) error {
 	return err
 }
 func (f *fakePCM) Status() (alsa.Status, error) {
-	if f.statusFn != nil {
-		return f.statusFn()
-	}
 	return alsa.Status{Running: true}, nil
 }
 

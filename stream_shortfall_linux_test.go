@@ -134,9 +134,10 @@ func TestShortfallCloseWinsOverFlag(t *testing.T) {
 	var s *Stream
 	paceFn := paced(c, 65, 100)
 	fp.readFn = func() (int, error) {
+		entered := c.now
 		n, err := paceFn()
-		// Close lands while the read that crosses the window is in flight.
-		if s.winOn && c.now-s.winStart >= s.window {
+		// Close lands while the read that ends the window is in flight.
+		if s.winOn && entered-s.winStart >= s.window {
 			_ = s.Close()
 		}
 		return n, err
@@ -347,6 +348,28 @@ func TestShortfallThresholdIsTolerancePlusBuffer(t *testing.T) {
 				t.Errorf("flagged = %v (err %v), want %v", flagged, err, tc.wantFlag)
 			}
 		})
+	}
+}
+
+func TestShortfallReadSizesMayDiffer(t *testing.T) {
+	// The frames of a window must be the ones its time covers: a read that blocks
+	// for longer than a window, followed by one of a single period, is real time.
+	c := withFakeClock(t)
+	fp := &fakePCM{}
+	calls := 0
+	fp.readFn = func() (int, error) {
+		n := int64(shortfallPeriod)
+		if calls%2 == 0 {
+			n = 3 * shortfallRate
+		}
+		calls++
+		c.now += n * nsPerSec / shortfallRate
+		return int(n), nil
+	}
+	s, _ := newShortfallStream(t, fp, 0, 0)
+	buf := make([]byte, 3*shortfallRate*s.frameBytes)
+	if err := readFor(c, s, buf, time.Minute); err != nil {
+		t.Fatalf("reads of different sizes at real time flagged: %v", err)
 	}
 }
 
