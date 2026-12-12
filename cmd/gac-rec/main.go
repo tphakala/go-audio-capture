@@ -216,7 +216,8 @@ func record(cfg capture.Config, dur time.Duration, out string) error {
 		fmt.Fprintf(os.Stderr, "timing: %d frames = %.3fs audio in %.3fs wall (ratio %.3f; 1.000 == real-time)\n",
 			totalFrames, audioSec, wall.Seconds(), audioSec/wall.Seconds())
 		// With the frames lost to overruns added, the total should match wall time
-		// again, short of what is still in the buffer and of what LostFrames can miss.
+		// again, short of what is still in the buffer, of what LostFrames can miss and
+		// of an overrun that no Read has met yet, such as a pause that ran past -t.
 		// After a system suspend it is higher: LostFrames includes the suspended time
 		// and wall does not.
 		if runtime.GOOS == "linux" { // LostFrames is always 0 elsewhere
