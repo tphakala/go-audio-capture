@@ -542,21 +542,34 @@ func TestBoundary(t *testing.T) {
 }
 
 func TestStatusDecodesPosition(t *testing.T) {
-	const xrun = 4 // SNDRV_PCM_STATE_XRUN
+	const (
+		xrun      = 4 // SNDRV_PCM_STATE_XRUN
+		suspended = 7 // SNDRV_PCM_STATE_SUSPENDED
+		stamp     = 5_000_000_000_007
+	)
 	for _, tt := range []struct {
-		state   int32
-		running bool
-	}{{pcmStateRunning, true}, {xrun, false}} {
+		state, stoppedIn int32
+		running          bool
+		trigger          int64
+	}{
+		{state: pcmStateRunning, running: true, trigger: stamp},
+		{state: xrun, trigger: stamp},
+		{state: suspended, stoppedIn: pcmStateRunning, trigger: stamp},
+		// The suspend stamped a stream that the overrun had already stopped.
+		{state: suspended, stoppedIn: xrun, trigger: 0},
+		// suspended_state keeps its value after the resume.
+		{state: xrun, stoppedIn: xrun, trigger: stamp},
+	} {
 		p := newPCM(-1, func(_ int, req uintptr, arg unsafe.Pointer) error {
 			if req != iocStatus {
 				return unix.ENOTTY
 			}
-			*(*pcmStatus)(arg) = pcmStatus{State: tt.state, TriggerTstamp: unix.Timespec{Sec: 5000, Nsec: 7}, Avail: 1968}
+			*(*pcmStatus)(arg) = pcmStatus{State: tt.state, SuspendedState: tt.stoppedIn, TriggerTstamp: unix.Timespec{Sec: 5000, Nsec: 7}, Avail: 1968}
 			return nil
 		})
 		st, err := p.Status()
-		if want := (Status{Running: tt.running, Avail: 1968, Trigger: 5_000_000_000_007}); err != nil || st != want {
-			t.Errorf("state %d: Status = %+v, %v; want %+v", tt.state, st, err, want)
+		if want := (Status{Running: tt.running, Avail: 1968, Trigger: tt.trigger}); err != nil || st != want {
+			t.Errorf("state %d, suspended_state %d: Status = %+v, %v; want %+v", tt.state, tt.stoppedIn, st, err, want)
 		}
 	}
 }

@@ -8,8 +8,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// pcmStateRunning is SNDRV_PCM_STATE_RUNNING.
-const pcmStateRunning = 3
+const (
+	pcmStateRunning   = 3 // SNDRV_PCM_STATE_RUNNING
+	pcmStateSuspended = 7 // SNDRV_PCM_STATE_SUSPENDED
+)
 
 // pcmStatus mirrors struct snd_pcm_status. Only State, TriggerTstamp and Avail are
 // read. On ILP32 unix.Timespec is the time32 form, which every kernel accepts for
@@ -37,7 +39,7 @@ type pcmStatus struct {
 type Status struct {
 	Running bool  // false once an overrun or a suspend stopped the stream
 	Avail   int64 // frames captured and not yet read
-	Trigger int64 // CLOCK_MONOTONIC ns of the last start, stop, suspend or resume
+	Trigger int64 // CLOCK_MONOTONIC ns of the last start, stop, suspend or resume; 0 when a suspend overwrote the stop
 }
 
 // Status reads the stream's pointers and its last trigger time.
@@ -46,9 +48,15 @@ func (p *PCM) Status() (Status, error) {
 	if err := p.guardedIoctl(iocStatus, unsafe.Pointer(&st)); err != nil {
 		return Status{}, &ioctlError{Op: "STATUS", Err: err}
 	}
-	return Status{
+	out := Status{
 		Running: st.State == pcmStateRunning,
 		Avail:   int64(st.Avail),
 		Trigger: st.TriggerTstamp.Nano(),
-	}, nil
+	}
+	if st.State == pcmStateSuspended && st.SuspendedState != pcmStateRunning {
+		// A suspend also stamps a stream that an overrun had already stopped
+		// (snd_pcm_post_suspend), while the pointers stay frozen at the overrun.
+		out.Trigger = 0
+	}
+	return out, nil
 }

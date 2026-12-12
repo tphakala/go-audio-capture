@@ -29,18 +29,26 @@ type position struct{ at, unread int64 }
 // one buffer later than reported.
 func (s *Stream) LostFrames() uint64 { return s.lost.Load() }
 
+// originAt returns the position of a stream that starts at at with an empty ring,
+// taken where the ring is full: the same line, but past the START stamp and not
+// past any overrun, which is what isStop needs of it.
+func (s *Stream) originAt(at int64) position {
+	buffer := int64(s.cfg.BufferFrames)
+	return position{at: at + buffer*int64(time.Second)/int64(s.cfg.Rate), unread: buffer}
+}
+
 // breakPoint returns where delivery broke, before Recover discards the ring and
 // the stop time with it. For an overrun or a suspend that is the stop: the kernel
 // froze the unread count and stamped trigger_tstamp at the same moment.
 //
 // A stall has no stop (READI_FRAMES timed out on a stream that still runs), and
-// the stamp can be unusable, so the fallback counts from the last successful
-// ReadI: the frames it returned are all that is known to have been captured since
-// it was entered. Whatever already waited in the ring at that moment is missing
-// from the estimate. An unread count without a stop time still bounds that from
-// below: at most rate x (now - at) of it arrived since.
+// the stamp can be unusable, so the fallback is s.last. That is usually the entry
+// of the last successful ReadI: the frames it returned are all that is known to
+// have been captured since. Whatever already waited in the ring at that moment is
+// missing from the estimate. An unread count without a stop time still bounds that
+// from below: at most rate x (now - at) of it arrived since.
 func (s *Stream) breakPoint(stall bool) position {
-	last := position{at: s.readAt, unread: -s.readN}
+	last := s.last
 	// STATUS on a running stream moves its pointers and can raise the overrun
 	// itself, and a stalled stream has nothing to tell.
 	if stall || last.at == 0 {
@@ -58,39 +66,46 @@ func (s *Stream) breakPoint(stall bool) position {
 	return last
 }
 
-// isStop reports whether st.Trigger is the time the stream stopped. READI_FRAMES
-// succeeds only on a stream that was running when it was entered, so the stop is
-// later than that. An earlier stamp is the START one (HDA latches it there on
-// v5.10 and v6.1), and one after now is on another clock. The return of that
-// ReadI would not do as the bound: a process paused inside it gets its frames long
-// after the stop.
+// isStop reports whether st.Trigger is the time the stream stopped. The stream had
+// not stopped by s.last (READI_FRAMES succeeds only on a stream that was running
+// when it was entered; see originAt for the first one), so the stop is later than
+// that. An earlier stamp is the START one (HDA latches it there on v5.10 and
+// v6.1), and one after now is on another clock. The return of that ReadI would not
+// do as the bound: a process paused inside it gets its frames long after the stop.
 func (s *Stream) isStop(st alsa.Status, now int64) bool {
-	return !st.Running && st.Trigger > s.readAt && st.Trigger <= now
+	return !st.Running && st.Trigger > s.last.at && st.Trigger <= now
 }
 
 // countLost adds the frames lost between brk and now, after the first successful
-// ReadI since, which returned n frames. The device captures at its nominal rate
-// throughout, so every frame due since brk was returned, waits in the ring, or is
-// lost. That holds whether the ring was reset (PREPARE) or kept (RESUME), and
-// over several recoveries in one gap. The time a frame takes from the device to
-// the ring is in both unread counts and cancels.
-func (s *Stream) countLost(brk position, n int) {
-	slept := sleepTime()
-	asleep := slept - s.slept
-	s.slept = slept
+// ReadI since, which returned n frames; slept is sleepTime before that ReadI. The
+// device captures at its nominal rate throughout, so every frame due since brk
+// was returned, waits in the ring, or is lost. That holds whether the ring was
+// reset (PREPARE) or kept (RESUME), and over several recoveries in one gap. The
+// time a frame takes from the device to the ring is in both unread counts and
+// cancels.
+//
+// Every moment since Start is counted at most once: the gap ends at the position
+// stored in s.last, and a stop before the next successful ReadI is counted from
+// there, not from the entry of this ReadI.
+func (s *Stream) countLost(brk position, slept int64, n int) {
 	if brk.at == 0 {
 		return // never started, so nothing was being captured
 	}
-	// On a failure the unread frames count as lost; the stream is closed or gone.
-	st, _ := s.pcm.Status()
+	asleep := slept - s.slept
+	s.slept = slept
+	// The clock is read before STATUS, so a pause between the two makes the count too
+	// low by the frames captured meanwhile, at most one buffer. The other way around
+	// it would be too high, by the whole pause.
 	now := monoNow()
-	if s.isStop(st, now) {
-		// Stopped again already. The next Read counts from that same stop.
-		now = st.Trigger
+	if st, err := s.pcm.Status(); err == nil {
+		if s.isStop(st, monoNow()) {
+			now = st.Trigger // stopped again already
+		}
+		s.last = position{at: now, unread: st.Avail}
 	}
-	if lost := brk.unread + framesIn(now-brk.at+asleep, s.cfg.Rate) - int64(n) - st.Avail; lost > 0 {
-		s.lost.Add(uint64(lost))
-	}
+	due := brk.unread + framesIn(s.last.at-brk.at+asleep, s.cfg.Rate) - int64(n)
+	s.last.unread = min(s.last.unread, due) // rounding, or such a pause
+	s.lost.Add(uint64(due - s.last.unread))
 }
 
 // framesIn returns the frames a device at rate captures in ns nanoseconds. Whole

@@ -98,9 +98,8 @@ type Stream struct {
 
 	// Loss accounting, set by Start before the first Read and touched only by Read
 	// after that. See countLost.
-	readAt int64 // monoNow just before the last successful ReadI was entered, or after Start; 0 before Start
-	readN  int64 // frames that ReadI returned
-	slept  int64 // sleepTime already accounted for
+	last  position // the entry of the last successful ReadI, or the end of the last counted gap when that is later; at is 0 before Start
+	slept int64    // sleepTime already accounted for
 }
 
 // shortfallWindow returns the shortfall window length in nanoseconds for a
@@ -345,13 +344,16 @@ func (s *Stream) Start() error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
+	// Taken before START: capture may overrun or be suspended before the process
+	// gets to run again.
+	origin, slept := s.originAt(monoNow()), sleepTime()
 	if err := s.pcm.Start(); err != nil {
 		// A device unplugged between Open and Start surfaces as ErrDeviceGone when
 		// START fails with ENODEV, or with EBADFD confirmed by the probe, as in Read.
 		// Unlike Open, an EIO is not probed and is returned as is.
 		return s.terminalError(err)
 	}
-	s.readAt, s.slept = monoNow(), sleepTime()
+	s.last, s.slept = origin, slept
 	return nil
 }
 
@@ -389,13 +391,23 @@ func (s *Stream) Read(buf []byte) (int, error) {
 	}
 	var recoveries, stalls int
 	var brk position
+	var slept int64
 	for {
+		unstarted := s.last.at == 0
+		if unstarted || recoveries > 0 {
+			slept = sleepTime() // before ReadI: a suspend during it is the next gap's
+		}
 		entered := monoNow()
 		n, err := s.pcm.ReadI(buf, frames)
 		if err == nil {
-			s.readAt, s.readN = entered, int64(n)
+			s.last = position{at: entered}
+			if unstarted {
+				// A read of more than the buffer starts a prepared stream by itself.
+				s.last, s.slept = s.originAt(entered), slept
+			}
+			s.last.unread -= int64(n)
 			if recoveries > 0 {
-				s.countLost(brk, n)
+				s.countLost(brk, slept, n)
 			}
 			if serr := s.checkShortfall(entered, n); serr != nil {
 				return 0, serr
