@@ -14,6 +14,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -214,12 +215,16 @@ func record(cfg capture.Config, dur time.Duration, out string) error {
 		audioSec := float64(totalFrames) / float64(n.Rate)
 		fmt.Fprintf(os.Stderr, "timing: %d frames = %.3fs audio in %.3fs wall (ratio %.3f; 1.000 == real-time)\n",
 			totalFrames, audioSec, wall.Seconds(), audioSec/wall.Seconds())
-		// With the frames lost to overruns added (Linux), the total must match wall
-		// time again, short of what is still in the buffer.
-		lost := s.LostFrames()
-		accounted := float64(totalFrames+int64(lost)) / float64(n.Rate)
-		fmt.Fprintf(os.Stderr, "lost: %d frames in %d xruns; delivered + lost = %.3fs (%+.1f ms against wall)\n",
-			lost, s.Xruns(), accounted, 1000*(accounted-wall.Seconds()))
+		// With the frames lost to overruns added, the total should match wall time
+		// again, short of what is still in the buffer and of what LostFrames can miss.
+		// After a system suspend it is higher: LostFrames includes the suspended time
+		// and wall does not.
+		if runtime.GOOS == "linux" { // LostFrames is always 0 elsewhere
+			lost := s.LostFrames()
+			accounted := float64(totalFrames+int64(lost)) / float64(n.Rate)
+			fmt.Fprintf(os.Stderr, "lost: %d frames in %d xruns; delivered + lost = %.3fs (%+.1f ms against wall, which leaves out suspends)\n",
+				lost, s.Xruns(), accounted, 1000*(accounted-wall.Seconds()))
+		}
 	}
 	return nil
 }
