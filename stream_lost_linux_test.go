@@ -423,11 +423,12 @@ func TestClocks(t *testing.T) {
 }
 
 func TestLostFramesIgnoresFailedAndUnstartedReads(t *testing.T) {
-	withFakeClock(t)
-	fails := 0
+	c := withFakeClock(t)
+	fails, each := 0, int64(0) // how many reads fail next, and how long each takes
 	f := &fakePCM{readFn: func() (int, error) {
 		if fails > 0 {
 			fails--
+			c.now += each
 			return 0, unix.EPIPE
 		}
 		return 480, nil
@@ -448,7 +449,7 @@ func TestLostFramesIgnoresFailedAndUnstartedReads(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	fails = maxRecoveriesWithoutData + 1
+	fails, each = maxRecoveriesWithoutData+1, 100*ms
 	if _, err := s.Read(buf); err == nil {
 		t.Fatal("Read = nil error, want a stall")
 	}
