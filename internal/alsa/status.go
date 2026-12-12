@@ -13,10 +13,10 @@ const (
 	pcmStateSuspended = 7 // SNDRV_PCM_STATE_SUSPENDED
 )
 
-// pcmStatus mirrors struct snd_pcm_status. Only State, TriggerTstamp and Avail are
-// read. On ILP32 unix.Timespec is the time32 form, which every kernel accepts for
-// the STATUS ioctl number built from it; its 32-bit seconds hold a CLOCK_MONOTONIC
-// stamp (time since boot).
+// pcmStatus mirrors struct snd_pcm_status. Only State, SuspendedState,
+// TriggerTstamp and Avail are read. On ILP32 unix.Timespec is the time32 form,
+// which every kernel accepts for the STATUS ioctl number built from it; its
+// 32-bit seconds hold a CLOCK_MONOTONIC stamp (time since boot).
 type pcmStatus struct {
 	State               int32
 	TriggerTstamp       unix.Timespec // last START, stop, suspend or resume
