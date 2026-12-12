@@ -97,6 +97,7 @@ func (r *ringPCM) restart() {
 }
 
 func (r *ringPCM) Start() error {
+	r.c.now += 1000 // the device starts after the call did
 	r.restart()
 	if r.inStart != nil {
 		r.inStart()
