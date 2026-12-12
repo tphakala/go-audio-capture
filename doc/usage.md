@@ -45,11 +45,15 @@ for {
 
 `Stream.Negotiated` reports what the hardware agreed to.
 
-## Period size
+## Period and buffer size
 
 On Linux, `Config.PeriodFrames` and `Config.Periods` default to a 20 ms period and 4 periods. They are targets: a period below 1 ms or a buffer below 20 ms is raised, the device may adjust the result to the nearest values it accepts, and `Negotiated` reports what it granted.
 
-On Windows the endpoint dictates the period and both fields are ignored.
+A driver that grants a shorter period than requested also shortens the buffer. Set `Config.BufferFrames` to ask for a smallest buffer instead: 540 ms at 48 kHz is `BufferFrames: 25920`, and a device limited to 20 ms periods then gets 27 of them. The buffer is a target too: when the device allows no more, `Open` succeeds with the largest count it takes, and `Negotiated().BufferFrames` is what was granted; a buffer the kernel cannot allocate is a `*GeometryError`. A deeper buffer also lengthens the window `Read` uses to notice a [device that falls short](errors.md#recovery-inside-read-linux).
+
+`Open` with a `Negotiated` config gives the same geometry again, except that a buffer under 20 ms is raised when the device can do more. Its `BufferFrames` is a minimum like any other, so set it to 0 when reopening with a smaller `PeriodFrames` or `Periods`. All three are counts, not durations: at another `Rate` set them again, or to 0 for the defaults.
+
+On Windows the endpoint dictates the period and all three fields are ignored.
 
 ## Sample formats
 
@@ -86,6 +90,7 @@ Both return:
 - `ErrDeviceInUse` when another process holds the device (`ErrDeviceGone` if the busy card is no longer the unit a stable id resolved to);
 - `*BadFormatError` when the hardware cannot do the channel and format combination at any rate. `MinChannels` and `MaxChannels` carry the accepted range as bounds only: a device taking 1, 2 or 8 channels reports 1..8;
 - `ErrDeviceGone` when the device is missing or was removed during the query;
+- from `SupportedRatesVerified` only, the driver's `ENOMEM` unchanged when the buffer for a rate cannot be allocated, which can be temporary;
 - `ErrCapabilitiesUnsupported` on platforms other than Linux.
 
 In each case the caller should fall back to a static rate list.
@@ -99,6 +104,7 @@ go run ./cmd/gac-rec -list
 go run ./cmd/gac-rec -d 'usb:16d0:06f3:s=0384_2474750763FA81C9:if=0,0' -r 256000 -c 1 -f s16 -t 10s -o out.wav
 go run ./cmd/gac-rec -d hw:1,0 -r 256000 -c 1 -f s16 -t 10s -o out.wav    # the unstable address still works
 go run ./cmd/gac-rec -d hw:1,0 -r 48000 -c 2 -f s16 -p 1000 -n 3 -t 10s   # request a period geometry (-p frames, -n periods)
+go run ./cmd/gac-rec -d hw:1,0 -r 48000 -c 2 -f s16 -p 2880 -b 25920 -t 10s  # at least 540 ms of buffer (-b frames)
 go run ./cmd/gac-rec -d hw:1,0 -c 2 -f s16 -rates                         # SupportedRates and SupportedRatesVerified, with timing
 go run ./cmd/gac-rec -d "default" -r 48000 -c 2 -f s16 -t 10s -o out.wav  # Windows: an endpoint id or "default"
 ```

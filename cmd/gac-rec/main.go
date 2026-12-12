@@ -30,6 +30,7 @@ func main() {
 	list := flag.Bool("list", false, "list capture devices and exit")
 	periodFrames := flag.Int("p", 0, "period size in frames (0 = default, rate/50 on Linux); the device may adjust it; on Linux at least 1 ms")
 	periods := flag.Int("n", 0, "periods per buffer (0 = default, 4 on Linux); the device may adjust it; on Linux raised to reach a 20 ms buffer")
+	bufferFrames := flag.Int("b", 0, "smallest buffer wanted in frames (0 = whatever -p and -n give); on Linux more periods are used to reach it")
 	rates := flag.Bool("rates", false, "print SupportedRates and SupportedRatesVerified for -d/-c/-f with elapsed time, then exit")
 	controls := flag.Bool("controls", false, "list the hardware controls (mixer elements) of -d with their values and dB ranges, then exit (Linux)")
 	setCtl := flag.String("set", "", "set a control of -d, as 'NAME[#INDEX]=V[,V...]' (raw values, one per channel), then print it and exit (Linux)")
@@ -76,7 +77,14 @@ func main() {
 		}
 		return
 	}
-	if err := record(*device, *rate, *channels, *format, *periodFrames, *periods, *dur, *out); err != nil {
+	f, err := capture.ParseFormat(*format)
+	if err != nil {
+		fatal(err)
+	}
+	if err := record(capture.Config{
+		Device: *device, Rate: *rate, Channels: *channels, Format: f,
+		PeriodFrames: *periodFrames, Periods: *periods, BufferFrames: *bufferFrames,
+	}, *dur, *out); err != nil {
 		fatal(err)
 	}
 }
@@ -145,21 +153,19 @@ func printRates(device string, channels int, format string) error {
 	return nil
 }
 
-func record(device string, rate, channels int, format string, periodFrames, periods int, dur time.Duration, out string) error {
-	f, err := capture.ParseFormat(format)
-	if err != nil {
-		return err
-	}
-	s, err := capture.Open(capture.Config{Device: device, Rate: rate, Channels: channels, Format: f, PeriodFrames: periodFrames, Periods: periods})
+func record(cfg capture.Config, dur time.Duration, out string) error {
+	f := cfg.Format
+	s, err := capture.Open(cfg)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = s.Close() }()
 
 	n := s.Negotiated()
-	fmt.Fprintf(os.Stderr, "requested: period %d frames, %d periods (0 = default)\n", periodFrames, periods)
-	fmt.Fprintf(os.Stderr, "negotiated: %d Hz, %d ch, %s, period %d frames, %d periods\n",
-		n.Rate, n.Channels, n.Format, n.PeriodFrames, n.Periods)
+	fmt.Fprintf(os.Stderr, "requested: period %d frames, %d periods, buffer at least %d frames (0 = default)\n",
+		cfg.PeriodFrames, cfg.Periods, cfg.BufferFrames)
+	fmt.Fprintf(os.Stderr, "negotiated: %d Hz, %d ch, %s, period %d frames, %d periods, buffer %d frames (%.0f ms)\n",
+		n.Rate, n.Channels, n.Format, n.PeriodFrames, n.Periods, n.BufferFrames, 1000*float64(n.BufferFrames)/float64(n.Rate))
 
 	w, err := os.Create(out) //nolint:gosec // path is an operator-supplied CLI flag
 	if err != nil {

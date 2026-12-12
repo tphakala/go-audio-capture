@@ -65,8 +65,8 @@ func TestOpenReportsNegotiated(t *testing.T) {
 		}
 	}()
 	got := s.Negotiated()
-	if got.Rate != 48000 || got.Channels != 2 || got.PeriodFrames != 480 || got.Periods != 1 {
-		t.Errorf("Negotiated = %+v, want rate 48000, ch 2, period 480, periods 1", got)
+	if got.Rate != 48000 || got.Channels != 2 || got.PeriodFrames != 480 || got.Periods != 1 || got.BufferFrames != 480 {
+		t.Errorf("Negotiated = %+v, want rate 48000, ch 2, period 480, periods 1, buffer 480", got)
 	}
 	if got.Format != FormatS16LE {
 		t.Errorf("Negotiated.Format = %v, want s16", got.Format)

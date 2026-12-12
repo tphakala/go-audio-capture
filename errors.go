@@ -132,28 +132,36 @@ func (e *StallError) Unwrap() []error { return []error{ErrDeviceStalled, e.Err} 
 
 // ShortfallError is returned by Stream.Read on Linux when the device delivered
 // markedly fewer frames than its sample rate implies over a window of wall-clock
-// time, with no overrun or other error to show for it. Some period geometries
-// make a driver's hardware pointer itself advance slower than real time, so the
-// reader keeps up with a pointer that is already short and the kernel reports
-// nothing. Rate is the negotiated sample rate. Window is the span of wall-clock
-// time that was measured (at least 2 s, and 20 times the buffer duration for a
-// large buffer). Expected is the number of frames Window and Rate imply, and
-// Delivered is the number of frames Read returned in it. The check allows for the
-// frames that sit in the buffer and a 10% tolerance, so a stream is flagged only
-// when it fell short by more than the tolerance plus one buffer.
+// time, with no overrun or other error to show for it. There are two causes. Some
+// period geometries make a driver's hardware pointer itself advance slower than
+// real time, so the reader keeps up with a pointer that is already short and the
+// kernel reports nothing. Or delivery stops for longer than the tolerance plus one
+// buffer and goes on without an error. A gap that ends in an overrun or a read
+// timeout is recovered inside Read instead and restarts the window.
+//
+// Rate, PeriodFrames, Periods and BufferFrames are the negotiated values. Window
+// is the span of wall-clock time that was measured: at least 2 s, and 20 times
+// the buffer, so 10.8 s for a 540 ms buffer. Expected is the number of frames
+// Window and Rate imply, and Delivered is the number of frames Read returned in
+// it. The check allows for the frames that sit in the buffer and a 10%
+// tolerance, so a stream is flagged only when it fell short by more than the
+// tolerance plus one buffer.
 //
 // It unwraps to ErrDeviceStalled, so a caller that closes and reopens on a stall
-// handles it unchanged. Reopening with a larger PeriodFrames or Periods is the
-// remedy when the device keeps producing it.
+// handles it unchanged. Reopening with a larger PeriodFrames or Periods than
+// the negotiated values is the remedy when the device keeps producing it.
 type ShortfallError struct {
-	Rate      int
-	Window    time.Duration
-	Expected  int64
-	Delivered int64
+	Rate         int
+	Window       time.Duration
+	Expected     int64
+	Delivered    int64
+	PeriodFrames int
+	Periods      int
+	BufferFrames int
 }
 
 func (e *ShortfallError) Error() string {
-	return fmt.Sprintf("capture: device delivered %d of %d expected frames at %d Hz over %s", e.Delivered, e.Expected, e.Rate, e.Window)
+	return fmt.Sprintf("capture: device delivered %d of %d expected frames at %d Hz over %s (%d frames x %d periods, buffer %d frames)", e.Delivered, e.Expected, e.Rate, e.Window, e.PeriodFrames, e.Periods, e.BufferFrames)
 }
 
 // Unwrap reports ErrDeviceStalled, so errors.Is matches it.
@@ -249,14 +257,20 @@ func (e *BadFormatError) Error() string {
 // advertised. Rate, PeriodFrames and Periods are the values the commit was
 // attempted with; when no nearby value could be pinned they are the requested
 // ones after defaults and, on Linux, the geometry floor, except PeriodFrames,
-// which keeps a period size already chosen when only the period count failed.
-// Err is the driver's error (on Linux HW_PARAMS for a refused commit, HW_REFINE
-// when no nearby value could be pinned).
+// which keeps a period size already chosen when only the period count failed, and
+// Periods, which is then the count computed from BufferFrames when that was set
+// and needs more. Err is the driver's error (on Linux HW_PARAMS for a refused
+// commit, HW_REFINE when no nearby value could be pinned).
+//
+// When Err is ENOMEM the buffer could not be allocated: a smaller one may work, and
+// so may a retry, because other streams on the card can hold the memory.
 //
 // Some USB devices only reveal at the commit that they cannot deliver a rate they
 // advertised, and then fail here rather than with *BadRateError. If trying other
-// PeriodFrames and Periods does not help, pick a rate from SupportedRatesVerified,
-// which lists the rates that commit at the default geometry.
+// PeriodFrames, Periods and BufferFrames does not help, pick a rate from
+// SupportedRatesVerified, which lists the rates that commit at the default
+// geometry. The period count asked for is the larger of Periods and what
+// BufferFrames needs, so a smaller buffer takes lowering both.
 type GeometryError struct {
 	Rate         int
 	PeriodFrames int

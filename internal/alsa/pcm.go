@@ -106,8 +106,10 @@ func (e *BadFormatError) Error() string {
 // HW_REFINE. Rate, PeriodFrames and Periods are the values the commit was
 // attempted with; when no nearby value could be pinned they are the requested
 // ones, except PeriodFrames, which keeps a period size already chosen when only
-// the period count failed. Err is the driver's error (HW_PARAMS for a refused commit, HW_REFINE when no
-// nearby value could be pinned).
+// the period count failed; Periods is then the count asked for at that period
+// size, raised for a minimum buffer. Err is the driver's error: HW_PARAMS for a
+// refused commit (EINVAL, or ENOMEM when the buffer could not be allocated),
+// HW_REFINE when no nearby value could be pinned.
 type GeometryError struct {
 	Rate         int
 	PeriodFrames int
@@ -255,12 +257,17 @@ func (p *PCM) guardedIoctl(req uintptr, arg unsafe.Pointer) error {
 // Negotiate configures the hardware for the requested format via HW_REFINE then
 // HW_PARAMS, then sets the software params. periodFrames and periods must be
 // concrete positive values (the public layer computes defaults before calling).
+// No int may exceed math.MaxInt32, which the public layer rejects: the kernel
+// fields are 32-bit, and a larger value would wrap.
 // The requested rate, channel count and format are honored exactly or the call
 // fails with *BadRateError or *BadFormatError. The period size and count are
 // buffering parameters, not audio conversion: they move to the nearest values the
 // driver accepts (see refineGeometry) and the result is reported in Negotiated.
-// A commit the driver refuses after every refine passed is a *GeometryError.
-func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods int) (Negotiated, error) {
+// minBufferFrames is the smallest buffer wanted (0 means none): it raises the
+// period count to what the granted period size needs to reach it, as far as the
+// device allows. A commit refused with EINVAL or ENOMEM after every refine passed
+// is a *GeometryError.
+func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods, minBufferFrames int) (Negotiated, error) {
 	var hw HwParams
 	hw.FillAny()
 	hw.SetMask(ParamAccess, AccessRWInterleaved)
@@ -293,7 +300,7 @@ func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods
 	// the driver accepts. A rate refused at the pin is a discrete gap inside the
 	// window. VerifyRate shares refineGeometry so the rate probe and the real open
 	// settle on identical geometry.
-	if err := p.refineGeometry(&hw, rate, periodFrames, periods); err != nil {
+	if err := p.refineGeometry(&hw, rate, periodFrames, periods, minBufferFrames); err != nil {
 		if errors.Is(err, errRateRefused) {
 			return Negotiated{}, &BadRateError{Requested: rate, Min: int(rlo), Max: int(rhi)}
 		}
@@ -301,11 +308,14 @@ func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods
 	}
 	// Every refine passed with the geometry fully pinned, so an EINVAL at commit
 	// is not a format or a window problem. On some USB devices it is the rate
-	// itself, which only the commit resolves; GeometryError's doc says so.
+	// itself, which only the commit resolves; GeometryError's doc says so. ENOMEM
+	// mostly means the ring cannot be allocated, so a smaller buffer may work. The
+	// other errnos (EBUSY, ENOSPC for USB bandwidth, ENODEV, EBADFD, EIO) say
+	// nothing about the geometry and stay unclassified.
 	chosenPeriod, _ := hw.Interval(ParamPeriodSize)
 	chosenPeriods, _ := hw.Interval(ParamPeriods)
 	if err := p.hwParams(&hw); err != nil {
-		if errors.Is(err, unix.EINVAL) {
+		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOMEM) {
 			return Negotiated{}, &GeometryError{Rate: rate, PeriodFrames: int(chosenPeriod), Periods: int(chosenPeriods), Err: err}
 		}
 		return Negotiated{}, err
@@ -557,16 +567,19 @@ func (p *PCM) refineAll(hw *HwParams) error {
 }
 
 // refineGeometry pins the exact rate, then moves the period size and the period
-// count to the nearest values the driver accepts. Interval bounds do not encode
-// step rules (HDA wants period bytes in multiples of 128), so a value inside the
-// bounds can still be refused; refineNear asks the kernel instead of guessing.
-// Rate, channels and format never move (no conversion). It returns
-// errRateRefused when the rate pin is rejected, and *GeometryError when no value
-// near the period size or count can be pinned; that error carries the period
-// size already chosen when only the period count fails. Negotiate and VerifyRate share it,
-// so the probe and the open agree for the default geometry. It assumes hw has
-// been refined for the target access/format/channels.
-func (p *PCM) refineGeometry(hw *HwParams, rate, periodFrames, periods int) error {
+// count to the nearest values the driver accepts. A minBufferFrames above 0
+// raises the count target to what the granted period size needs to hold that
+// many frames, and the count is then chosen with atLeast (see refineNear).
+// Interval bounds do not encode step rules (HDA wants period bytes in multiples
+// of 128), so a value inside the bounds can still be refused; refineNear asks
+// the kernel instead of guessing. Rate, channels and format never move (no
+// conversion). It returns errRateRefused when the rate pin is rejected, and
+// *GeometryError when no value near the period size or count can be pinned; that
+// error carries the period size already chosen when only the period count fails.
+// Negotiate and VerifyRate share it, so the probe and the open agree for the
+// default geometry. It assumes hw has been refined for the target
+// access/format/channels.
+func (p *PCM) refineGeometry(hw *HwParams, rate, periodFrames, periods, minBufferFrames int) error {
 	hw.SetIntervalExact(ParamRate, uint32(rate))
 	if err := p.refineAll(hw); err != nil {
 		if errors.Is(err, unix.EINVAL) {
@@ -577,26 +590,32 @@ func (p *PCM) refineGeometry(hw *HwParams, rate, periodFrames, periods int) erro
 	if !hw.pinnedTo(ParamRate, uint32(rate)) {
 		return errRateRefused
 	}
-	// Period count rather than buffer size second, because Config.Periods is what
-	// callers set. chosenFrames tracks the period size the first step pinned, so
-	// a period-count failure reports the geometry actually attempted.
-	chosenFrames := periodFrames
-	for _, step := range []struct {
-		param  int
-		target int
-	}{{ParamPeriodSize, periodFrames}, {ParamPeriods, periods}} {
-		if err := p.refineNear(hw, step.param, uint32(step.target)); err != nil {
-			if nn, ok := errors.AsType[*noNearError](err); ok {
-				return &GeometryError{Rate: rate, PeriodFrames: chosenFrames, Periods: periods, Err: nn.err}
-			}
-			return err
-		}
-		if step.param == ParamPeriodSize {
-			lo, _ := hw.Interval(ParamPeriodSize)
-			chosenFrames = int(lo)
-		}
+	if err := p.refineNear(hw, ParamPeriodSize, uint32(periodFrames), false); err != nil {
+		return geometryRefused(err, rate, periodFrames, periods)
+	}
+	granted, _ := hw.Interval(ParamPeriodSize)
+	periodFrames = int(granted)
+	// The period count rather than the buffer size, because Config.Periods is what
+	// callers set. A minimum buffer becomes a count only here, where the granted
+	// period size is known. The max with 1 keeps a driver that grants a zero period
+	// from causing a division by zero.
+	atLeast := minBufferFrames > 0
+	if atLeast {
+		periods = max(periods, 1+(minBufferFrames-1)/max(periodFrames, 1))
+	}
+	if err := p.refineNear(hw, ParamPeriods, uint32(periods), atLeast); err != nil {
+		return geometryRefused(err, rate, periodFrames, periods)
 	}
 	return nil
+}
+
+// geometryRefused turns a refineNear failure into the *GeometryError for the
+// geometry attempted; any other error (a device loss) is returned unchanged.
+func geometryRefused(err error, rate, periodFrames, periods int) error {
+	if nn, ok := errors.AsType[*noNearError](err); ok {
+		return &GeometryError{Rate: rate, PeriodFrames: periodFrames, Periods: periods, Err: nn.err}
+	}
+	return err
 }
 
 // absDiff returns |a-b| without unsigned underflow.
@@ -615,15 +634,20 @@ type nearCandidate struct {
 
 // refineNear pins param to the accepted value nearest target, after alsa-lib's
 // snd_pcm_hw_param_set_near but bounded: no loop, at most one pin refine for the
-// target, two probe refines and two more pin refines. A target the driver accepts
-// is pinned at once. Otherwise the up probe refines [target, hi] and takes the
-// lowest value the kernel leaves, and the down probe refines [lo, target] and
-// takes the highest. The nearer wins and a tie goes to the larger value (a larger
-// period means fewer wakeups and more overrun headroom). A refined bound is not
-// always attainable, so each candidate is pinned and re-refined, falling back to
-// the other one. A non-EINVAL error returns at once; EINVAL or an empty interval
-// just drops a candidate. On success hw holds the pinned value.
-func (p *PCM) refineNear(hw *HwParams, param int, target uint32) error {
+// target, two probe refines and two more pin refines. A target the driver
+// accepts is pinned at once. Otherwise the up probe refines [target, hi] and
+// takes the lowest value the kernel leaves, and the down probe refines [lo,
+// target] and takes the highest. The nearer wins and a tie goes to the larger
+// value (a larger period means fewer wakeups and more overrun headroom). With
+// atLeast the up candidate wins at any distance, and the down one is used only
+// when nothing at or above target is attainable. For the period count with the
+// period size already pinned, the up bound is the smallest attainable count: the
+// count is the only free dimension, and the kernel repeats its rules until no
+// interval changes (constrain_params_by_rules). In general a refined bound is
+// not always attainable, so each candidate is pinned and re-refined, falling
+// back to the other one. A non-EINVAL error returns at once; EINVAL or an empty
+// interval just drops a candidate. On success hw holds the pinned value.
+func (p *PCM) refineNear(hw *HwParams, param int, target uint32, atLeast bool) error {
 	old := *hw.interval(param)
 	lo, hi := old.Min, old.Max
 
@@ -706,8 +730,11 @@ func (p *PCM) refineNear(hw *HwParams, param int, target uint32) error {
 			cands = append(cands, nearCandidate{value: v, dist: absDiff(v, target)})
 		}
 	}
-	// Stable, so on a tie the up candidate (appended first) stays first.
-	slices.SortStableFunc(cands, func(a, b nearCandidate) int { return cmp.Compare(a.dist, b.dist) })
+	// The up candidate was appended first: atLeast keeps that order, and the stable
+	// sort keeps it first on a tie.
+	if !atLeast {
+		slices.SortStableFunc(cands, func(a, b nearCandidate) int { return cmp.Compare(a.dist, b.dist) })
+	}
 
 	for _, c := range cands {
 		if ok, err := try(c.value); ok || err != nil {

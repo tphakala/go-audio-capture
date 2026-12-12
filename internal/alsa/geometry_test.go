@@ -4,8 +4,10 @@ package alsa
 
 import (
 	"errors"
+	"math"
 	"math/bits"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -83,6 +85,9 @@ type fakeStepDevice struct {
 	periodsExcludeMax bool
 	stepBytes         uint32 // period bytes must be a multiple of this; 0 means no step
 	bufferMax         uint32 // buffer frames cap; 0 means none
+	// periodsList, ascending, restricts the count to discrete values. A refine moves
+	// the bounds to the nearest members inside them, as snd_interval_list does.
+	periodsList []uint32
 
 	refineRmasks []uint32
 	hwParamsN    int
@@ -140,6 +145,16 @@ func (d *fakeStepDevice) apply(hw *HwParams) error {
 	}
 	if err := narrowInterval(hw, ParamPeriods, nmin, nmax); err != nil {
 		return err
+	}
+	if d.periodsList != nil {
+		lo, hi := hw.Interval(ParamPeriods)
+		in := slices.DeleteFunc(slices.Clone(d.periodsList), func(n uint32) bool { return n < lo || n > hi })
+		if len(in) == 0 {
+			return unix.EINVAL
+		}
+		if err := narrowInterval(hw, ParamPeriods, in[0], in[len(in)-1]); err != nil {
+			return err
+		}
 	}
 	if d.periodsExcludeMin {
 		iv := hw.interval(ParamPeriods)
@@ -212,7 +227,7 @@ func stepDevice44100() *fakeStepDevice {
 func TestNegotiatePicksNearestPeriodUnderStepConstraint(t *testing.T) {
 	d := stepDevice44100()
 	p := newPCM(-1, d.ioctl)
-	n, err := p.Negotiate(44100, 2, FormatS16LE, DefaultPeriodFrames(44100), DefaultPeriods)
+	n, err := p.Negotiate(44100, 2, FormatS16LE, DefaultPeriodFrames(44100), DefaultPeriods, 0)
 	if err != nil {
 		t.Fatalf("Negotiate = %v, want success at the nearest accepted period", err)
 	}
@@ -274,7 +289,7 @@ func TestNegotiateNearestPeriodTable(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := newPCM(-1, tt.dev().ioctl)
-			n, err := p.Negotiate(44100, 2, FormatS16LE, tt.period, tt.periods)
+			n, err := p.Negotiate(44100, 2, FormatS16LE, tt.period, tt.periods, 0)
 			if err != nil {
 				t.Fatalf("Negotiate = %v", err)
 			}
@@ -291,7 +306,7 @@ func TestNegotiateNearestPeriodTable(t *testing.T) {
 func TestNegotiateSetsRmaskOnEveryRefine(t *testing.T) {
 	d := stepDevice44100()
 	p := newPCM(-1, d.ioctl)
-	if _, err := p.Negotiate(44100, 2, FormatS16LE, 882, 4); err != nil {
+	if _, err := p.Negotiate(44100, 2, FormatS16LE, 882, 4, 0); err != nil {
 		t.Fatalf("Negotiate = %v", err)
 	}
 	if len(d.refineRmasks) < 4 {
@@ -311,7 +326,7 @@ func TestNegotiateGeometryUnchangedWhenTargetValid(t *testing.T) {
 	check := func(t *testing.T, rate, period, periods, wantPeriod, wantPeriods int) {
 		t.Helper()
 		p := newPCM(-1, plainDevice().ioctl)
-		n, err := p.Negotiate(rate, 2, FormatS16LE, period, periods)
+		n, err := p.Negotiate(rate, 2, FormatS16LE, period, periods, 0)
 		if err != nil {
 			t.Fatalf("Negotiate(%d, %d x %d) = %v", rate, period, periods, err)
 		}
@@ -352,7 +367,7 @@ func TestVerifyRateMatchesNegotiate(t *testing.T) {
 	}
 	for name, mk := range devices {
 		for _, rate := range []int{8000, 16000, 44100, 48000, 88200, 96000, 192000, 384000} {
-			_, nerr := newPCM(-1, mk()).Negotiate(rate, 2, FormatS32LE, DefaultPeriodFrames(rate), DefaultPeriods)
+			_, nerr := newPCM(-1, mk()).Negotiate(rate, 2, FormatS32LE, DefaultPeriodFrames(rate), DefaultPeriods, 0)
 			ok, verr := newPCM(-1, mk()).VerifyRate(2, FormatS32LE, rate)
 			if verr != nil {
 				t.Errorf("%s @ %d: VerifyRate error %v", name, rate, verr)
@@ -374,7 +389,7 @@ func TestNegotiateEmptyRateIntervalIsBadFormat(t *testing.T) {
 		}
 		return nil
 	}
-	_, err := newPCM(-1, fake).Negotiate(48000, 1, FormatS16LE, 960, 4)
+	_, err := newPCM(-1, fake).Negotiate(48000, 1, FormatS16LE, 960, 4, 0)
 	if _, ok := errors.AsType[*BadFormatError](err); !ok {
 		t.Fatalf("Negotiate err = %v, want *BadFormatError", err)
 	}
@@ -388,7 +403,7 @@ func TestNegotiateGeometryRefinePassesThroughDeviceGone(t *testing.T) {
 	// (the rate pin and every geometry probe and pin) with each errno that must
 	// pass through unclassified.
 	probe := stepDevice44100()
-	if _, err := newPCM(-1, probe.ioctl).Negotiate(44100, 2, FormatS16LE, 880, 4); err != nil {
+	if _, err := newPCM(-1, probe.ioctl).Negotiate(44100, 2, FormatS16LE, 880, 4, 0); err != nil {
 		t.Fatalf("Negotiate = %v", err)
 	}
 	total := len(probe.refineRmasks)
@@ -405,7 +420,7 @@ func TestNegotiateGeometryRefinePassesThroughDeviceGone(t *testing.T) {
 				}
 				return d.ioctl(fd, req, arg)
 			}
-			_, err := newPCM(-1, fake).Negotiate(44100, 2, FormatS16LE, 880, 4)
+			_, err := newPCM(-1, fake).Negotiate(44100, 2, FormatS16LE, 880, 4, 0)
 			_, isRate := errors.AsType[*BadRateError](err)
 			_, isGeometry := errors.AsType[*GeometryError](err)
 			if isRate || isGeometry || !errors.Is(err, errno) {
@@ -425,7 +440,7 @@ func TestNegotiateRejectsSubstitutedRate(t *testing.T) {
 		}
 		return nil
 	}
-	_, err := newPCM(-1, fake).Negotiate(48000, 1, FormatS16LE, 960, 4)
+	_, err := newPCM(-1, fake).Negotiate(48000, 1, FormatS16LE, 960, 4, 0)
 	bre, ok := errors.AsType[*BadRateError](err)
 	if !ok || bre.Requested != 48000 {
 		t.Fatalf("Negotiate err = %v, want *BadRateError for 48000", err)
@@ -445,7 +460,7 @@ func TestNegotiateNoAttainableGeometryIsGeometryError(t *testing.T) {
 		}
 		return narrowDevice(arg, 8000, 192000)
 	}
-	_, err := newPCM(-1, fake).Negotiate(48000, 2, FormatS16LE, 960, 4)
+	_, err := newPCM(-1, fake).Negotiate(48000, 2, FormatS16LE, 960, 4, 0)
 	ge, ok := errors.AsType[*GeometryError](err)
 	if !ok || !errors.Is(err, unix.EINVAL) {
 		t.Fatalf("Negotiate err = %v, want *GeometryError wrapping EINVAL", err)
@@ -560,7 +575,7 @@ func TestVerifyRateSurfacesHwFreeError(t *testing.T) {
 func TestNegotiateBadFormatReportsChannelRange(t *testing.T) {
 	d := plainDevice()
 	d.chLo, d.chHi = 2, 2
-	_, err := newPCM(-1, d.ioctl).Negotiate(48000, 1, FormatS16LE, 960, 4)
+	_, err := newPCM(-1, d.ioctl).Negotiate(48000, 1, FormatS16LE, 960, 4, 0)
 	bfe, ok := errors.AsType[*BadFormatError](err)
 	if !ok {
 		t.Fatalf("Negotiate err = %v, want *BadFormatError", err)
@@ -573,7 +588,7 @@ func TestNegotiateBadFormatReportsChannelRange(t *testing.T) {
 func TestNegotiateBadFormatUnsupportedFormat(t *testing.T) {
 	d := plainDevice()
 	d.formats = []uint{FormatS32LE}
-	_, err := newPCM(-1, d.ioctl).Negotiate(48000, 2, FormatS16LE, 960, 4)
+	_, err := newPCM(-1, d.ioctl).Negotiate(48000, 2, FormatS16LE, 960, 4, 0)
 	bfe, ok := errors.AsType[*BadFormatError](err)
 	if !ok {
 		t.Fatalf("Negotiate err = %v, want *BadFormatError", err)
@@ -595,7 +610,7 @@ func TestNegotiateBadFormatProbePassesDeviceGone(t *testing.T) {
 		}
 		return unix.ENODEV // the channel-range probe finds the device gone
 	}
-	_, err := newPCM(-1, fake).Negotiate(48000, 1, FormatS16LE, 960, 4)
+	_, err := newPCM(-1, fake).Negotiate(48000, 1, FormatS16LE, 960, 4, 0)
 	if _, ok := errors.AsType[*BadFormatError](err); ok || !errors.Is(err, unix.ENODEV) {
 		t.Fatalf("Negotiate err = %v, want ENODEV and not *BadFormatError", err)
 	}
@@ -642,7 +657,7 @@ func TestNegotiateNoCandidateGeometryErrorNamesIoctl(t *testing.T) {
 		}
 		return narrowDevice(arg, 8000, 192000)
 	}
-	_, err := newPCM(-1, fake).Negotiate(48000, 2, FormatS16LE, 100000, 4)
+	_, err := newPCM(-1, fake).Negotiate(48000, 2, FormatS16LE, 100000, 4, 0)
 	if _, ok := errors.AsType[*GeometryError](err); !ok {
 		t.Fatalf("Negotiate err = %v, want *GeometryError", err)
 	}
@@ -682,7 +697,7 @@ func TestNegotiateCommitRefusalReportsChosenGeometry(t *testing.T) {
 		}
 		return d.ioctl(fd, req, arg)
 	}
-	_, err := newPCM(-1, fake).Negotiate(44100, 2, FormatS16LE, 882, 4)
+	_, err := newPCM(-1, fake).Negotiate(44100, 2, FormatS16LE, 882, 4, 0)
 	ge, ok := errors.AsType[*GeometryError](err)
 	if !ok {
 		t.Fatalf("Negotiate err = %v, want *GeometryError", err)
@@ -695,7 +710,8 @@ func TestNegotiateCommitRefusalReportsChosenGeometry(t *testing.T) {
 func TestNegotiatePeriodsRefusalReportsChosenPeriodSize(t *testing.T) {
 	// The step rule moves the 882-frame target to 896, then every period-count
 	// pin is refused: GeometryError carries the 896 the period-size step already
-	// chose, not the requested 882.
+	// chose, not the requested 882, and the count the minimum buffer needs at 896
+	// frames, not the requested 4.
 	d := stepDevice44100()
 	fake := func(fd int, req uintptr, arg unsafe.Pointer) error {
 		if req == iocHwRefine {
@@ -705,12 +721,104 @@ func TestNegotiatePeriodsRefusalReportsChosenPeriodSize(t *testing.T) {
 		}
 		return d.ioctl(fd, req, arg)
 	}
-	_, err := newPCM(-1, fake).Negotiate(44100, 2, FormatS16LE, 882, 4)
+	_, err := newPCM(-1, fake).Negotiate(44100, 2, FormatS16LE, 882, 4, 8960)
 	ge, ok := errors.AsType[*GeometryError](err)
 	if !ok {
 		t.Fatalf("Negotiate err = %v, want *GeometryError", err)
 	}
-	if ge.PeriodFrames != 896 || ge.Periods != 4 {
-		t.Errorf("GeometryError = %+v, want the chosen 896 frames with the requested 4 periods", ge)
+	if ge.PeriodFrames != 896 || ge.Periods != 10 {
+		t.Errorf("GeometryError = %+v, want the chosen 896 frames with the raised 10 periods", ge)
+	}
+}
+
+func TestNegotiateMinBufferRaisesPeriodCount(t *testing.T) {
+	// capped is the device of issue 40: no period longer than 20 ms at 48 kHz.
+	capped := func(bufferMax uint32, periodsList ...uint32) *fakeStepDevice {
+		d := plainDevice()
+		d.periodMax, d.bufferMax, d.periodsList = 960, bufferMax, periodsList
+		return d
+	}
+	tests := []struct {
+		name                       string
+		dev                        *fakeStepDevice
+		period, periods, minBuffer int
+		wantPeriod, wantPeriods    int
+	}{
+		{"short period gets more periods", capped(0), 2880, 9, 25920, 960, 27},
+		{"partial period rounds up", capped(0), 2880, 4, 25921, 960, 28},
+		{"more periods than the buffer needs are kept", capped(0), 960, 30, 960, 960, 30},
+		{"buffer cap gives the largest count", capped(19200), 2880, 9, 25920, 960, 20},
+		// On 32-bit builds a rounding sum over this value wraps and the count stays at 9.
+		{"largest minimum does not overflow", capped(19200), 2880, 9, math.MaxInt32, 960, 20},
+		{"higher count wins over a nearer lower one", capped(0, 2, 8, 12, 16), 960, 4, 8640, 960, 12},
+		{"zero keeps the nearest count", capped(0, 2, 8, 12, 16), 960, 9, 0, 960, 8},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n, err := newPCM(-1, tt.dev.ioctl).Negotiate(48000, 2, FormatS16LE, tt.period, tt.periods, tt.minBuffer)
+			if err != nil {
+				t.Fatalf("Negotiate = %v", err)
+			}
+			if n.PeriodFrames != tt.wantPeriod || n.Periods != tt.wantPeriods || n.BufferFrames != tt.wantPeriod*tt.wantPeriods {
+				t.Errorf("got %d x %d (buffer %d), want %d x %d", n.PeriodFrames, n.Periods, n.BufferFrames, tt.wantPeriod, tt.wantPeriods)
+			}
+		})
+	}
+}
+
+// attainableCounts lists every period count dev accepts with period pinned,
+// found by asking for each one, so the property test has an oracle that does not
+// share refineNear's search.
+func attainableCounts(dev *fakeStepDevice, rate, period int) []int {
+	var counts []int
+	for n := dev.periodsMin; n <= dev.periodsMax; n++ {
+		var hw HwParams
+		hw.FillAny()
+		hw.SetMask(ParamFormat, FormatS16LE)
+		hw.SetIntervalExact(ParamChannels, 2)
+		hw.SetIntervalExact(ParamRate, uint32(rate))
+		hw.SetIntervalExact(ParamPeriodSize, uint32(period))
+		hw.SetIntervalExact(ParamPeriods, n)
+		if dev.apply(&hw) == nil {
+			counts = append(counts, int(n))
+		}
+	}
+	return counts
+}
+
+func TestNegotiateMinBufferProperties(t *testing.T) {
+	const rate = 48000
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 2000 {
+		dev := plainDevice()
+		dev.periodMax = uint32(64 + rng.IntN(8192))
+		dev.periodsMax = uint32(2 + rng.IntN(40))
+		if rng.IntN(2) == 0 {
+			dev.stepBytes = 128
+		}
+		if rng.IntN(2) == 0 {
+			dev.bufferMax = uint32(256 + rng.IntN(65536))
+		}
+		if rng.IntN(2) == 0 {
+			dev.periodsList = []uint32{2, 3, 5, 8, 12, 20, 32}
+		}
+		period, periods, minBuffer := 1+rng.IntN(10000), 1+rng.IntN(40), 1+rng.IntN(100000)
+		n, err := newPCM(-1, dev.ioctl).Negotiate(rate, 2, FormatS16LE, period, periods, minBuffer)
+		if err != nil {
+			t.Fatalf("%+v: Negotiate(%d x %d, min %d) = %v", dev, period, periods, minBuffer, err)
+		}
+		target := max(periods, (minBuffer+n.PeriodFrames-1)/n.PeriodFrames)
+		counts := attainableCounts(dev, rate, n.PeriodFrames)
+		want := counts[len(counts)-1]
+		if i := slices.IndexFunc(counts, func(c int) bool { return c >= target }); i >= 0 {
+			want = counts[i]
+		}
+		if n.Periods != want {
+			t.Fatalf("%+v: Negotiate(%d x %d, min %d) = %d x %d, want %d periods for target %d of %v", dev, period, periods, minBuffer, n.PeriodFrames, n.Periods, want, target, counts)
+		}
+		again, err := newPCM(-1, dev.ioctl).Negotiate(rate, 2, FormatS16LE, n.PeriodFrames, n.Periods, n.BufferFrames)
+		if err != nil || again != n {
+			t.Fatalf("%+v: renegotiating %+v = %+v, %v; want the same geometry", dev, n, again, err)
+		}
 	}
 }

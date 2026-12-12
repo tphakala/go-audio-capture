@@ -126,7 +126,10 @@ func (p *PCM) refineProbe(hw *HwParams) error {
 // refine (the channel/format combo is unsupported) or at commit (a discrete-rate
 // gap, or a refine lie), an emptied rate interval, a geometry the driver refuses,
 // or a driver that silently substitutes a different rate all mean unsupported
-// (false, nil). Any other errno is a real device error and is returned.
+// (false, nil). Any other errno is a real device error and is returned. That
+// includes ENOMEM from the commit, which Negotiate reports as a *GeometryError: an
+// allocation failure can be temporary, so reading it as "rate not supported" would
+// silently shorten the list.
 //
 // VerifyRate returns with the PCM back in the OPEN state, so it can run
 // repeatedly on one fd: a failed HW_PARAMS makes the kernel reset the stream
@@ -156,7 +159,7 @@ func (p *PCM) VerifyRate(channels int, format uint32, rate int) (bool, error) {
 		return false, nil // outside the reported window
 	}
 
-	if err := p.refineGeometry(&hw, rate, DefaultPeriodFrames(rate), DefaultPeriods); err != nil {
+	if err := p.refineGeometry(&hw, rate, DefaultPeriodFrames(rate), DefaultPeriods, 0); err != nil {
 		if _, ok := errors.AsType[*GeometryError](err); ok || errors.Is(err, errRateRefused) {
 			return false, nil
 		}
