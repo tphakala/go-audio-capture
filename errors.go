@@ -137,7 +137,8 @@ func (e *StallError) Unwrap() []error { return []error{ErrDeviceStalled, e.Err} 
 // real time, so the reader keeps up with a pointer that is already short and the
 // kernel reports nothing. Or delivery stops for longer than the tolerance plus one
 // buffer and goes on without an error. A gap that ends in an overrun or a read
-// timeout is recovered inside Read instead and restarts the window.
+// timeout is recovered inside Read instead and restarts the window. That includes
+// a pause of the process (SIGSTOP, the freezer) that outlasts the buffer.
 //
 // Rate, PeriodFrames, Periods and BufferFrames are the negotiated values. Window
 // is the span of wall-clock time that was measured: at least 2 s, and 20 times

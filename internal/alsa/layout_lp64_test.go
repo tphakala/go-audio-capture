@@ -39,6 +39,14 @@ const (
 	wantSwProto          = 72
 	wantSwReserved       = 80
 
+	wantStatusSize        = 152
+	wantStatusTrigger     = 8
+	wantStatusApplPtr     = 40
+	wantStatusAvail       = 64
+	wantStatusSuspended   = 88
+	wantStatusAudioTstamp = 96
+	wantStatusReserved    = 132
+
 	wantXferiSize   = 24
 	wantXferiBuf    = 8
 	wantXferiFrames = 16
@@ -48,6 +56,7 @@ const (
 	wantIocHwParams = 0xc2604111
 	wantIocHwFree   = 0x4112
 	wantIocSwParams = 0xc0884113
+	wantIocStatus   = 0x80984120
 	wantIocPrepare  = 0x4140
 	wantIocStart    = 0x4142
 	wantIocDrop     = 0x4143

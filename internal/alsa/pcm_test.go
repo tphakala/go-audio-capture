@@ -232,6 +232,11 @@ func TestNegotiateSucceeds(t *testing.T) {
 	if sw.AvailMin != 5120 || sw.StartThreshold != 20481 {
 		t.Errorf("SW_PARAMS avail_min, start_threshold = %d, %d; want 5120, 20481", sw.AvailMin, sw.StartThreshold)
 	}
+	// The kernel reads tstamp_type only from a caller that states protocol 2.0.12
+	// (0x2000c) or later; without both, trigger_tstamp is wall-clock time.
+	if sw.Proto != 0x2000c || sw.TstampType != 1 {
+		t.Errorf("SW_PARAMS proto, tstamp_type = %#x, %d; want 0x2000c, 1 (MONOTONIC)", sw.Proto, sw.TstampType)
+	}
 }
 
 func TestReadIReturnsFrameCount(t *testing.T) {
@@ -533,5 +538,25 @@ func TestBoundary(t *testing.T) {
 	// rule. Clamping to boundaryCap would break that invariant.
 	if got := boundary(boundaryCap + 1); got != boundaryCap+1 {
 		t.Errorf("boundary(boundaryCap+1) = %d, want %d unchanged (boundary must stay >= buffer size)", uint64(got), uint64(boundaryCap+1))
+	}
+}
+
+func TestStatusDecodesPosition(t *testing.T) {
+	const xrun = 4 // SNDRV_PCM_STATE_XRUN
+	for _, tt := range []struct {
+		state   int32
+		running bool
+	}{{pcmStateRunning, true}, {xrun, false}} {
+		p := newPCM(-1, func(_ int, req uintptr, arg unsafe.Pointer) error {
+			if req != iocStatus {
+				return unix.ENOTTY
+			}
+			*(*pcmStatus)(arg) = pcmStatus{State: tt.state, TriggerTstamp: timespec{Sec: 5000, Nsec: 7}, Avail: 1968}
+			return nil
+		})
+		st, err := p.Status()
+		if want := (Status{Running: tt.running, Avail: 1968, Trigger: 5_000_000_000_007}); err != nil || st != want {
+			t.Errorf("state %d: Status = %+v, %v; want %+v", tt.state, st, err, want)
+		}
 	}
 }

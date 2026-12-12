@@ -157,8 +157,13 @@ func (s *Stream) Read(buf []byte) (int, error) {
 	return n, nil
 }
 
-// Xruns returns the number of capture discontinuities seen so far.
+// Xruns returns the number of capture discontinuities seen so far. LostFrames
+// does not give their length on Windows.
 func (s *Stream) Xruns() uint64 { return s.xruns.Load() }
+
+// LostFrames always returns 0 on Windows: WASAPI reports that a discontinuity
+// happened, which Xruns counts, but not how much was lost.
+func (s *Stream) LostFrames() uint64 { return 0 }
 
 // Close stops and closes the stream. It is idempotent and unblocks a Read
 // currently parked in the driver.

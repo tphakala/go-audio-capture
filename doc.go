@@ -35,10 +35,11 @@
 //     tell two units with one serial apart.
 //   - Robust failure handling for unattended capture. Overruns, system suspend
 //     and driver stalls are recovered inside Stream.Read and counted by
-//     Stream.Xruns; a busy, missing, unplugged or stalled device is reported as
-//     ErrDeviceInUse, ErrDeviceGone or ErrDeviceStalled so the caller knows
-//     whether to retry, wait for the device or reopen. Open fails at once on a
-//     busy device, and Close always unblocks a parked Read. Stall detection and
+//     Stream.Xruns, and Stream.LostFrames estimates the audio they lost; a busy,
+//     missing, unplugged or stalled device is reported as ErrDeviceInUse,
+//     ErrDeviceGone or ErrDeviceStalled so the caller knows whether to retry,
+//     wait for the device or reopen. Open fails at once on a busy device, and
+//     Close always unblocks a parked Read. Stall detection, LostFrames and
 //     waking a parked Read on unplug are Linux-only so far.
 //
 // SupportedRates queries which sample rates a device accepts for a given

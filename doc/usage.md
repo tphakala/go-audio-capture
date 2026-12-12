@@ -43,6 +43,23 @@ for {
 
 `Read` is blocking and single-consumer. `Close` may be called from another goroutine to unblock it. Overruns are recovered internally and counted in `Stream.Xruns()`; [Failure handling](errors.md) lists every error and what to do about it.
 
+### Lost frames (Linux)
+
+`Read` returns the next audio after an overrun, so frames counted from its results alone fall behind the clock. `Stream.LostFrames()` is the running total of frames lost to overruns, system suspends and restarted stalls. Its growth across one `Read` is what was lost just before the frames that `Read` returned:
+
+```go
+before := s.LostFrames()
+frames, err := s.Read(buf)
+if err != nil {
+    log.Fatal(err)
+}
+pos += int64(s.LostFrames() - before) // 0 unless this Read recovered
+// buf[:frames*2] starts at frame pos
+pos += int64(frames)
+```
+
+The number is an estimate, not a sample count ([how exact it is](errors.md#recovery-inside-read-linux)). On Windows it is always 0.
+
 `Stream.Negotiated` reports what the hardware agreed to.
 
 ## Period and buffer size

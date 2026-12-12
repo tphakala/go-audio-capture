@@ -359,13 +359,18 @@ func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods
 // counts the overrun. A threshold at or past sw_params.Boundary (the
 // pointer-wrap boundary, far larger than the buffer) never stops the stream,
 // so the hardware silently overwrites unread audio and no overrun is ever
-// reported.
+// reported. tstamp_type selects CLOCK_MONOTONIC for trigger_tstamp, because the
+// default is wall-clock time, which NTP steps; the kernel reads the field only
+// from a caller whose proto states protocol 2.0.12 or later, and uses proto for
+// nothing else.
 func (p *PCM) setSwParams(n Negotiated) error {
 	sw := SwParams{
 		AvailMin:       uframes(n.PeriodFrames),
 		StartThreshold: uframes(n.BufferFrames) + 1,
 		StopThreshold:  uframes(n.BufferFrames),
 		Boundary:       boundary(uframes(n.BufferFrames)),
+		Proto:          swProtoTstampType,
+		TstampType:     tstampMonotonic,
 	}
 	if err := p.guardedIoctl(iocSwParams, unsafe.Pointer(&sw)); err != nil {
 		return &ioctlError{Op: "SW_PARAMS", Err: err}

@@ -79,6 +79,27 @@ func TestSwParamsLayout(t *testing.T) {
 	}
 }
 
+func TestPCMStatusLayout(t *testing.T) {
+	tests := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"sizeof(pcmStatus)", unsafe.Sizeof(pcmStatus{}), wantStatusSize},
+		{"offsetof(pcmStatus.TriggerTstamp)", unsafe.Offsetof(pcmStatus{}.TriggerTstamp), wantStatusTrigger},
+		{"offsetof(pcmStatus.ApplPtr)", unsafe.Offsetof(pcmStatus{}.ApplPtr), wantStatusApplPtr},
+		{"offsetof(pcmStatus.Avail)", unsafe.Offsetof(pcmStatus{}.Avail), wantStatusAvail},
+		{"offsetof(pcmStatus.SuspendedState)", unsafe.Offsetof(pcmStatus{}.SuspendedState), wantStatusSuspended},
+		{"offsetof(pcmStatus.AudioTstamp)", unsafe.Offsetof(pcmStatus{}.AudioTstamp), wantStatusAudioTstamp},
+		{"offsetof(pcmStatus.Reserved)", unsafe.Offsetof(pcmStatus{}.Reserved), wantStatusReserved},
+	}
+	for _, tt := range tests {
+		if tt.got != tt.want {
+			t.Errorf("%s = %d, want %d", tt.name, tt.got, tt.want)
+		}
+	}
+}
+
 func TestXferiLayout(t *testing.T) {
 	if got := unsafe.Sizeof(Xferi{}); got != wantXferiSize {
 		t.Errorf("sizeof(Xferi) = %d, want %d", got, wantXferiSize)
@@ -134,6 +155,7 @@ func TestIoctlNumbers(t *testing.T) {
 		{"HwParams", iocHwParams, wantIocHwParams},
 		{"HwFree", iocHwFree, wantIocHwFree},
 		{"SwParams", iocSwParams, wantIocSwParams},
+		{"Status", iocStatus, wantIocStatus},
 		{"Prepare", iocPrepare, wantIocPrepare},
 		{"Start", iocStart, wantIocStart},
 		{"Drop", iocDrop, wantIocDrop},

@@ -1,6 +1,6 @@
 # Failure handling
 
-Every failure is either recovered inside `Read` and counted in `Stream.Xruns()`, or returned as a specific error that tells the caller what to do. Anything `Read` returns as an error leaves the stream unusable: `Close` it, and open a new one when appropriate.
+Every failure is either recovered inside `Read` and counted in `Stream.Xruns()` (on Linux `Stream.LostFrames()` says how much audio that cost), or returned as a specific error that tells the caller what to do. Anything `Read` returns as an error leaves the stream unusable: `Close` it, and open a new one when appropriate.
 
 | Condition | Error | What to do |
 |---|---|---|
@@ -23,9 +23,9 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()`,
 | Card unplugged during `OpenControls` or a control call, or a stable id's card swapped (Linux) | `ErrDeviceGone` | close, wait for the device to reappear |
 | `Controls` used after `Close` (Linux) | `ErrClosed` | stop using it |
 | Two identical units with one serial (Linux) | `*AmbiguousDeviceError` | configure one of the listed ids |
-| Overrun, consumer too slow | none: recovered and counted in `Xruns()` | watch the counter |
-| System suspend and resume (Linux) | none: recovered and counted | nothing |
-| Driver stops delivering audio (Linux) | one restart, counted; if it happens again, `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
+| Overrun: consumer too slow, or the process was paused for longer than the buffer | none: recovered and counted in `Xruns()`, on Linux with its length in `LostFrames()` | watch the counter |
+| System suspend and resume (Linux) | none: recovered and counted, with its length in `LostFrames()` | nothing |
+| Driver stops delivering audio (Linux) | one restart, counted, with its length in `LostFrames()`; if it happens again, `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
 | Recovery keeps failing with no audio (Linux) | `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
 | Device delivers fewer frames than its rate, with no overrun (Linux; some small period geometries make the driver's pointer run slow), or stops delivering for longer than the tolerance plus one buffer and goes on without an error | `*ShortfallError` (carries the negotiated geometry; `ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone), checked over a window of at least 2 s and 20 buffers, 10% tolerance plus one buffer | close and reopen, with a larger `PeriodFrames`/`Periods` than the error carries if it repeats |
 | Device unplugged during capture | `ErrDeviceGone` | close, wait for the device to reappear |
@@ -35,10 +35,12 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()`,
 
 Overruns, resumes after a system suspend and restarted stalls are recovered without returning to the caller. Recovery is bounded per `Read` call: a repeated stall, or a ninth recoverable failure after 8 recoveries without any frames delivered, returns a `*StallError`, unless a probe at that point finds the device gone, in which case it returns `ErrDeviceGone`.
 
+`Stream.LostFrames()` is the running total of frames these gaps cost, suspended time included. It is updated before the `Read` that recovered returns, so a consumer can [keep its position](usage.md#lost-frames-linux) across a gap. It is an estimate from the sample rate and the kernel's timestamps. A restarted stall, or a driver that does not report when capture stopped, can make it up to one buffer too low for that gap.
+
 `Read` also compares the frames it delivers with wall-clock time and returns a `*ShortfallError` when a device delivers markedly fewer frames than its rate implies. A slow device causes that, and so does a gap in delivery that ends without an error and lasts longer than 10% of the window plus one buffer; a gap that ends in an overrun or a read timeout is recovered instead. The window is at least 2 s and 20 buffers long, so a 540 ms buffer makes it 10.8 s. `*StallError` and `*ShortfallError` both match `errors.Is(err, capture.ErrDeviceStalled)`.
 
 A device unplugged while `Read` is parked returns `ErrDeviceGone`.
 
 ## Platform gaps
 
-Windows does not detect a stalled driver or a delivery shortfall yet, and a Windows `Read` parked while the endpoint is unplugged is not woken until `Close`.
+Windows does not detect a stalled driver or a delivery shortfall yet, `LostFrames` always returns 0 there, and a Windows `Read` parked while the endpoint is unplugged is not woken until `Close`.

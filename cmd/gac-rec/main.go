@@ -2,11 +2,11 @@
 
 // Command gac-rec is a spike/debug tool: it records a few seconds of audio from
 // a capture device through go-audio-capture and writes a WAV file, printing the
-// negotiated parameters and the xrun count on exit. It exists to validate
-// capture on real hardware (including high-rate ultrasonic mics), not as a
-// supported end-user tool. It is cross-platform: the ALSA (Linux) and WASAPI
-// (Windows) backends are selected by build tag, and only the default device
-// string differs per platform (see defaultDevice).
+// negotiated parameters, the xrun count and the frames lost to them (Linux) on
+// exit. It exists to validate capture on real hardware (including high-rate
+// ultrasonic mics), not as a supported end-user tool. It is cross-platform: the
+// ALSA (Linux) and WASAPI (Windows) backends are selected by build tag, and only
+// the default device string differs per platform (see defaultDevice).
 package main
 
 import (
@@ -214,6 +214,12 @@ func record(cfg capture.Config, dur time.Duration, out string) error {
 		audioSec := float64(totalFrames) / float64(n.Rate)
 		fmt.Fprintf(os.Stderr, "timing: %d frames = %.3fs audio in %.3fs wall (ratio %.3f; 1.000 == real-time)\n",
 			totalFrames, audioSec, wall.Seconds(), audioSec/wall.Seconds())
+		// With the frames lost to overruns added (Linux), the total must match wall
+		// time again, short of what is still in the buffer.
+		lost := s.LostFrames()
+		accounted := float64(totalFrames+int64(lost)) / float64(n.Rate)
+		fmt.Fprintf(os.Stderr, "lost: %d frames in %d xruns; delivered + lost = %.3fs (%+.1f ms against wall)\n",
+			lost, s.Xruns(), accounted, 1000*(accounted-wall.Seconds()))
 	}
 	return nil
 }
