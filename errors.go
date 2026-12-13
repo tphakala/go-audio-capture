@@ -32,7 +32,10 @@ var ErrDeviceInUse = errors.New("capture: device is in use by another applicatio
 // was removed mid-query. Resolve returns it wrapped in a *DeviceNotFoundError
 // (which unwraps to it) when an id matches nothing present. A caller can
 // therefore retire the device with errors.Is(err, ErrDeviceGone) at any point
-// from resolution through the stream lifecycle. On Linux, OpenControls and the
+// from resolution through the stream lifecycle. On Linux, an EBADFD, EIO or
+// EPIPE that a removal still in progress produces in Open, Start, Read's
+// recovery or a rate query is returned as is when no PVERSION probe confirms the
+// removal within 100 ms. On Linux, OpenControls and the
 // Controls methods return it when the card behind the control device is gone,
 // or, for a DeviceInfo with a stable id, is no longer the unit it named; a
 // numeric hw:N,D id is not verified against a unit. On Windows a Read parked while
