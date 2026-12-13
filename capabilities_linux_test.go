@@ -232,6 +232,24 @@ func TestSupportedRatesMapsMissingToDeviceGone(t *testing.T) {
 	}
 }
 
+// TestSupportedRatesOpenTimeEIOIsReturnedAtOnce pins the query's open-time arm
+// of a removal still in progress: the open of the PCM node fails with EIO while
+// snd-usb-audio's chip shuts down, there is no fd to probe, so the query returns
+// the EIO unchanged and without waiting, not ErrDeviceGone.
+func TestSupportedRatesOpenTimeEIOIsReturnedAtOnce(t *testing.T) {
+	waits := stubSettleSleep(t, nil)
+	withOpenRatePCM(t, func(int, int) (ratePCM, error) {
+		return nil, &wrappedErrnoError{unix.EIO}
+	})
+	_, err := SupportedRates("hw:0,0", 1, FormatS32LE)
+	if !errors.Is(err, unix.EIO) || errors.Is(err, ErrDeviceGone) {
+		t.Fatalf("err = %v, want the EIO unchanged, not ErrDeviceGone", err)
+	}
+	if *waits != 0 {
+		t.Errorf("waits = %d, want 0", *waits)
+	}
+}
+
 func TestSupportedRatesSurfacesProbeError(t *testing.T) {
 	fake := &fakeRatePCM{ratesErr: &wrappedErrnoError{unix.ENOTTY}}
 	withOpenRatePCM(t, func(int, int) (ratePCM, error) { return fake, nil })
@@ -243,14 +261,15 @@ func TestSupportedRatesSurfacesProbeError(t *testing.T) {
 		t.Errorf("Close called %d times, want 1 even on probe error", fake.closeCalls)
 	}
 	if fake.probes != 0 {
-		t.Errorf("probes = %d, want 0 (only EBADFD and EIO are probed)", fake.probes)
+		t.Errorf("probes = %d, want 0 (only EBADFD, EIO and EPIPE are probed)", fake.probes)
 	}
 }
 
-// TestSupportedRatesRemovalErrnoIsProbed pins that an EBADFD or EIO from any
-// post-open ioctl of a capability query is classified by one PVERSION probe, run
-// before the query's deferred Close (a probe on a closed PCM fails with EBADF and
-// would read as a present device).
+// TestSupportedRatesRemovalErrnoIsProbed pins that a removal errno (EBADFD, EIO
+// or EPIPE) from any post-open ioctl of a capability query is classified by
+// PVERSION probes, repeated while the probe answers up to the settle bound, all
+// run before the query's deferred Close (a probe on a closed PCM fails with EBADF
+// and would read as a present device).
 func TestSupportedRatesRemovalErrnoIsProbed(t *testing.T) {
 	query := func() (RateSupport, error) { return SupportedRates("hw:0,0", 1, FormatS32LE) }
 	verified := func() (RateSupport, error) { return SupportedRatesVerified("hw:0,0", 1, FormatS32LE) }
@@ -266,17 +285,23 @@ func TestSupportedRatesRemovalErrnoIsProbed(t *testing.T) {
 			return &fakeRatePCM{rates: []int{48000}, lo: 48000, hi: 48000, verifyErr: err}
 		}, verified},
 	}
+	// probeErr, when set, is every probe's result; otherwise the probe answers
+	// answers times, then fails with ENODEV (answers < 0: it always answers).
 	probes := []struct {
-		name     string
-		probeFn  func() error
-		wantGone bool
+		name       string
+		probeErr   error
+		answers    int
+		wantGone   bool
+		wantProbes int
 	}{
-		{"probe ENODEV", func() error { return unix.ENODEV }, true},
-		{"probe EBADFD", func() error { return unix.EBADFD }, true},
-		{"probe answers", nil, false},
+		{"probe ENODEV", unix.ENODEV, 0, true, 1},
+		{"probe EBADFD", unix.EBADFD, 0, true, 1},
+		{"answers, then ENODEV", nil, 1, true, 2},
+		{"probe answers", nil, -1, false, settleWaits + 1},
 	}
-	check := func(t *testing.T, fake *fakeRatePCM, call func() (RateSupport, error), errno unix.Errno, wantGone bool) {
+	check := func(t *testing.T, fake *fakeRatePCM, call func() (RateSupport, error), errno unix.Errno, wantGone bool, wantProbes int) {
 		t.Helper()
+		stubSettleSleep(t, nil)
 		withOpenRatePCM(t, func(int, int) (ratePCM, error) { return fake, nil })
 		_, err := call()
 		if wantGone {
@@ -286,20 +311,23 @@ func TestSupportedRatesRemovalErrnoIsProbed(t *testing.T) {
 		} else if !errors.Is(err, errno) || errors.Is(err, ErrDeviceGone) {
 			t.Errorf("err = %v, want the original %v, not ErrDeviceGone", err, errno)
 		}
-		if fake.probes != 1 || fake.closeCalls != 1 {
-			t.Errorf("probes = %d, Close calls = %d, want 1 each", fake.probes, fake.closeCalls)
+		if fake.probes != wantProbes || fake.closeCalls != 1 {
+			t.Errorf("probes = %d, Close calls = %d, want %d and 1", fake.probes, fake.closeCalls, wantProbes)
 		}
-		if !slices.Equal(fake.events, []string{"probe", "close"}) {
-			t.Errorf("events = %v, want probe before close", fake.events)
+		if want := append(slices.Repeat([]string{"probe"}, wantProbes), "close"); !slices.Equal(fake.events, want) {
+			t.Errorf("events = %v, want %v (every probe before close)", fake.events, want)
 		}
 	}
-	for _, errno := range []unix.Errno{unix.EBADFD, unix.EIO} {
+	for _, errno := range removalErrnos {
 		for _, p := range paths {
 			for _, pr := range probes {
 				t.Run(unix.ErrnoName(errno)+"/"+p.name+"/"+pr.name, func(t *testing.T) {
 					fake := p.fake(&wrappedErrnoError{errno})
-					fake.probeFn = pr.probeFn
-					check(t, fake, p.call, errno, pr.wantGone)
+					fake.probeFn = answersThenGone(&fake.probes, pr.answers)
+					if pr.probeErr != nil {
+						fake.probeFn = func() error { return pr.probeErr }
+					}
+					check(t, fake, p.call, errno, pr.wantGone, pr.wantProbes)
 				})
 			}
 		}

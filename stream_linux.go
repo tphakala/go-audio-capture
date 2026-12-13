@@ -134,7 +134,8 @@ func shortfallWindow(rate, bufferFrames int) int64 {
 // every period geometry near the requested one or the buffer cannot be
 // allocated, ErrDeviceInUse when another application holds the device (Open
 // fails at once rather than waiting for it to be released), and ErrDeviceGone
-// when the device is missing or was removed. A busy card that is no longer the
+// when the device is missing or was removed (see ErrDeviceGone for a removal
+// still in progress). A busy card that is no longer the
 // unit a stable id resolved to reports ErrDeviceGone, not ErrDeviceInUse. A
 // caller that already holds a DeviceInfo can use OpenDevice, which usually skips
 // the id resolution.
@@ -225,24 +226,31 @@ func validateStreamConfig(cfg Config) (uint32, error) {
 	return alsaFormat(cfg.Format)
 }
 
-// applyGeometryFloor raises a requested geometry to at least a 1 ms period and
-// a 20 ms buffer; it never lowers either value. The kernel accepts smaller
-// geometries but can then deliver fewer frames than real time without any
-// overrun: snd-usb-audio sizes capture URBs to under a period, down to one
-// 125 us microframe for sub-ms periods, and a host that misses microframes
-// advances the hardware pointer by nothing; snd_pcm_update_hw_ptr0 sees the
-// pointer only modulo the buffer and corrects at most one wrap, and its jiffies
-// check runs only in xrun_debug mode, so a timer-driven driver (snd-aloop) that
-// moves a whole buffer between updates loses those frames silently. The buffer
-// floor is met by adding periods, not by growing the period: capture wake-up
-// latency follows the period (avail_min), so more periods cost only ring memory.
-// Inputs are already defaulted (all >= 1). The arithmetic never forms
-// periodFrames * periods or rate + 999, so it cannot overflow a 32-bit int.
+// minPeriods is the period count floor (see applyGeometryFloor).
+const minPeriods = 2
+
+// applyGeometryFloor raises a requested geometry to at least a 1 ms period, 2
+// periods and a 20 ms buffer; it never lowers any value. The capture stop
+// threshold is the buffer and the wake-up threshold (avail_min) is one period,
+// so with one period snd_pcm_update_state stops the stream before it wakes the
+// reader, and the stream is already in XRUN every time the reader wakes. The
+// kernel accepts smaller periods and buffers but can then deliver fewer frames
+// than real time without any overrun: snd-usb-audio sizes capture URBs to under
+// a period, down to one 125 us microframe for sub-ms periods, and a host that
+// misses microframes advances the hardware pointer by nothing;
+// snd_pcm_update_hw_ptr0 sees the pointer only modulo the buffer and corrects
+// at most one wrap, and its jiffies check runs only in xrun_debug mode, so a
+// timer-driven driver (snd-aloop) that moves a whole buffer between updates
+// loses those frames silently. The buffer floor is met by adding periods, not
+// by growing the period: capture wake-up latency follows the period
+// (avail_min), so more periods cost only ring memory. Inputs are already
+// defaulted (all >= 1). The arithmetic never forms periodFrames * periods or
+// rate + 999, so it cannot overflow a 32-bit int.
 func applyGeometryFloor(rate, periodFrames, periods int) (frames, count int) {
 	periodFloor := 1 + (rate-1)/1000 // ceil(rate/1000): 1 ms
 	frames = max(periodFrames, periodFloor)
-	minPeriods := 1 + (bufferFloor(rate)-1)/frames
-	return frames, max(periods, minPeriods)
+	bufferPeriods := 1 + (bufferFloor(rate)-1)/frames
+	return frames, max(periods, bufferPeriods, minPeriods)
 }
 
 // bufferFloor returns the 20 ms buffer floor in frames: ceil(rate/50).
@@ -314,7 +322,7 @@ func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
 	if err != nil {
 		// Probe before closing to tell a device that vanished mid-open from any
 		// other cause.
-		if removedDuringSetup(p, err) {
+		if removalConfirmed(p, err) {
 			err = ErrDeviceGone
 		}
 		_ = p.Close()
@@ -338,13 +346,15 @@ func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
 
 // Negotiated returns the configuration the hardware accepted, with the actual
 // rate, period size, period count and buffer size filled in. Opening the returned
-// Config again gives the same geometry, except that a buffer under 20 ms is raised
-// when the device can do more. Its BufferFrames is a minimum like any other: set
-// it to 0 when reopening with a smaller PeriodFrames or Periods. All three are
-// counts, not durations: at another Rate set them again, or to 0 for the defaults.
+// Config again gives the same geometry, except that a buffer under 20 ms, or a
+// single period, is raised when the device can do more. Its BufferFrames is a
+// minimum like any other: set it to 0 when reopening with a smaller PeriodFrames
+// or Periods. All three are counts, not durations: at another Rate set them
+// again, or to 0 for the defaults.
 func (s *Stream) Negotiated() Config { return s.cfg }
 
-// Start begins capture. Call it once before the first Read.
+// Start begins capture. Call it once before the first Read. A failure a device
+// removal can produce is probed for up to 100 ms before it is returned.
 func (s *Stream) Start() error {
 	if s.closed.Load() {
 		return ErrClosed
@@ -354,8 +364,7 @@ func (s *Stream) Start() error {
 	origin, slept := s.originAt(monoNow()), sleepTime()
 	if err := s.pcm.Start(); err != nil {
 		// A device unplugged between Open and Start surfaces as ErrDeviceGone when
-		// START fails with ENODEV, or with EBADFD confirmed by the probe, as in Read.
-		// Unlike Open, an EIO is not probed and is returned as is.
+		// START fails with ENODEV, or with an errno removalConfirmed confirms.
 		return s.terminalError(err)
 	}
 	s.last, s.slept = origin, slept
@@ -381,8 +390,10 @@ func (s *Stream) Start() error {
 // and go on with no error). The window starts at the first successful Read and
 // restarts after every recovery. Read returns ErrClosed when the stream is closed
 // and ErrDeviceGone when the device disappears (e.g. a USB capture device
-// unplugged mid-stream, including while Read is parked in the driver); any other
-// unrecoverable error is returned unchanged. Any returned error leaves the stream
+// unplugged mid-stream, including while Read is parked in the driver or while it
+// restarts the stream); an error a removal can produce is first probed for up to
+// 100 ms, so it can take that long to return (see ErrDeviceGone for a removal
+// still in progress). Any other unrecoverable error is returned unchanged. Any returned error leaves the stream
 // unusable (a short read, fewer frames than requested, is not an error and
 // returns a nil error): the caller must Close it (Read does not release the
 // device fd on its own) and, to resume, Open a new stream.
@@ -436,9 +447,9 @@ func (s *Stream) Read(buf []byte) (int, error) {
 		}
 		recoveries++
 		if rerr := s.pcm.Recover(err); rerr != nil {
-			// A recovery ioctl failed: a concurrent Close fails it with EBADF,
-			// an unplug with ENODEV or EBADFD, which terminalError classifies. An
-			// unplug can also fail PREPARE with EIO, which is returned as is.
+			// A recovery ioctl failed: a concurrent Close fails it with EBADF, an
+			// unplug with ENODEV, or, while the driver is still disconnecting, with
+			// an errno removalConfirmed confirms (see terminalError).
 			return 0, s.terminalError(rerr)
 		}
 		// A restart or resume is a discontinuity the window must not span: frames
@@ -502,26 +513,22 @@ func (s *Stream) checkShortfall(entered int64, n int) error {
 // terminalError maps an error that ends Start or Read onto the public errors.
 // A Close always wins: Close sets s.closed before pcm.Close, which covers the
 // EBADFD that Close's DROP gives a parked read, and EBADF is a closed PCM
-// refusing the ioctl. Any other EBADFD is either an unplug (the kernel wakes a
-// parked reader with it once the PCM is DISCONNECTED) or an ordinary state
-// error, so one PVERSION probe decides; s.closed is checked again after it
-// because a Close racing the probe fails it with EBADF. Device-gone errnos
-// become ErrDeviceGone; anything else is returned unchanged.
+// refusing the ioctl. Device-gone errnos become ErrDeviceGone. An errno a
+// removal in progress can produce goes to removalConfirmed; s.closed is checked
+// again after it because a Close during the wait fails the next probe with
+// EBADF. Anything else is returned unchanged.
 func (s *Stream) terminalError(err error) error {
 	if s.closed.Load() || errors.Is(err, unix.EBADF) {
 		return ErrClosed
 	}
-	if errors.Is(err, unix.EBADFD) {
-		gone := deviceDisconnected(s.pcm)
-		if s.closed.Load() {
-			return ErrClosed
-		}
-		if gone {
-			return ErrDeviceGone
-		}
-		return err
-	}
 	if alsa.IsDeviceGone(err) {
+		return ErrDeviceGone
+	}
+	gone := removalConfirmed(s.pcm, err)
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if gone {
 		return ErrDeviceGone
 	}
 	return err
@@ -544,32 +551,66 @@ func (s *Stream) stallError(recoveries int, err error) error {
 	return &StallError{Recoveries: recoveries, Err: err}
 }
 
-// removedDuringSetup reports whether err, from a negotiation or query ioctl on
-// p, is a device removal. Two errnos can be one, and a PVERSION probe decides:
-// EBADFD (the PCM is no longer in the state the ioctl needs) and EIO
-// (snd-usb-audio refuses HW_PARAMS and PREPARE with it once the chip is shutting
-// down). It must run before p is closed: a probe on a closed PCM fails with
-// EBADF, which does not read as gone. The probe cannot see all of a removal: the
-// driver's disconnect sets chip->shutdown before it calls snd_card_disconnect,
-// PVERSION still answers in between, and an EIO in that short window is returned
-// as is. Start and Read do not use this: Read treats an EIO from READI_FRAMES as
-// a stall, and an EIO from Start, or from the PREPARE in Read's recovery, is
-// returned unprobed even when a removal caused it.
-func removedDuringSetup(p prober, err error) bool {
-	return (errors.Is(err, unix.EBADFD) || errors.Is(err, unix.EIO)) && deviceDisconnected(p)
+// The removal windows removalConfirmed waits out: snd-usb-audio's disconnect
+// sets chip->shutdown, waits for the callers inside snd_usb_lock_shutdown to
+// drop their references, and only then calls snd_card_disconnect; the USB core
+// marks the device NOTATTACHED before it tells the driver at all. Both are
+// expected to take milliseconds (not measured), so ten 10 ms steps leave about
+// an order of magnitude of margin while keeping the delay of a genuine
+// non-removal error short. The step matches the RESUME retry wait and bounds how
+// long a Close during the wait goes unseen. settleSleep is a test seam.
+const (
+	settleWaits = 10
+	settleStep  = 10 * time.Millisecond
+)
+
+var settleSleep = func() { time.Sleep(settleStep) }
+
+// removalConfirmed reports whether err, from an ioctl on p, is a device removal.
+// Three errnos can be one, from windows in which the PVERSION probe still
+// answers: between chip->shutdown and snd_card_disconnect snd-usb-audio fails
+// HW_PARAMS and PREPARE with EIO (snd_usb_lock_shutdown) and START with EBADFD
+// (snd_usb_endpoint_start), and once the USB core marks the device NOTATTACHED,
+// before the driver's disconnect runs, START fails with EPIPE (usb_submit_urb
+// returns ENODEV, which the endpoint code reports as EPIPE). EBADFD is also what
+// a parked READI_FRAMES gets once the PCM is DISCONNECTED, which the first probe
+// already sees. For these errnos it probes, and while the probe answers it waits
+// settleStep and probes again, up to settleWaits times. Any probe failure ends
+// the wait, including the EBADF a Close causes through the PCM's guard, so a
+// Close is seen within one step. It must run before p is closed: a probe on a
+// closed PCM fails with EBADF, which does not read as gone. An error no probe
+// confirms returns false, and the caller returns it unchanged.
+func removalConfirmed(p prober, err error) bool {
+	if !errors.Is(err, unix.EBADFD) && !errors.Is(err, unix.EIO) && !errors.Is(err, unix.EPIPE) {
+		return false
+	}
+	for waits := 0; ; waits++ {
+		if perr := p.Probe(); perr != nil {
+			return probeShowsGone(perr)
+		}
+		if waits == settleWaits {
+			return false
+		}
+		settleSleep()
+	}
 }
 
-// prober is the one method deviceDisconnected needs; both the stream seam (pcm)
-// and the capability-query seam (ratePCM) satisfy it.
+// prober is the one method removalConfirmed and deviceDisconnected need; both
+// the stream seam (pcm) and the capability-query seam (ratePCM) satisfy it.
 type prober interface{ Probe() error }
 
-// deviceDisconnected reports whether a PVERSION probe shows the device gone:
-// ENODEV/ENXIO/ENOENT (the card's file operations were shut down) or EBADFD (the
-// PCM alone is DISCONNECTED). EBADF (closed) and success are not disconnects.
-// p is either seam (a Stream's pcm or a query's ratePCM).
+// deviceDisconnected reports whether one PVERSION probe shows the device gone.
+// It is called on a Stream's pcm by stallError and checkShortfall.
 func deviceDisconnected(p prober) bool {
-	perr := p.Probe()
-	return perr != nil && (alsa.IsDeviceGone(perr) || errors.Is(perr, unix.EBADFD))
+	return probeShowsGone(p.Probe())
+}
+
+// probeShowsGone reports whether a failed PVERSION probe shows the device gone:
+// ENODEV/ENXIO/ENOENT (the card's file operations were shut down) or EBADFD (the
+// PCM alone is DISCONNECTED). EBADF (closed) and success (nil) are not
+// disconnects.
+func probeShowsGone(perr error) bool {
+	return alsa.IsDeviceGone(perr) || errors.Is(perr, unix.EBADFD)
 }
 
 // Xruns returns the number of capture discontinuities recovered so far:
@@ -582,8 +623,8 @@ func (s *Stream) Xruns() uint64 { return s.xruns.Load() }
 // ErrClosed, and waits for any ioctl already in flight on the device to finish
 // before releasing the fd, so the fd is never closed under a live ioctl. It does
 // not wait for Read itself to return: a Read between ioctls (for example waiting
-// between RESUME retries after a system suspend) sees the closed stream at its
-// next ioctl and returns ErrClosed.
+// between RESUME retries after a system suspend, or waiting for a removal to
+// show) sees the closed stream at its next ioctl and returns ErrClosed.
 func (s *Stream) Close() error {
 	if s.closed.Swap(true) {
 		return nil

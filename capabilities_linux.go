@@ -47,7 +47,8 @@ var standardRates = []int{
 // If the device is held exclusively by another process the open itself fails
 // and the returned error is ErrDeviceInUse (ErrDeviceGone when the busy card is
 // no longer the unit a stable id resolved to); a missing device, or one removed
-// during the query, yields ErrDeviceGone; a channel count or format the device
+// during the query, yields ErrDeviceGone (see ErrDeviceGone for a removal still
+// in progress); a channel count or format the device
 // does not support at any rate yields *BadFormatError, which carries the
 // channel range the device does accept for the format. Resolving the device
 // id can also fail before any open, with *BadDeviceError for a malformed id,
@@ -153,9 +154,10 @@ func queryRates(p ratePCM, channels int, format Format) (RateSupport, error) {
 // non-blocking (alsa.OpenPCM, like every query here) so it never waits on a busy
 // device. Errors map exactly as SupportedRates: a busy or missing device yields
 // ErrDeviceInUse / ErrDeviceGone (a device removed during the HW_REFINE or
-// HW_PARAMS passes included) and the caller should fall back to a static
-// list. An ENOMEM from a commit is returned unchanged: it can be temporary, and
-// dropping the rate for it would silently shorten the list.
+// HW_PARAMS passes included; see ErrDeviceGone for a removal still in
+// progress) and the caller should fall back to a static list. An ENOMEM from a
+// commit is returned unchanged: it can be temporary, and dropping the rate for
+// it would silently shorten the list.
 func SupportedRatesVerified(device string, channels int, format Format) (RateSupport, error) {
 	r, err := prepareQuery(device, channels, format)
 	if err != nil {
@@ -196,10 +198,10 @@ func SupportedRatesVerified(device string, channels int, format Format) (RateSup
 }
 
 // queryError classifies an error from an ioctl on an open query fd. As in Open,
-// removedDuringSetup tells a device removed mid-query (ErrDeviceGone) from any
+// removalConfirmed tells a device removed mid-query (ErrDeviceGone) from any
 // other cause; it has to run before the query's deferred Close.
 func queryError(p prober, err error) error {
-	if removedDuringSetup(p, err) {
+	if removalConfirmed(p, err) {
 		return ErrDeviceGone
 	}
 	return translateQueryError(err)

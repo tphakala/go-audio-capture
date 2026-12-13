@@ -464,6 +464,7 @@ func TestReadMapsDeviceGoneToErrDeviceGone(t *testing.T) {
 // EIO is a failed recovery (the fake Recover returns it unchanged), not a first
 // stall, which Recover would restart.
 func TestReadPassesThroughNonDeviceGoneError(t *testing.T) {
+	stubSettleSleep(t, nil)
 	fp := &fakePCM{readFn: func() (int, error) { return 0, &recoverError{unix.EIO} }}
 	defer swapOpenPCM(fp)()
 	s, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
@@ -578,6 +579,7 @@ func TestOpenMapsDeviceGone(t *testing.T) {
 // an error that is neither a bad rate, nor a bad format, nor device-gone (EIO is
 // a genuine fault on a present device) must surface unchanged, never relabelled.
 func TestOpenPassesThroughOtherError(t *testing.T) {
+	stubSettleSleep(t, nil)
 	fp := &fakePCM{negErr: &recoverError{unix.EIO}}
 	defer swapOpenPCM(fp)()
 	_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 2, Format: FormatS32LE})
@@ -629,6 +631,22 @@ func TestOpenPassesThroughOpenTimeOtherError(t *testing.T) {
 	}
 	if !errors.Is(err, unix.EACCES) {
 		t.Errorf("Open with openPCM EACCES = %v, want it to unwrap to EACCES", err)
+	}
+}
+
+// TestOpenOpenTimeEIOIsReturnedAtOnce pins the open-time arm of a removal still
+// in progress: snd-usb-audio fails the open of the PCM node with EIO while its
+// chip shuts down, there is no fd to probe, so Open returns the EIO unchanged
+// and without waiting, not ErrDeviceGone.
+func TestOpenOpenTimeEIOIsReturnedAtOnce(t *testing.T) {
+	waits := stubSettleSleep(t, nil)
+	defer swapOpenPCMError(&recoverError{unix.EIO})()
+	_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 2, Format: FormatS32LE})
+	if !errors.Is(err, unix.EIO) || errors.Is(err, ErrDeviceGone) {
+		t.Errorf("Open with openPCM EIO = %v, want the EIO unchanged, not ErrDeviceGone", err)
+	}
+	if *waits != 0 {
+		t.Errorf("waits = %d, want 0", *waits)
 	}
 }
 
@@ -712,6 +730,7 @@ func TestStartMapsEBADFToErrClosed(t *testing.T) {
 // TestStartPassesThroughOtherError guards Start's default arm: a non-device-gone,
 // non-EBADF error (EIO on a present device) must surface unchanged.
 func TestStartPassesThroughOtherError(t *testing.T) {
+	stubSettleSleep(t, nil)
 	fp := &fakePCM{startErr: &recoverError{unix.EIO}}
 	defer swapOpenPCM(fp)()
 	s, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 2, Format: FormatS32LE})
