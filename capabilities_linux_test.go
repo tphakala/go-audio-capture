@@ -247,7 +247,7 @@ func TestSupportedRatesSurfacesProbeError(t *testing.T) {
 	}
 }
 
-// TestSupportedRatesRemovalErrnoIsProbed pins that an EBADFD or EIO from any
+// TestSupportedRatesRemovalErrnoIsProbed pins that an EBADFD, EIO or EPIPE from any
 // post-open ioctl of a capability query is classified by PVERSION probes, repeated
 // while the probe answers up to the settle bound, all run before the query's
 // deferred Close (a probe on a closed PCM fails with EBADF and would read as a
@@ -300,7 +300,7 @@ func TestSupportedRatesRemovalErrnoIsProbed(t *testing.T) {
 			t.Errorf("events = %v, want %v (every probe before close)", fake.events, want)
 		}
 	}
-	for _, errno := range []unix.Errno{unix.EBADFD, unix.EIO} {
+	for _, errno := range []unix.Errno{unix.EBADFD, unix.EIO, unix.EPIPE} {
 		for _, p := range paths {
 			for _, pr := range probes {
 				t.Run(unix.ErrnoName(errno)+"/"+p.name+"/"+pr.name, func(t *testing.T) {
