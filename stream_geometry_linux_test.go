@@ -46,6 +46,7 @@ func TestOpenRaisesGeometryBelowFloor(t *testing.T) {
 		{"default periods then buffer floor", 48000, 24, 0, 48, 20},
 		{"aloop silent-loss geometry", 48000, 48, 2, 48, 20},
 		{"period fine, buffer raised", 48000, 480, 1, 480, 2},
+		{"one period", 48000, 960, 1, 960, 2},
 		{"44.1 kHz rounds up", 44100, 30, 4, 45, 20},
 		{"384 kHz", 384000, 100, 4, 384, 20},
 		{"8 kHz", 8000, 4, 2, 8, 20},
@@ -106,7 +107,7 @@ func TestOpenDefaultGeometryUnchangedByFloor(t *testing.T) {
 }
 
 func TestOpenGeometryAtOrAboveFloorUnchanged(t *testing.T) {
-	for _, g := range [][2]int{{48, 20}, {960, 1}, {96, 10}, {960, 2}, {4096, 8}} {
+	for _, g := range [][2]int{{48, 20}, {96, 10}, {960, 2}, {4096, 8}} {
 		f, neg := openGeometry(t, geometryConfig(48000, g[0], g[1]))
 		gf, gn := f.gotPeriodFrames, f.gotPeriods
 		if gf != g[0] || gn != g[1] || neg.PeriodFrames != g[0] || neg.Periods != g[1] {
@@ -127,13 +128,16 @@ func TestGeometryFloorProperties(t *testing.T) {
 		if uint64(gf) < ceilDiv(uint64(rate), 1000) {
 			t.Fatalf("(%d,%d,%d): period %d below 1 ms", rate, pf, np, gf)
 		}
+		if gn < 2 {
+			t.Fatalf("(%d,%d,%d): %d x %d has fewer than 2 periods", rate, pf, np, gf, gn)
+		}
 		if uint64(gn) < ceilDiv(ceilDiv(uint64(rate), 50), uint64(gf)) {
 			t.Fatalf("(%d,%d,%d): %d x %d below 20 ms buffer", rate, pf, np, gf, gn)
 		}
 		if f2, n2 := applyGeometryFloor(rate, gf, gn); f2 != gf || n2 != gn {
 			t.Fatalf("(%d,%d,%d): not idempotent, %d x %d -> %d x %d", rate, pf, np, gf, gn, f2, n2)
 		}
-		meets := uint64(pf) >= ceilDiv(uint64(rate), 1000) && uint64(np) >= ceilDiv(ceilDiv(uint64(rate), 50), uint64(pf))
+		meets := uint64(pf) >= ceilDiv(uint64(rate), 1000) && np >= 2 && uint64(np) >= ceilDiv(ceilDiv(uint64(rate), 50), uint64(pf))
 		if meets && (gf != pf || gn != np) {
 			t.Fatalf("(%d,%d,%d) already meets the floor but became %d x %d", rate, pf, np, gf, gn)
 		}

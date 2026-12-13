@@ -201,10 +201,12 @@ type RateSupport struct {
 // size and count to the nearest values it accepts (some drivers need the period
 // in whole multiples of a block size), Negotiated reports what it granted, and
 // Open fails with *GeometryError when nothing near them works. Before
-// negotiating, Linux raises a period below 1 ms to 1 ms and a buffer below 20 ms
-// to 20 ms by adding periods, because smaller geometries can capture fewer
-// frames than real time without any overrun. The device may still grant less
-// than the raised values, and Negotiated reports what it granted.
+// negotiating, Linux raises a period below 1 ms to 1 ms, asks for at least 2
+// periods, and raises a buffer below 20 ms to 20 ms by adding periods: smaller
+// periods and buffers can capture fewer frames than real time without any
+// overrun, and with one period the buffer is full and the stream stopped every
+// time the reader wakes. The device may still grant less than the raised
+// values, and Negotiated reports what it granted.
 //
 // BufferFrames asks for a buffer of at least that many frames. A driver that
 // grants a shorter period than requested shortens the buffer with it; with
@@ -227,6 +229,6 @@ type Config struct {
 	Channels     int // channel count the device captures; never up- or down-mixed
 	Format       Format
 	PeriodFrames int // frames per period; Linux: 0 => Rate/50 (20 ms), raised to at least 1 ms, negative rejected; ignored on Windows
-	Periods      int // periods per buffer; Linux: 0 => 4, raised to reach a 20 ms buffer, negative rejected; ignored on Windows
+	Periods      int // periods per buffer; Linux: 0 => 4, at least 2, raised to reach a 20 ms buffer, negative rejected; ignored on Windows
 	BufferFrames int // smallest buffer wanted in frames; Linux: 0 => PeriodFrames x Periods, raised to at least 20 ms, negative rejected; ignored on Windows
 }

@@ -225,25 +225,33 @@ func validateStreamConfig(cfg Config) (uint32, error) {
 	return alsaFormat(cfg.Format)
 }
 
-// applyGeometryFloor raises a requested geometry to at least a 1 ms period and
-// a 20 ms buffer; it never lowers either value. The kernel accepts smaller
-// geometries but can then deliver fewer frames than real time without any
-// overrun: snd-usb-audio sizes capture URBs to under a period, down to one
-// 125 us microframe for sub-ms periods, and a host that misses microframes
-// advances the hardware pointer by nothing; snd_pcm_update_hw_ptr0 sees the
-// pointer only modulo the buffer and corrects at most one wrap, and its jiffies
-// check runs only in xrun_debug mode, so a timer-driven driver (snd-aloop) that
-// moves a whole buffer between updates loses those frames silently. The buffer
-// floor is met by adding periods, not by growing the period: capture wake-up
-// latency follows the period (avail_min), so more periods cost only ring memory.
-// Inputs are already defaulted (all >= 1). The arithmetic never forms
-// periodFrames * periods or rate + 999, so it cannot overflow a 32-bit int.
+// applyGeometryFloor raises a requested geometry to at least a 1 ms period, 2
+// periods and a 20 ms buffer; it never lowers any value. The capture stop
+// threshold is the buffer and the wake-up threshold (avail_min) is one period,
+// so with one period snd_pcm_update_state stops the stream before it wakes the
+// reader, and the stream is already in XRUN every time the reader wakes. The
+// kernel accepts smaller periods and buffers but can then deliver fewer frames
+// than real time without any overrun: snd-usb-audio sizes capture URBs to under
+// a period, down to one 125 us microframe for sub-ms periods, and a host that
+// misses microframes advances the hardware pointer by nothing;
+// snd_pcm_update_hw_ptr0 sees the pointer only modulo the buffer and corrects
+// at most one wrap, and its jiffies check runs only in xrun_debug mode, so a
+// timer-driven driver (snd-aloop) that moves a whole buffer between updates
+// loses those frames silently. The buffer floor is met by adding periods, not
+// by growing the period: capture wake-up latency follows the period
+// (avail_min), so more periods cost only ring memory. Inputs are already
+// defaulted (all >= 1). The arithmetic never forms periodFrames * periods or
+// rate + 999, so it cannot overflow a 32-bit int.
 func applyGeometryFloor(rate, periodFrames, periods int) (frames, count int) {
 	periodFloor := 1 + (rate-1)/1000 // ceil(rate/1000): 1 ms
 	frames = max(periodFrames, periodFloor)
-	minPeriods := 1 + (bufferFloor(rate)-1)/frames
-	return frames, max(periods, minPeriods)
+	bufferPeriods := 1 + (bufferFloor(rate)-1)/frames
+	return frames, max(periods, bufferPeriods, minPeriods)
 }
+
+// minPeriods is the period count floor: with one period the stream overruns
+// before every wake-up (see applyGeometryFloor).
+const minPeriods = 2
 
 // bufferFloor returns the 20 ms buffer floor in frames: ceil(rate/50).
 func bufferFloor(rate int) int { return 1 + (rate-1)/50 }
@@ -338,8 +346,8 @@ func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
 
 // Negotiated returns the configuration the hardware accepted, with the actual
 // rate, period size, period count and buffer size filled in. Opening the returned
-// Config again gives the same geometry, except that a buffer under 20 ms is raised
-// when the device can do more. Its BufferFrames is a minimum like any other: set
+// Config again gives the same geometry, except that a buffer under 20 ms, or a
+// single period, is raised when the device can do more. Its BufferFrames is a minimum like any other: set
 // it to 0 when reopening with a smaller PeriodFrames or Periods. All three are
 // counts, not durations: at another Rate set them again, or to 0 for the defaults.
 func (s *Stream) Negotiated() Config { return s.cfg }
