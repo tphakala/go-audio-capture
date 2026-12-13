@@ -232,6 +232,24 @@ func TestSupportedRatesMapsMissingToDeviceGone(t *testing.T) {
 	}
 }
 
+// TestSupportedRatesOpenTimeEIOIsReturnedAtOnce pins the query's open-time arm
+// of a removal still in progress: the open of the PCM node fails with EIO while
+// snd-usb-audio's chip shuts down, there is no fd to probe, so the query returns
+// the EIO unchanged and without waiting, not ErrDeviceGone.
+func TestSupportedRatesOpenTimeEIOIsReturnedAtOnce(t *testing.T) {
+	waits := stubSettleSleep(t, nil)
+	withOpenRatePCM(t, func(int, int) (ratePCM, error) {
+		return nil, &wrappedErrnoError{unix.EIO}
+	})
+	_, err := SupportedRates("hw:0,0", 1, FormatS32LE)
+	if !errors.Is(err, unix.EIO) || errors.Is(err, ErrDeviceGone) {
+		t.Fatalf("err = %v, want the EIO unchanged, not ErrDeviceGone", err)
+	}
+	if *waits != 0 {
+		t.Errorf("waits = %d, want 0", *waits)
+	}
+}
+
 func TestSupportedRatesSurfacesProbeError(t *testing.T) {
 	fake := &fakeRatePCM{ratesErr: &wrappedErrnoError{unix.ENOTTY}}
 	withOpenRatePCM(t, func(int, int) (ratePCM, error) { return fake, nil })

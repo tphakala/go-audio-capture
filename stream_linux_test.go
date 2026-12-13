@@ -634,6 +634,22 @@ func TestOpenPassesThroughOpenTimeOtherError(t *testing.T) {
 	}
 }
 
+// TestOpenOpenTimeEIOIsReturnedAtOnce pins the open-time arm of a removal still
+// in progress: snd-usb-audio fails the open of the PCM node with EIO while its
+// chip shuts down, there is no fd to probe, so Open returns the EIO unchanged
+// and without waiting, not ErrDeviceGone.
+func TestOpenOpenTimeEIOIsReturnedAtOnce(t *testing.T) {
+	waits := stubSettleSleep(t, nil)
+	defer swapOpenPCMError(&recoverError{unix.EIO})()
+	_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 2, Format: FormatS32LE})
+	if !errors.Is(err, unix.EIO) || errors.Is(err, ErrDeviceGone) {
+		t.Errorf("Open with openPCM EIO = %v, want the EIO unchanged, not ErrDeviceGone", err)
+	}
+	if *waits != 0 {
+		t.Errorf("waits = %d, want 0", *waits)
+	}
+}
+
 // TestStartSucceeds covers Start's success path (no injected error): it must
 // return nil and not be tripped by the error-classification arms.
 func TestStartSucceeds(t *testing.T) {
