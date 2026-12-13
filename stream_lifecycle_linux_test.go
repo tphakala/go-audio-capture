@@ -71,6 +71,19 @@ func stubSettleSleep(t *testing.T, fn func()) *int {
 	return &n
 }
 
+// TestSettleSleepWaitsOneStep pins the production wait between removal probes.
+// Tests that reach the settle loop replace it with stubSettleSleep, but the
+// documented bound (a probe every 10 ms for up to 100 ms) holds only if the real
+// wait lasts a full settleStep. Only the lower bound is checked, so a loaded
+// machine cannot fail it.
+func TestSettleSleepWaitsOneStep(t *testing.T) {
+	start := time.Now()
+	settleSleep()
+	if got := time.Since(start); got < settleStep {
+		t.Errorf("settleSleep waited %v, want at least %v", got, settleStep)
+	}
+}
+
 // answersThenGone returns a probe script for a fake whose probe counter is
 // *probes (incremented before the script runs): the first answers probes
 // answer, later ones fail with ENODEV. answers < 0 means it always answers.
