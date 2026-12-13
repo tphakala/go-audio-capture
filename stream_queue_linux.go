@@ -30,11 +30,14 @@ const (
 // from the kernel at the first Read and after each recovery. It can be off by the
 // step in which the driver reports its position (up to a period on some drivers)
 // and by the best wake-up latency. A backlog that persists is under-reported by
-// about 1 ms per second and let go after 30 s. A pause longer than the buffer
-// reads as the buffer. When capture stops without an error yet (the device stops
-// delivering, or the system suspends during a Read), that time reads as queued
-// until the stream recovers or for up to about half a minute. The time from the
-// microphone to the buffer is not included.
+// about 1 ms per second for 30 s and then let go at 50 ms per second. A pause
+// longer than the buffer reads as the buffer. When the device stops delivering
+// without an error yet, that time reads as queued until the stream recovers or for
+// up to 30 s plus 20 times the buffer (about 50 s for a 1 s buffer). Time the
+// system spends suspended is not counted, so after a suspend on a device that
+// resumes in place, the audio still in the buffer was captured before the suspend
+// and its date comes out late by the length of the suspend until it is read. The
+// time from the microphone to the buffer is not included.
 func (s *Stream) QueuedFrames() int { return int(s.queued.Load()) }
 
 // askUnread returns the frames one STATUS finds unread, or 0 when it fails. It
