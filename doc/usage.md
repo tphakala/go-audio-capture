@@ -61,6 +61,23 @@ delivered += int64(frames)
 
 The number is an estimate, not a sample count ([how exact it is](errors.md#recovery-inside-read-linux)). On Windows it is always 0.
 
+### Capture time (Linux)
+
+`Read` returns audio that was captured some time before it returns, more so when the caller fell behind. `Stream.QueuedFrames()` estimates how many captured frames the last successful `Read` left in the buffer, so the first frame it returned was captured `frames + QueuedFrames()` frames before `Read` returned. Note the time right after `Read` returns to date what it read:
+
+```go
+rate := s.Negotiated().Rate // before the read loop
+frames, err := s.Read(buf)
+returned := time.Now()
+if err != nil {
+    log.Fatal(err)
+}
+back := (time.Duration(frames) + time.Duration(s.QueuedFrames())) * time.Second / time.Duration(rate)
+captured := returned.Add(-back) // when buf[0] was captured; pos from the example above is its position
+```
+
+It is 0 while the caller keeps up and counts a backlog down as the caller drains it. The kernel reports the buffer level only to a query that can itself stop a full stream, so the estimate comes from the times `Read` returns, measured by the kernel at the first `Read` and after each recovery. It can be off by the step in which the driver reports its position (up to a period on some drivers) and by the best wake-up latency. A backlog that persists is under-reported by about 1 ms per second and let go after 30 s, and a pause longer than the buffer reads as the buffer. When capture stops without an error yet (the device stops delivering, or the system suspends during a `Read`), that time reads as queued until the stream recovers or for up to about half a minute. The time from the microphone to the buffer is not included, nor the caller's own delay before it notes the time. On Windows it is always 0, which leaves the read time as the estimate.
+
 ## Period and buffer size
 
 On Linux, `Config.PeriodFrames` and `Config.Periods` default to a 20 ms period and 4 periods. They are targets: a period below 1 ms, fewer than 2 periods, or a buffer below 20 ms is raised, the device may adjust the result to the nearest values it accepts, and `Negotiated` reports what it granted.

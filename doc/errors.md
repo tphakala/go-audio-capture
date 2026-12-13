@@ -45,4 +45,4 @@ Overruns, resumes after a system suspend and restarted stalls are recovered with
 
 ## Platform gaps
 
-Windows does not detect a stalled driver or a delivery shortfall yet, `LostFrames` always returns 0 there, and a Windows `Read` parked while the endpoint is unplugged is not woken until `Close`.
+Windows does not detect a stalled driver or a delivery shortfall yet, `LostFrames` and `QueuedFrames` always return 0 there, and a Windows `Read` parked while the endpoint is unplugged is not woken until `Close`.

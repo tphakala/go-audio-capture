@@ -92,6 +92,7 @@ type fakePCM struct {
 	closeCalls int
 	probeFn    func() error // result of Probe when set; nil means the device answers
 	probes     int
+	statuses   int // Status calls
 
 	gotPeriodFrames, gotPeriods, gotMinBuffer int // the geometry Negotiate was asked for
 }
@@ -119,6 +120,7 @@ func (f *fakePCM) Recover(err error) error {
 	return err
 }
 func (f *fakePCM) Status() (alsa.Status, error) {
+	f.statuses++
 	return alsa.Status{Running: true}, nil
 }
 

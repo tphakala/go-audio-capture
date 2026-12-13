@@ -4,9 +4,9 @@ package capture
 
 import "testing"
 
-// TestStreamReadAllocFree pins the steady-state Stream.Read path (success, no
-// xrun) to zero heap allocations.
-func TestStreamReadAllocFree(t *testing.T) {
+// TestStreamReadSteadyPath pins the steady-state Stream.Read path (success, no
+// xrun): it allocates nothing and asks STATUS only once, at the first Read.
+func TestStreamReadSteadyPath(t *testing.T) {
 	fp := &fakePCM{readFn: func() (int, error) { return 256, nil }}
 	restore := swapOpenPCM(fp)
 	defer restore()
@@ -32,5 +32,8 @@ func TestStreamReadAllocFree(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Errorf("Stream.Read allocs/op = %v, want 0", allocs)
+	}
+	if fp.statuses != 1 {
+		t.Errorf("STATUS issued %d times over 1001 reads, want once", fp.statuses)
 	}
 }

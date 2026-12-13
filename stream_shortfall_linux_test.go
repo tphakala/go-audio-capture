@@ -20,7 +20,7 @@ const (
 // amount each simulated read takes, with no sleeps. Start is far from zero so a
 // window that started at "time 0" by mistake would show.
 type fakeClock struct {
-	now, slept int64 // CLOCK_MONOTONIC, and what CLOCK_BOOTTIME is ahead of it
+	now, slept int64 // CLOCK_MONOTONIC (and CLOCK_MONOTONIC_RAW), and what CLOCK_BOOTTIME is ahead of it
 	pauseIn    int   // the process is paused right after this many more reads of the clock; 0 is never
 	pauseFor   int64
 }

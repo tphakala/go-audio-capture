@@ -187,11 +187,13 @@ func record(cfg capture.Config, dur time.Duration, out string) error {
 	start := time.Now()
 	deadline := start.Add(dur)
 	var dataBytes int64
+	var maxQueued int
 	for time.Now().Before(deadline) {
 		frames, rerr := s.Read(buf)
 		if rerr != nil {
 			return rerr
 		}
+		maxQueued = max(maxQueued, s.QueuedFrames())
 		wb := frames * frameBytes
 		if f == capture.FormatS24LE {
 			// ALSA S24_LE keeps the 24 valid bits in the low 3 bytes; a 32-bit WAV
@@ -220,11 +222,13 @@ func record(cfg capture.Config, dur time.Duration, out string) error {
 		// of an overrun that no Read has met yet, such as a pause that ran past -t.
 		// After a system suspend it is higher: LostFrames includes the suspended time
 		// and wall does not.
-		if runtime.GOOS == "linux" { // LostFrames is always 0 elsewhere
+		if runtime.GOOS == "linux" { // LostFrames and QueuedFrames are always 0 elsewhere
 			lost := s.LostFrames()
 			accounted := float64(totalFrames+int64(lost)) / float64(n.Rate)
 			fmt.Fprintf(os.Stderr, "lost: %d frames in %d xruns; delivered + lost = %.3fs (%+.1f ms against wall, which leaves out suspends)\n",
 				lost, s.Xruns(), accounted, 1000*(accounted-wall.Seconds()))
+			fmt.Fprintf(os.Stderr, "queue: at most %d frames (%.1f ms) left in the buffer when a Read returned\n",
+				maxQueued, 1000*float64(maxQueued)/float64(n.Rate))
 		}
 	}
 	return nil

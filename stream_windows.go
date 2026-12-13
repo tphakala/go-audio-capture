@@ -165,6 +165,10 @@ func (s *Stream) Xruns() uint64 { return s.xruns.Load() }
 // Xruns but does not measure yet how much audio they lost.
 func (s *Stream) LostFrames() uint64 { return 0 }
 
+// QueuedFrames always returns 0 on Windows: this backend does not estimate yet how
+// much captured audio a Read leaves in the buffer.
+func (s *Stream) QueuedFrames() int { return 0 }
+
 // Close stops and closes the stream. It is idempotent and unblocks a Read
 // currently parked in the driver.
 func (s *Stream) Close() error {

@@ -90,9 +90,13 @@ func (s *Stream) isStop(st alsa.Status, now int64) bool {
 // Every moment since Start is counted at most once: the gap ends at the position
 // stored in s.last, and a stop before the next successful ReadI is counted from
 // there, not from the entry of this ReadI.
-func (s *Stream) countLost(brk position, slept int64, n int) {
+//
+// It returns the frames STATUS found unread, or -1 when it asked nothing (a
+// stream never started) or STATUS failed.
+func (s *Stream) countLost(brk position, slept int64, n int) int64 {
+	unread := int64(-1)
 	if brk.at == 0 {
-		return // never started, so nothing was being captured
+		return unread // never started, so nothing was being captured
 	}
 	asleep := slept - s.slept
 	s.slept = slept
@@ -105,10 +109,12 @@ func (s *Stream) countLost(brk position, slept int64, n int) {
 			now = st.Trigger // stopped again already
 		}
 		s.last = position{at: now, unread: st.Avail}
+		unread = max(st.Avail, 0)
 	}
 	due := brk.unread + framesIn(s.last.at-brk.at+asleep, s.cfg.Rate) - int64(n)
 	s.last.unread = min(s.last.unread, due) // rounding, or such a pause
 	s.lost.Add(uint64(due - s.last.unread))
+	return unread
 }
 
 // framesIn returns the frames a device at rate captures in ns nanoseconds. Whole
@@ -117,4 +123,19 @@ func (s *Stream) countLost(brk position, slept int64, n int) {
 func framesIn(ns int64, rate int) int64 {
 	secs, rem := ns/int64(time.Second), ns%int64(time.Second)
 	return secs*int64(rate) + rem*int64(rate)/int64(time.Second)
+}
+
+// nsIn returns how long, in nanoseconds, a device at rate takes to capture frames,
+// truncated: the inverse of framesIn. Whole seconds and the remainder are scaled
+// apart: frames * 1e9 overflows int64 past about 9.2e9 frames, and split, each
+// product stays under 2.2e18.
+func nsIn(frames int64, rate int) int64 {
+	secs, rem := frames/int64(rate), frames%int64(rate)
+	return secs*int64(time.Second) + rem*int64(time.Second)/int64(rate)
+}
+
+// nsInCeil is nsIn rounded up.
+func nsInCeil(frames int64, rate int) int64 {
+	secs, rem := frames/int64(rate), frames%int64(rate)
+	return secs*int64(time.Second) + (rem*int64(time.Second)+int64(rate)-1)/int64(rate)
 }
