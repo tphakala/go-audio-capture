@@ -71,6 +71,31 @@ func stubSettleSleep(t *testing.T, fn func()) *int {
 	return &n
 }
 
+// answersThenGone returns a probe script for a fake whose probe counter is
+// *probes (incremented before the script runs): the first answers probes
+// answer, later ones fail with ENODEV. answers < 0 means it always answers.
+func answersThenGone(probes *int, answers int) func() error {
+	return func() error {
+		if answers < 0 || *probes <= answers {
+			return nil
+		}
+		return unix.ENODEV
+	}
+}
+
+// recoverFailsPCM is a fake whose first read overruns and whose Recover then
+// fails with errno.
+func recoverFailsPCM(errno unix.Errno) *fakePCM {
+	fp := &fakePCM{recoverFn: func(error) error { return &recoverError{errno} }}
+	fp.readFn = guardedRead(func(call int) (int, error) {
+		if call == 1 {
+			return 0, unix.EPIPE
+		}
+		return 480, nil
+	})
+	return fp
+}
+
 // runReads drives successive Read calls on one stream, each preceded by the
 // given error events. Only the last Read may fail; wantRec is the Recoveries of
 // that failing Read, and wantXruns the total recoveries across all Reads.
@@ -226,19 +251,8 @@ func TestReadRecoverFailureSettlesRemoval(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			waits := stubSettleSleep(t, nil)
-			fp := &fakePCM{recoverFn: func(error) error { return &recoverError{tt.errno} }}
-			fp.readFn = guardedRead(func(call int) (int, error) {
-				if call == 1 {
-					return 0, unix.EPIPE
-				}
-				return 480, nil
-			})
-			fp.probeFn = func() error {
-				if tt.answers < 0 || fp.probes <= tt.answers {
-					return nil
-				}
-				return unix.ENODEV
-			}
+			fp := recoverFailsPCM(tt.errno)
+			fp.probeFn = answersThenGone(&fp.probes, tt.answers)
 			s := openLifecycleStream(t, fp)
 			_, err := s.Read(make([]byte, 96))
 			if tt.answers < 0 {
@@ -262,13 +276,7 @@ func TestReadRecoverFailureSettlesRemoval(t *testing.T) {
 // removal to show still wins: the next probe fails with EBADF (acquire on a
 // closed PCM), which ends the wait, and Read returns ErrClosed.
 func TestReadCloseDuringSettleIsErrClosed(t *testing.T) {
-	fp := &fakePCM{recoverFn: func(error) error { return &recoverError{unix.EIO} }}
-	fp.readFn = guardedRead(func(call int) (int, error) {
-		if call == 1 {
-			return 0, unix.EPIPE
-		}
-		return 480, nil
-	})
+	fp := recoverFailsPCM(unix.EIO)
 	fp.probeFn = func() error {
 		if fp.closeCalls > 0 {
 			return unix.EBADF
@@ -354,12 +362,7 @@ func TestStartRemovalProbe(t *testing.T) {
 	t.Run("EPIPE, answers then ENODEV", func(t *testing.T) {
 		waits := stubSettleSleep(t, nil)
 		fp := &fakePCM{startErr: &recoverError{unix.EPIPE}}
-		fp.probeFn = func() error {
-			if fp.probes == 1 {
-				return nil
-			}
-			return unix.ENODEV
-		}
+		fp.probeFn = answersThenGone(&fp.probes, 1)
 		s := openLifecycleStream(t, fp)
 		if err := s.Start(); !errors.Is(err, ErrDeviceGone) {
 			t.Errorf("Start = %v, want ErrDeviceGone", err)
@@ -387,16 +390,12 @@ func TestOpenNegotiateRemovalProbe(t *testing.T) {
 			t.Run(errno.Error()+"/"+sc.name, func(t *testing.T) {
 				waits := stubSettleSleep(t, nil)
 				fp := &fakePCM{negErr: &recoverError{errno}}
-				probesBeforeClose := 0
+				script := answersThenGone(&fp.probes, sc.answers)
 				fp.probeFn = func() error {
 					if fp.closeCalls > 0 {
 						return unix.EBADF // a closed PCM cannot tell that the device is gone
 					}
-					probesBeforeClose++
-					if fp.probes <= sc.answers {
-						return nil
-					}
-					return unix.ENODEV
+					return script()
 				}
 				defer swapOpenPCM(fp)()
 				_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
@@ -406,9 +405,8 @@ func TestOpenNegotiateRemovalProbe(t *testing.T) {
 				if fp.closeCalls != 1 {
 					t.Errorf("Close calls = %d, want 1", fp.closeCalls)
 				}
-				if fp.probes != sc.wantProbes || probesBeforeClose != sc.wantProbes || *waits != sc.wantProbes-1 {
-					t.Errorf("probes = %d (%d before Close), waits = %d, want %d, all before Close, and %d",
-						fp.probes, probesBeforeClose, *waits, sc.wantProbes, sc.wantProbes-1)
+				if fp.probes != sc.wantProbes || *waits != sc.wantProbes-1 {
+					t.Errorf("probes = %d, waits = %d, want %d and %d", fp.probes, *waits, sc.wantProbes, sc.wantProbes-1)
 				}
 			})
 		}

@@ -267,25 +267,19 @@ func TestSupportedRatesRemovalErrnoIsProbed(t *testing.T) {
 			return &fakeRatePCM{rates: []int{48000}, lo: 48000, hi: 48000, verifyErr: err}
 		}, verified},
 	}
-	// probeFn takes the fake so a script can read its own probe count: the table
-	// is shared by every subtest, so a row must not hold a stateful closure.
+	// probeErr, when set, is every probe's result; otherwise the probe answers
+	// answers times, then fails with ENODEV (answers < 0: it always answers).
 	probes := []struct {
 		name       string
-		probeFn    func(f *fakeRatePCM) func() error
+		probeErr   error
+		answers    int
 		wantGone   bool
 		wantProbes int
 	}{
-		{"probe ENODEV", func(*fakeRatePCM) func() error { return func() error { return unix.ENODEV } }, true, 1},
-		{"probe EBADFD", func(*fakeRatePCM) func() error { return func() error { return unix.EBADFD } }, true, 1},
-		{"answers, then ENODEV", func(f *fakeRatePCM) func() error {
-			return func() error {
-				if f.probes == 1 {
-					return nil
-				}
-				return unix.ENODEV
-			}
-		}, true, 2},
-		{"probe answers", func(*fakeRatePCM) func() error { return nil }, false, settleWaits + 1},
+		{"probe ENODEV", unix.ENODEV, 0, true, 1},
+		{"probe EBADFD", unix.EBADFD, 0, true, 1},
+		{"answers, then ENODEV", nil, 1, true, 2},
+		{"probe answers", nil, -1, false, settleWaits + 1},
 	}
 	check := func(t *testing.T, fake *fakeRatePCM, call func() (RateSupport, error), errno unix.Errno, wantGone bool, wantProbes int) {
 		t.Helper()
@@ -311,7 +305,10 @@ func TestSupportedRatesRemovalErrnoIsProbed(t *testing.T) {
 			for _, pr := range probes {
 				t.Run(unix.ErrnoName(errno)+"/"+p.name+"/"+pr.name, func(t *testing.T) {
 					fake := p.fake(&wrappedErrnoError{errno})
-					fake.probeFn = pr.probeFn(fake)
+					fake.probeFn = answersThenGone(&fake.probes, pr.answers)
+					if pr.probeErr != nil {
+						fake.probeFn = func() error { return pr.probeErr }
+					}
 					check(t, fake, p.call, errno, pr.wantGone, pr.wantProbes)
 				})
 			}

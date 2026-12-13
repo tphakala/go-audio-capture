@@ -225,6 +225,9 @@ func validateStreamConfig(cfg Config) (uint32, error) {
 	return alsaFormat(cfg.Format)
 }
 
+// minPeriods is the period count floor (see applyGeometryFloor).
+const minPeriods = 2
+
 // applyGeometryFloor raises a requested geometry to at least a 1 ms period, 2
 // periods and a 20 ms buffer; it never lowers any value. The capture stop
 // threshold is the buffer and the wake-up threshold (avail_min) is one period,
@@ -248,10 +251,6 @@ func applyGeometryFloor(rate, periodFrames, periods int) (frames, count int) {
 	bufferPeriods := 1 + (bufferFloor(rate)-1)/frames
 	return frames, max(periods, bufferPeriods, minPeriods)
 }
-
-// minPeriods is the period count floor: with one period the stream overruns
-// before every wake-up (see applyGeometryFloor).
-const minPeriods = 2
 
 // bufferFloor returns the 20 ms buffer floor in frames: ceil(rate/50).
 func bufferFloor(rate int) int { return 1 + (rate-1)/50 }
@@ -347,12 +346,14 @@ func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
 // Negotiated returns the configuration the hardware accepted, with the actual
 // rate, period size, period count and buffer size filled in. Opening the returned
 // Config again gives the same geometry, except that a buffer under 20 ms, or a
-// single period, is raised when the device can do more. Its BufferFrames is a minimum like any other: set
-// it to 0 when reopening with a smaller PeriodFrames or Periods. All three are
-// counts, not durations: at another Rate set them again, or to 0 for the defaults.
+// single period, is raised when the device can do more. Its BufferFrames is a
+// minimum like any other: set it to 0 when reopening with a smaller PeriodFrames
+// or Periods. All three are counts, not durations: at another Rate set them
+// again, or to 0 for the defaults.
 func (s *Stream) Negotiated() Config { return s.cfg }
 
-// Start begins capture. Call it once before the first Read.
+// Start begins capture. Call it once before the first Read. A failure a device
+// removal can produce is probed for up to 100 ms before it is returned.
 func (s *Stream) Start() error {
 	if s.closed.Load() {
 		return ErrClosed
@@ -362,9 +363,7 @@ func (s *Stream) Start() error {
 	origin, slept := s.originAt(monoNow()), sleepTime()
 	if err := s.pcm.Start(); err != nil {
 		// A device unplugged between Open and Start surfaces as ErrDeviceGone when
-		// START fails with ENODEV, or with EBADFD or EPIPE (or EIO), as during an
-		// unplug the driver has not finished, once a probe shows the device gone;
-		// the probe is repeated until it does or a short bound passes.
+		// START fails with ENODEV, or with an errno removalConfirmed confirms.
 		return s.terminalError(err)
 	}
 	s.last, s.slept = origin, slept
@@ -447,10 +446,9 @@ func (s *Stream) Read(buf []byte) (int, error) {
 		}
 		recoveries++
 		if rerr := s.pcm.Recover(err); rerr != nil {
-			// A recovery ioctl failed: a concurrent Close fails it with EBADF,
-			// an unplug with ENODEV, or, while the driver is still disconnecting,
-			// PREPARE with EIO and START with EBADFD or EPIPE, which terminalError
-			// probes until the device shows gone.
+			// A recovery ioctl failed: a concurrent Close fails it with EBADF, an
+			// unplug with ENODEV, or, while the driver is still disconnecting, with
+			// an errno removalConfirmed confirms (see terminalError).
 			return 0, s.terminalError(rerr)
 		}
 		// A restart or resume is a discontinuity the window must not span: frames
@@ -514,13 +512,10 @@ func (s *Stream) checkShortfall(entered int64, n int) error {
 // terminalError maps an error that ends Start or Read onto the public errors.
 // A Close always wins: Close sets s.closed before pcm.Close, which covers the
 // EBADFD that Close's DROP gives a parked read, and EBADF is a closed PCM
-// refusing the ioctl. Device-gone errnos become ErrDeviceGone. An EBADFD, EIO
-// or EPIPE can be a removal still in progress (the kernel wakes a parked reader
-// with EBADFD once the PCM is DISCONNECTED; snd-usb-audio fails PREPARE and
-// START before it disconnects the card) or an ordinary error, so
-// removalConfirmed probes until the device shows gone or its bound passes;
-// s.closed is checked again after it because a Close during the wait fails the
-// next probe with EBADF. Anything else is returned unchanged.
+// refusing the ioctl. Device-gone errnos become ErrDeviceGone. An errno a
+// removal in progress can produce goes to removalConfirmed; s.closed is checked
+// again after it because a Close during the wait fails the next probe with
+// EBADF. Anything else is returned unchanged.
 func (s *Stream) terminalError(err error) error {
 	if s.closed.Load() || errors.Is(err, unix.EBADF) {
 		return ErrClosed
@@ -606,13 +601,13 @@ type prober interface{ Probe() error }
 // deviceDisconnected reports whether one PVERSION probe shows the device gone.
 // It is called on a Stream's pcm by stallError and checkShortfall.
 func deviceDisconnected(p prober) bool {
-	perr := p.Probe()
-	return perr != nil && probeShowsGone(perr)
+	return probeShowsGone(p.Probe())
 }
 
 // probeShowsGone reports whether a failed PVERSION probe shows the device gone:
 // ENODEV/ENXIO/ENOENT (the card's file operations were shut down) or EBADFD (the
-// PCM alone is DISCONNECTED). EBADF (closed) is not a disconnect.
+// PCM alone is DISCONNECTED). EBADF (closed) and success (nil) are not
+// disconnects.
 func probeShowsGone(perr error) bool {
 	return alsa.IsDeviceGone(perr) || errors.Is(perr, unix.EBADFD)
 }
