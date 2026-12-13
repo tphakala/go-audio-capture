@@ -47,7 +47,8 @@ var standardRates = []int{
 // If the device is held exclusively by another process the open itself fails
 // and the returned error is ErrDeviceInUse (ErrDeviceGone when the busy card is
 // no longer the unit a stable id resolved to); a missing device, or one removed
-// during the query, yields ErrDeviceGone; a channel count or format the device
+// during the query, yields ErrDeviceGone (see ErrDeviceGone for a removal still
+// in progress); a channel count or format the device
 // does not support at any rate yields *BadFormatError, which carries the
 // channel range the device does accept for the format. Resolving the device
 // id can also fail before any open, with *BadDeviceError for a malformed id,

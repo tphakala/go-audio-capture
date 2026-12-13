@@ -105,7 +105,7 @@ Both return:
 
 - `ErrDeviceInUse` when another process holds the device (`ErrDeviceGone` if the busy card is no longer the unit a stable id resolved to);
 - `*BadFormatError` when the hardware cannot do the channel and format combination at any rate. `MinChannels` and `MaxChannels` carry the accepted range as bounds only: a device taking 1, 2 or 8 channels reports 1..8;
-- `ErrDeviceGone` when the device is missing or was removed during the query;
+- `ErrDeviceGone` when the device is missing or was removed during the query ([unplug during a call](errors.md#unplug-during-a-call-linux) covers a removal still in progress);
 - from `SupportedRatesVerified` only, the driver's `ENOMEM` unchanged when the buffer for a rate cannot be allocated, which can be temporary;
 - `ErrCapabilitiesUnsupported` on platforms other than Linux.
 

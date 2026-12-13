@@ -134,7 +134,8 @@ func shortfallWindow(rate, bufferFrames int) int64 {
 // every period geometry near the requested one or the buffer cannot be
 // allocated, ErrDeviceInUse when another application holds the device (Open
 // fails at once rather than waiting for it to be released), and ErrDeviceGone
-// when the device is missing or was removed. A busy card that is no longer the
+// when the device is missing or was removed (see ErrDeviceGone for a removal
+// still in progress). A busy card that is no longer the
 // unit a stable id resolved to reports ErrDeviceGone, not ErrDeviceInUse. A
 // caller that already holds a DeviceInfo can use OpenDevice, which usually skips
 // the id resolution.
