@@ -83,6 +83,9 @@ func answersThenGone(probes *int, answers int) func() error {
 	}
 }
 
+// removalErrnos are the errnos removalConfirmed probes.
+var removalErrnos = []unix.Errno{unix.EBADFD, unix.EIO, unix.EPIPE}
+
 // recoverFailsPCM is a fake whose first read overruns and whose Recover then
 // fails with errno.
 func recoverFailsPCM(errno unix.Errno) *fakePCM {
@@ -373,20 +376,22 @@ func TestStartRemovalProbe(t *testing.T) {
 	})
 }
 
-// TestOpenNegotiateRemovalProbe pins that the errnos a removal can surface with
-// during Negotiate are settled by the probe: EBADFD, the EIO snd-usb-audio
-// returns while its chip shuts down, and EPIPE, which every caller of
-// removalConfirmed probes.
+// TestOpenNegotiateRemovalProbe pins that an errno a removal can surface with
+// during Negotiate is settled by the probe before Open closes the PCM: it becomes
+// ErrDeviceGone once a probe sees the device gone, and is returned unchanged when
+// every probe up to the settle bound answers.
 func TestOpenNegotiateRemovalProbe(t *testing.T) {
 	scripts := []struct {
 		name       string
-		answers    int // probes that answer before ENODEV
+		answers    int // probes that answer before ENODEV; -1 always answers
+		wantGone   bool
 		wantProbes int
 	}{
-		{"gone at first probe", 0, 1},
-		{"answers once", 1, 2},
+		{"gone at first probe", 0, true, 1},
+		{"answers once", 1, true, 2},
+		{"always answers", -1, false, settleWaits + 1},
 	}
-	for _, errno := range []unix.Errno{unix.EBADFD, unix.EIO, unix.EPIPE} {
+	for _, errno := range removalErrnos {
 		for _, sc := range scripts {
 			t.Run(errno.Error()+"/"+sc.name, func(t *testing.T) {
 				waits := stubSettleSleep(t, nil)
@@ -400,8 +405,11 @@ func TestOpenNegotiateRemovalProbe(t *testing.T) {
 				}
 				defer swapOpenPCM(fp)()
 				_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
-				if !errors.Is(err, ErrDeviceGone) {
+				if sc.wantGone && !errors.Is(err, ErrDeviceGone) {
 					t.Errorf("Open = %v, want ErrDeviceGone", err)
+				}
+				if !sc.wantGone && (!errors.Is(err, errno) || errors.Is(err, ErrDeviceGone)) {
+					t.Errorf("Open = %v, want the original %v, not ErrDeviceGone", err, errno)
 				}
 				if fp.closeCalls != 1 {
 					t.Errorf("Close calls = %d, want 1", fp.closeCalls)
@@ -419,30 +427,6 @@ func TestStallErrorMessage(t *testing.T) {
 	want := "capture: device stalled: no audio after 3 recovery attempt(s) (READI_FRAMES: broken pipe)"
 	if err.Error() != want {
 		t.Errorf("Error() = %q, want %q", err.Error(), want)
-	}
-}
-
-// TestOpenNegotiatePresentDeviceKeepsError pins the other half of the Open probe:
-// an EBADFD, EIO or EPIPE from Negotiate on a device that still answers PVERSION
-// at every probe is returned unchanged once the settle bound passes, never
-// relabelled ErrDeviceGone.
-func TestOpenNegotiatePresentDeviceKeepsError(t *testing.T) {
-	for _, errno := range []unix.Errno{unix.EBADFD, unix.EIO, unix.EPIPE} {
-		t.Run(errno.Error(), func(t *testing.T) {
-			waits := stubSettleSleep(t, nil)
-			fp := &fakePCM{negErr: &recoverError{errno}}
-			defer swapOpenPCM(fp)()
-			_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
-			if !errors.Is(err, errno) || errors.Is(err, ErrDeviceGone) {
-				t.Errorf("Open = %v, want the original %v, not ErrDeviceGone", err, errno)
-			}
-			if fp.probes != settleWaits+1 || *waits != settleWaits {
-				t.Errorf("probes = %d, waits = %d, want %d and %d", fp.probes, *waits, settleWaits+1, settleWaits)
-			}
-			if fp.closeCalls != 1 {
-				t.Errorf("Close calls = %d, want 1", fp.closeCalls)
-			}
-		})
 	}
 }
 
