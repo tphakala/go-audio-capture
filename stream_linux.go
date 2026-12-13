@@ -392,8 +392,8 @@ func (s *Stream) Start() error {
 // and ErrDeviceGone when the device disappears (e.g. a USB capture device
 // unplugged mid-stream, including while Read is parked in the driver or while it
 // restarts the stream); an error a removal can produce is first probed for up to
-// 100 ms, so it can take that long to return. Any other unrecoverable error is
-// returned unchanged. Any returned error leaves the stream
+// 100 ms, so it can take that long to return (see ErrDeviceGone for a removal
+// still in progress). Any other unrecoverable error is returned unchanged. Any returned error leaves the stream
 // unusable (a short read, fewer frames than requested, is not an error and
 // returns a nil error): the caller must Close it (Read does not release the
 // device fd on its own) and, to resume, Open a new stream.

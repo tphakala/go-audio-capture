@@ -41,7 +41,7 @@ Overruns, resumes after a system suspend and restarted stalls are recovered with
 
 ## Unplug during a call (Linux)
 
-`Open`, `Start`, `Read` and the rate queries return `ErrDeviceGone` for a device unplugged while they run, including while `Read` is parked or restarts the stream. A USB driver can fail an ioctl with `EBADFD`, `EIO` or `EPIPE` before it has finished disconnecting the device. The call then checks again every 10 ms for up to 100 ms and returns `ErrDeviceGone` once the device is gone, or the error it got when the driver has not finished by then.
+`Open`, `Start`, `Read` and the rate queries return `ErrDeviceGone` for a device unplugged while they run, including while `Read` is parked or restarts the stream. Before a USB driver has finished disconnecting the device, a call can fail with a raw errno instead of `ErrDeviceGone`. In `Open`'s negotiation, `Start`, `Read`'s stream restart and the rate queries, an `EBADFD`, `EIO` or `EPIPE` is checked again every 10 ms for up to 100 ms, and the call returns `ErrDeviceGone` once the device is gone, or the error it got when the driver has not finished by then. An open of the device node that fails with `EIO` while the driver disconnects is returned at once. A read that fails with `EIO` or `EPIPE` is recovered as described above, and the recovery cap checks once.
 
 ## Platform gaps
 
