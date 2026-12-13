@@ -154,9 +154,10 @@ func queryRates(p ratePCM, channels int, format Format) (RateSupport, error) {
 // non-blocking (alsa.OpenPCM, like every query here) so it never waits on a busy
 // device. Errors map exactly as SupportedRates: a busy or missing device yields
 // ErrDeviceInUse / ErrDeviceGone (a device removed during the HW_REFINE or
-// HW_PARAMS passes included) and the caller should fall back to a static
-// list. An ENOMEM from a commit is returned unchanged: it can be temporary, and
-// dropping the rate for it would silently shorten the list.
+// HW_PARAMS passes included; see ErrDeviceGone for a removal still in
+// progress) and the caller should fall back to a static list. An ENOMEM from a
+// commit is returned unchanged: it can be temporary, and dropping the rate for
+// it would silently shorten the list.
 func SupportedRatesVerified(device string, channels int, format Format) (RateSupport, error) {
 	r, err := prepareQuery(device, channels, format)
 	if err != nil {
