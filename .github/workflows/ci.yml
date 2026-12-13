@@ -10,7 +10,7 @@ env:
   GO_VERSION: '1.27'
   # Pinned to match the local toolchain so the linter version is identical
   # across developer machines and CI.
-  GOLANGCI_LINT_VERSION: 'v2.15.0'
+  GOLANGCI_LINT_VERSION: 'v2.16.0'
 
 permissions:
   contents: read
@@ -33,6 +33,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
+          check-latest: true
 
       - name: Build (CGO disabled)
         run: CGO_ENABLED=0 go build ./...
@@ -103,6 +104,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
+          check-latest: true
 
       - name: Build
         run: go build ./...
@@ -139,6 +141,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
+          check-latest: true
       - name: Run go vet
         env:
           GOOS: ${{ matrix.goos }}
@@ -173,6 +176,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
+          check-latest: true
       - name: gofmt
         run: |
           files=$(gofmt -l .)
