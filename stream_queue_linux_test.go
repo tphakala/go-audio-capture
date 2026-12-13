@@ -126,8 +126,10 @@ func TestQueuedFramesOverLongRuns(t *testing.T) {
 		for r.c.now-begin < 40*nsPerSec {
 			mustRead(t, s, buf)
 		}
-		r.c.now += 60 * ms
-		for range 2 { // the second read is where a stale age would let the backlog go
+		for range 2 {
+			// The second read runs the creep over 30 ms of a backlog already reported;
+			// a stale age would take 5% of that, 72 frames.
+			r.c.now += 30 * ms
 			mustRead(t, s, buf)
 			if q, truth := int64(s.QueuedFrames()), r.avail(); q < truth-5 || q > truth+2 {
 				t.Errorf("QueuedFrames = %d, ring holds %d", q, truth)
