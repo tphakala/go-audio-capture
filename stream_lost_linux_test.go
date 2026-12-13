@@ -40,7 +40,11 @@ type ringPCM struct {
 	resumes    bool                   // Recover resumes a suspend in place: the ring survives
 	stamp      func(stop int64) int64 // what trigger_tstamp reports for a stop; nil is the stop itself
 	statusErr  error
+	rateOffset int64 // the device captures this many frames per second more than the nominal rate
 }
+
+// rate is the rate the device really captures at.
+func (r *ringPCM) rate() int64 { return shortfallRate + r.rateOffset }
 
 const ringFrames = 4 * shortfallPeriod
 
@@ -68,14 +72,14 @@ func (r *ringPCM) slept() int64 {
 }
 
 func (r *ringPCM) avail() int64 {
-	return framesIn(r.end()-r.started, shortfallRate) - r.read
+	return framesIn(r.end()-r.started, int(r.rate())) - r.read
 }
 
 // update stops the stream at the moment the ring filled, as a period interrupt
 // would have.
 func (r *ringPCM) update() {
 	if r.stopped == 0 && r.avail() >= ringFrames {
-		r.stopped = r.started + (r.read+ringFrames)*nsPerSec/shortfallRate
+		r.stopped = r.started + (r.read+ringFrames)*nsPerSec/r.rate()
 		r.stopErr = unix.EPIPE
 	}
 }
@@ -108,6 +112,12 @@ func (r *ringPCM) Start() error {
 func (r *ringPCM) ReadI(_ []byte, frames int) (int, error) {
 	r.c.now += 1000 // a system call takes time, so no two events share a stamp
 	if r.started == 0 {
+		if frames <= ringFrames {
+			// Below start_threshold the read waits for a START that never comes, and
+			// wait_for_avail times out with EIO (pcm_lib.c).
+			r.c.now += readTimeout
+			return 0, unix.EIO
+		}
 		r.restart() // a read past start_threshold starts a prepared stream
 		if r.inStart != nil {
 			r.c.now += 2 * ms
@@ -123,7 +133,7 @@ func (r *ringPCM) ReadI(_ []byte, frames int) (int, error) {
 	}
 	n := int64(frames)
 	if short := n - r.avail(); short > 0 {
-		full := r.c.now + (short*nsPerSec+shortfallRate-1)/shortfallRate
+		full := r.c.now + (short*nsPerSec+r.rate()-1)/r.rate()
 		if r.stalled != 0 && full > r.stalled {
 			r.c.now = max(r.c.now, r.stalled) + readTimeout
 			if n = r.avail(); n == 0 {
@@ -394,8 +404,9 @@ func TestLostFramesFromTheFirstFrame(t *testing.T) {
 	}
 }
 
-// TestClocks pins which clocks the estimate reads: trigger_tstamp is on
-// CLOCK_MONOTONIC, and only CLOCK_BOOTTIME goes on in a system suspend.
+// TestClocks pins which clocks the estimates read: trigger_tstamp is on
+// CLOCK_MONOTONIC, only CLOCK_BOOTTIME goes on in a system suspend, and the queue
+// estimate reads CLOCK_MONOTONIC_RAW, which NTP does not slew.
 func TestClocks(t *testing.T) {
 	read := func(id int32) int64 {
 		var ts unix.Timespec
@@ -419,6 +430,32 @@ func TestClocks(t *testing.T) {
 	withFakeClock(t).slept = 5 * nsPerSec
 	if got := sleepTime(); got != 5*nsPerSec {
 		t.Errorf("sleepTime = %d with CLOCK_BOOTTIME 5 s ahead of CLOCK_MONOTONIC, want %d", got, 5*nsPerSec)
+	}
+	// A live comparison cannot tell CLOCK_MONOTONIC from CLOCK_MONOTONIC_RAW on a
+	// host whose frequency NTP does not adjust, so ask the seam which clock it gets.
+	var asked int32 = -1
+	clockNow = func(id int32) int64 { asked = id; return 0 }
+	rawNow()
+	if asked != unix.CLOCK_MONOTONIC_RAW {
+		t.Errorf("rawNow reads clock %d, want CLOCK_MONOTONIC_RAW (%d)", asked, unix.CLOCK_MONOTONIC_RAW)
+	}
+	// Read dates the estimate on it too: the first Read at its return and after
+	// its STATUS, a steady Read at its return.
+	s, _ := newRingStream(t)
+	fake, raws := clockNow, 0
+	clockNow = func(id int32) int64 {
+		if id == unix.CLOCK_MONOTONIC_RAW {
+			raws++
+		}
+		return fake(id)
+	}
+	buf := make([]byte, shortfallPeriod*s.frameBytes)
+	for i, want := range []int{2, 1} {
+		raws = 0
+		mustRead(t, s, buf)
+		if raws < want {
+			t.Errorf("Read %d read CLOCK_MONOTONIC_RAW %d times, want at least %d", i+1, raws, want)
+		}
 	}
 }
 
