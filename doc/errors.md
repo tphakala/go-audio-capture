@@ -39,7 +39,7 @@ Overruns, resumes after a system suspend and restarted stalls are recovered with
 
 `Read` also compares the frames it delivers with wall-clock time and returns a `*ShortfallError` when a device delivers markedly fewer frames than its rate implies. A slow device causes that, and so does a gap in delivery that ends without an error and lasts longer than 10% of the window plus one buffer; a gap that ends in an overrun or a read timeout is recovered instead. The window is at least 2 s and 20 buffers long, so a 540 ms buffer makes it 10.8 s. `*StallError` and `*ShortfallError` both match `errors.Is(err, capture.ErrDeviceStalled)`.
 
-A device unplugged while `Read` is parked returns `ErrDeviceGone`.
+A device unplugged while `Read` is parked, or while it restarts the stream, returns `ErrDeviceGone`.
 
 ## Platform gaps
 

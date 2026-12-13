@@ -196,10 +196,10 @@ func SupportedRatesVerified(device string, channels int, format Format) (RateSup
 }
 
 // queryError classifies an error from an ioctl on an open query fd. As in Open,
-// removedDuringSetup tells a device removed mid-query (ErrDeviceGone) from any
+// removalConfirmed tells a device removed mid-query (ErrDeviceGone) from any
 // other cause; it has to run before the query's deferred Close.
 func queryError(p prober, err error) error {
-	if removedDuringSetup(p, err) {
+	if removalConfirmed(p, err) {
 		return ErrDeviceGone
 	}
 	return translateQueryError(err)

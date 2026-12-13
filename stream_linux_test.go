@@ -464,6 +464,7 @@ func TestReadMapsDeviceGoneToErrDeviceGone(t *testing.T) {
 // EIO is a failed recovery (the fake Recover returns it unchanged), not a first
 // stall, which Recover would restart.
 func TestReadPassesThroughNonDeviceGoneError(t *testing.T) {
+	stubSettleSleep(t, nil)
 	fp := &fakePCM{readFn: func() (int, error) { return 0, &recoverError{unix.EIO} }}
 	defer swapOpenPCM(fp)()
 	s, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
@@ -578,6 +579,7 @@ func TestOpenMapsDeviceGone(t *testing.T) {
 // an error that is neither a bad rate, nor a bad format, nor device-gone (EIO is
 // a genuine fault on a present device) must surface unchanged, never relabelled.
 func TestOpenPassesThroughOtherError(t *testing.T) {
+	stubSettleSleep(t, nil)
 	fp := &fakePCM{negErr: &recoverError{unix.EIO}}
 	defer swapOpenPCM(fp)()
 	_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 2, Format: FormatS32LE})
@@ -712,6 +714,7 @@ func TestStartMapsEBADFToErrClosed(t *testing.T) {
 // TestStartPassesThroughOtherError guards Start's default arm: a non-device-gone,
 // non-EBADF error (EIO on a present device) must surface unchanged.
 func TestStartPassesThroughOtherError(t *testing.T) {
+	stubSettleSleep(t, nil)
 	fp := &fakePCM{startErr: &recoverError{unix.EIO}}
 	defer swapOpenPCM(fp)()
 	s, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 2, Format: FormatS32LE})

@@ -54,6 +54,23 @@ func okRecover(counts *[]error) func(error) error {
 	}
 }
 
+// stubSettleSleep replaces the wait between removal probes for one test: each
+// wait is counted, then runs fn when it is not nil. It returns a pointer to the
+// number of waits taken.
+func stubSettleSleep(t *testing.T, fn func()) *int {
+	t.Helper()
+	var n int
+	prev := settleSleep
+	settleSleep = func() {
+		n++
+		if fn != nil {
+			fn()
+		}
+	}
+	t.Cleanup(func() { settleSleep = prev })
+	return &n
+}
+
 // runReads drives successive Read calls on one stream, each preceded by the
 // given error events. Only the last Read may fail; wantRec is the Recoveries of
 // that failing Read, and wantXruns the total recoveries across all Reads.
@@ -136,21 +153,24 @@ func TestReadRecoveryBudgetIsPerDataGap(t *testing.T) {
 
 // TestReadParkedUnplugIsErrDeviceGone is #17: a reader parked in READI_FRAMES
 // is woken with EBADFD when the device is unplugged, and Read must classify it
-// with one probe instead of returning the raw errno.
+// by probing instead of returning the raw errno. A probe that answers is
+// repeated up to the settle bound; a probe error ends the wait at once.
 func TestReadParkedUnplugIsErrDeviceGone(t *testing.T) {
 	for _, tt := range []struct {
-		name     string
-		probe    error
-		wantGone bool
+		name       string
+		probe      error
+		wantGone   bool
+		wantProbes int
 	}{
-		{"ENODEV", unix.ENODEV, true},
-		{"ENXIO", unix.ENXIO, true},
-		{"ENOENT", unix.ENOENT, true},
-		{"EBADFD", unix.EBADFD, true},
-		{"probe ok", nil, false},
-		{"probe EIO", unix.EIO, false},
+		{"ENODEV", unix.ENODEV, true, 1},
+		{"ENXIO", unix.ENXIO, true, 1},
+		{"ENOENT", unix.ENOENT, true, 1},
+		{"EBADFD", unix.EBADFD, true, 1},
+		{"probe ok", nil, false, settleWaits + 1},
+		{"probe EIO", unix.EIO, false, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			waits := stubSettleSleep(t, nil)
 			var recovered []error
 			probeErr := tt.probe
 			fp := &fakePCM{recoverFn: okRecover(&recovered)}
@@ -167,8 +187,9 @@ func TestReadParkedUnplugIsErrDeviceGone(t *testing.T) {
 			} else if !errors.Is(err, unix.EBADFD) || errors.Is(err, ErrDeviceGone) || errors.Is(err, ErrClosed) {
 				t.Errorf("Read = %v, want the original EBADFD", err)
 			}
-			if fp.probes != 1 || len(recovered) != 0 {
-				t.Errorf("probes = %d, Recover calls = %d, want 1 and 0", fp.probes, len(recovered))
+			if fp.probes != tt.wantProbes || *waits != tt.wantProbes-1 || len(recovered) != 0 {
+				t.Errorf("probes = %d, waits = %d, Recover calls = %d, want %d, %d and 0",
+					fp.probes, *waits, len(recovered), tt.wantProbes, tt.wantProbes-1)
 			}
 		})
 	}
@@ -183,6 +204,85 @@ func TestReadRecoverEBADFDIsProbed(t *testing.T) {
 	s := openLifecycleStream(t, fp)
 	if _, err := s.Read(make([]byte, 96)); !errors.Is(err, ErrDeviceGone) {
 		t.Errorf("Read = %v, want ErrDeviceGone", err)
+	}
+}
+
+// TestReadRecoverFailureSettlesRemoval pins that a recovery ioctl failing with
+// an errno a removal in progress produces (PREPARE's EIO, START's EBADFD or
+// EPIPE) is probed until the device shows gone or the settle bound passes: the
+// probe still answers until the driver has disconnected the card. A failed
+// recovery is not counted as an xrun.
+func TestReadRecoverFailureSettlesRemoval(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		errno      unix.Errno
+		answers    int // probes that answer before ENODEV; -1 means always
+		wantProbes int
+	}{
+		{"EIO / answers, then ENODEV", unix.EIO, 1, 2},
+		{"EBADFD / answers, then ENODEV", unix.EBADFD, 1, 2},
+		{"EPIPE / answers, then ENODEV", unix.EPIPE, 1, 2},
+		{"EIO / always answers", unix.EIO, -1, settleWaits + 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			waits := stubSettleSleep(t, nil)
+			fp := &fakePCM{recoverFn: func(error) error { return &recoverError{tt.errno} }}
+			fp.readFn = guardedRead(func(call int) (int, error) {
+				if call == 1 {
+					return 0, unix.EPIPE
+				}
+				return 480, nil
+			})
+			fp.probeFn = func() error {
+				if tt.answers < 0 || fp.probes <= tt.answers {
+					return nil
+				}
+				return unix.ENODEV
+			}
+			s := openLifecycleStream(t, fp)
+			_, err := s.Read(make([]byte, 96))
+			if tt.answers < 0 {
+				if !errors.Is(err, tt.errno) || errors.Is(err, ErrDeviceGone) || errors.Is(err, ErrClosed) {
+					t.Errorf("Read = %v, want the original %v", err, tt.errno)
+				}
+			} else if !errors.Is(err, ErrDeviceGone) {
+				t.Errorf("Read = %v, want ErrDeviceGone", err)
+			}
+			if fp.probes != tt.wantProbes || *waits != tt.wantProbes-1 {
+				t.Errorf("probes = %d, waits = %d, want %d and %d", fp.probes, *waits, tt.wantProbes, tt.wantProbes-1)
+			}
+			if s.Xruns() != 0 {
+				t.Errorf("Xruns = %d, want 0 for a failed recovery", s.Xruns())
+			}
+		})
+	}
+}
+
+// TestReadCloseDuringSettleIsErrClosed pins that a Close while Read waits for a
+// removal to show still wins: the next probe fails with EBADF (acquire on a
+// closed PCM), which ends the wait, and Read returns ErrClosed.
+func TestReadCloseDuringSettleIsErrClosed(t *testing.T) {
+	fp := &fakePCM{recoverFn: func(error) error { return &recoverError{unix.EIO} }}
+	fp.readFn = guardedRead(func(call int) (int, error) {
+		if call == 1 {
+			return 0, unix.EPIPE
+		}
+		return 480, nil
+	})
+	fp.probeFn = func() error {
+		if fp.closeCalls > 0 {
+			return unix.EBADF
+		}
+		return nil
+	}
+	s := openLifecycleStream(t, fp)
+	waits := stubSettleSleep(t, func() { _ = s.Close() })
+	_, err := s.Read(make([]byte, 96))
+	if !errors.Is(err, ErrClosed) {
+		t.Errorf("Read = %v, want ErrClosed", err)
+	}
+	if *waits != 1 || fp.probes != 2 {
+		t.Errorf("waits = %d, probes = %d, want 1 and 2", *waits, fp.probes)
 	}
 }
 
@@ -231,7 +331,10 @@ func TestReadCloseDuringProbeIsErrClosed(t *testing.T) {
 	}
 }
 
-func TestStartEBADFDProbe(t *testing.T) {
+// TestStartRemovalProbe pins that a START failing with an errno a removal can
+// produce is probed: EBADFD, and the EPIPE START returns once the USB core has
+// marked the device NOTATTACHED, before the driver's disconnect runs.
+func TestStartRemovalProbe(t *testing.T) {
 	t.Run("device gone", func(t *testing.T) {
 		fp := &fakePCM{startErr: &recoverError{unix.EBADFD}, probeFn: func() error { return unix.ENODEV }}
 		s := openLifecycleStream(t, fp)
@@ -240,11 +343,29 @@ func TestStartEBADFDProbe(t *testing.T) {
 		}
 	})
 	t.Run("device present", func(t *testing.T) {
+		stubSettleSleep(t, nil)
 		fp := &fakePCM{startErr: &recoverError{unix.EBADFD}}
 		s := openLifecycleStream(t, fp)
 		err := s.Start()
 		if !errors.Is(err, unix.EBADFD) || errors.Is(err, ErrDeviceGone) {
 			t.Errorf("Start = %v, want the original EBADFD", err)
+		}
+	})
+	t.Run("EPIPE, answers then ENODEV", func(t *testing.T) {
+		waits := stubSettleSleep(t, nil)
+		fp := &fakePCM{startErr: &recoverError{unix.EPIPE}}
+		fp.probeFn = func() error {
+			if fp.probes == 1 {
+				return nil
+			}
+			return unix.ENODEV
+		}
+		s := openLifecycleStream(t, fp)
+		if err := s.Start(); !errors.Is(err, ErrDeviceGone) {
+			t.Errorf("Start = %v, want ErrDeviceGone", err)
+		}
+		if fp.probes != 2 || *waits != 1 {
+			t.Errorf("probes = %d, waits = %d, want 2 and 1", fp.probes, *waits)
 		}
 	})
 }
@@ -253,24 +374,44 @@ func TestStartEBADFDProbe(t *testing.T) {
 // during Negotiate are settled by the probe: EBADFD, and the EIO snd-usb-audio
 // returns while its chip shuts down.
 func TestOpenNegotiateRemovalProbe(t *testing.T) {
+	scripts := []struct {
+		name       string
+		answers    int // probes that answer before ENODEV
+		wantProbes int
+	}{
+		{"gone at first probe", 0, 1},
+		{"answers once", 1, 2},
+	}
 	for _, errno := range []unix.Errno{unix.EBADFD, unix.EIO} {
-		t.Run(errno.Error(), func(t *testing.T) {
-			fp := &fakePCM{negErr: &recoverError{errno}}
-			fp.probeFn = func() error {
-				if fp.closeCalls > 0 {
-					return unix.EBADF // a closed PCM cannot tell that the device is gone
+		for _, sc := range scripts {
+			t.Run(errno.Error()+"/"+sc.name, func(t *testing.T) {
+				waits := stubSettleSleep(t, nil)
+				fp := &fakePCM{negErr: &recoverError{errno}}
+				probesBeforeClose := 0
+				fp.probeFn = func() error {
+					if fp.closeCalls > 0 {
+						return unix.EBADF // a closed PCM cannot tell that the device is gone
+					}
+					probesBeforeClose++
+					if fp.probes <= sc.answers {
+						return nil
+					}
+					return unix.ENODEV
 				}
-				return unix.ENODEV
-			}
-			defer swapOpenPCM(fp)()
-			_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
-			if !errors.Is(err, ErrDeviceGone) {
-				t.Errorf("Open = %v, want ErrDeviceGone", err)
-			}
-			if fp.closeCalls != 1 {
-				t.Errorf("Close calls = %d, want 1", fp.closeCalls)
-			}
-		})
+				defer swapOpenPCM(fp)()
+				_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
+				if !errors.Is(err, ErrDeviceGone) {
+					t.Errorf("Open = %v, want ErrDeviceGone", err)
+				}
+				if fp.closeCalls != 1 {
+					t.Errorf("Close calls = %d, want 1", fp.closeCalls)
+				}
+				if fp.probes != sc.wantProbes || probesBeforeClose != sc.wantProbes || *waits != sc.wantProbes-1 {
+					t.Errorf("probes = %d (%d before Close), waits = %d, want %d, all before Close, and %d",
+						fp.probes, probesBeforeClose, *waits, sc.wantProbes, sc.wantProbes-1)
+				}
+			})
+		}
 	}
 }
 
@@ -286,14 +427,15 @@ func TestStallErrorMessage(t *testing.T) {
 // EBADFD from Negotiate on a device that still answers PVERSION is a plain state
 // error and must not be relabelled ErrDeviceGone.
 func TestOpenNegotiateEBADFDPresentDevice(t *testing.T) {
+	stubSettleSleep(t, nil)
 	fp := &fakePCM{negErr: &recoverError{unix.EBADFD}}
 	defer swapOpenPCM(fp)()
 	_, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
 	if !errors.Is(err, unix.EBADFD) || errors.Is(err, ErrDeviceGone) {
 		t.Errorf("Open = %v, want the original EBADFD, not ErrDeviceGone", err)
 	}
-	if fp.probes != 1 {
-		t.Errorf("probes = %d, want 1", fp.probes)
+	if fp.probes != settleWaits+1 {
+		t.Errorf("probes = %d, want %d", fp.probes, settleWaits+1)
 	}
 	if fp.closeCalls != 1 {
 		t.Errorf("Close calls = %d, want 1", fp.closeCalls)
@@ -333,7 +475,7 @@ func TestReadUnrecoverableAfterRecoveriesIsClassified(t *testing.T) {
 				t.Errorf("Read = %v, want ErrDeviceGone", err)
 			}
 		}},
-		{"EBADFD with probe answering", &recoverError{unix.EBADFD}, nil, 1, func(t *testing.T, err error) {
+		{"EBADFD with probe answering", &recoverError{unix.EBADFD}, nil, settleWaits + 1, func(t *testing.T, err error) {
 			t.Helper()
 			if !errors.Is(err, unix.EBADFD) || errors.Is(err, ErrDeviceGone) || errors.Is(err, ErrDeviceStalled) {
 				t.Errorf("Read = %v, want the raw EBADFD", err)
@@ -342,6 +484,7 @@ func TestReadUnrecoverableAfterRecoveriesIsClassified(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			stubSettleSleep(t, nil)
 			errs := append(slices.Repeat([]error{unix.EPIPE}, maxRecoveriesWithoutData), tc.last)
 			var recovered []error
 			fp := &fakePCM{recoverFn: okRecover(&recovered), probeFn: tc.probeFn}
