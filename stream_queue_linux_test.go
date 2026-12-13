@@ -151,3 +151,42 @@ func TestQueuedFramesOverLongRuns(t *testing.T) {
 		}
 	})
 }
+
+// TestQueuedFramesSeedStaysInTheBuffer gives the first Read a STATUS count above
+// the buffer, as an overrun detected late at a period interrupt can: the estimate
+// must not exceed the buffer.
+func TestQueuedFramesSeedStaysInTheBuffer(t *testing.T) {
+	fp := &fakePCM{readFn: func() (int, error) { return shortfallPeriod, nil }}
+	s, buf := newShortfallStream(t, fp, 0, 0)
+	fp.avail = 10 * int64(s.cfg.BufferFrames)
+	mustRead(t, s, buf)
+	if got := s.QueuedFrames(); got != s.cfg.BufferFrames {
+		t.Errorf("QueuedFrames = %d with STATUS reporting %d unread, want the buffer, %d", got, fp.avail, s.cfg.BufferFrames)
+	}
+}
+
+// TestQueuedFramesFromAnotherGoroutine reads QueuedFrames while Read runs, so the
+// race detector sees a value published without synchronization.
+func TestQueuedFramesFromAnotherGoroutine(t *testing.T) {
+	fp := &fakePCM{readFn: func() (int, error) { return shortfallPeriod, nil }}
+	s, buf := newShortfallStream(t, fp, 0, 0)
+	started, done, polled := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(polled)
+		close(started) // Read waits for this, so the polls overlap it even with one P
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				_ = s.QueuedFrames()
+			}
+		}
+	}()
+	<-started
+	for range 100 {
+		mustRead(t, s, buf)
+	}
+	close(done)
+	<-polled
+}

@@ -2,12 +2,25 @@
 
 package capture
 
-import "testing"
+import (
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
 
 // TestStreamReadSteadyPath pins the steady-state Stream.Read path (success, no
-// xrun): it allocates nothing and asks STATUS only once, at the first Read.
+// xrun): it allocates nothing and asks STATUS only once, at the first Read. A
+// Read that recovers from an overrun asks it twice more (breakPoint on the stopped
+// stream, then countLost), and the queue estimate reuses countLost's.
 func TestStreamReadSteadyPath(t *testing.T) {
-	fp := &fakePCM{readFn: func() (int, error) { return 256, nil }}
+	var readErr error
+	fp := &fakePCM{readFn: func() (int, error) {
+		if err := readErr; err != nil {
+			readErr = nil
+			return 0, err
+		}
+		return 256, nil
+	}}
 	restore := swapOpenPCM(fp)
 	defer restore()
 
@@ -35,5 +48,12 @@ func TestStreamReadSteadyPath(t *testing.T) {
 	}
 	if fp.statuses != 1 {
 		t.Errorf("STATUS issued %d times over 1001 reads, want once", fp.statuses)
+	}
+	readErr = unix.EPIPE
+	if n, err := s.Read(buf); err != nil || n != 256 {
+		t.Fatalf("Read after an overrun = (%d, %v)", n, err)
+	}
+	if fp.statuses != 3 {
+		t.Errorf("STATUS issued %d times after a Read that recovered, want 3", fp.statuses)
 	}
 }

@@ -439,6 +439,24 @@ func TestClocks(t *testing.T) {
 	if asked != unix.CLOCK_MONOTONIC_RAW {
 		t.Errorf("rawNow reads clock %d, want CLOCK_MONOTONIC_RAW (%d)", asked, unix.CLOCK_MONOTONIC_RAW)
 	}
+	// Read dates the estimate on it too: the first Read at its return and after
+	// its STATUS, a steady Read at its return.
+	s, _ := newRingStream(t)
+	fake, raws := clockNow, 0
+	clockNow = func(id int32) int64 {
+		if id == unix.CLOCK_MONOTONIC_RAW {
+			raws++
+		}
+		return fake(id)
+	}
+	buf := make([]byte, shortfallPeriod*s.frameBytes)
+	for i, want := range []int{2, 1} {
+		raws = 0
+		mustRead(t, s, buf)
+		if raws < want {
+			t.Errorf("Read %d read CLOCK_MONOTONIC_RAW %d times, want at least %d", i+1, raws, want)
+		}
+	}
 }
 
 func TestLostFramesIgnoresFailedAndUnstartedReads(t *testing.T) {
