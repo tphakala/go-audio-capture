@@ -28,7 +28,7 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()` 
 | Driver stops delivering audio (Linux) | one restart, counted, with its length in `LostFrames()`; if it happens again, `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
 | Recovery keeps failing with no audio (Linux) | `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
 | Device delivers fewer frames than its rate, with no overrun (Linux; some small period geometries make the driver's pointer run slow), or stops delivering for longer than the tolerance plus one buffer and goes on without an error | `*ShortfallError` (carries the negotiated geometry; `ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone), checked over a window of at least 2 s and 20 buffers, 10% tolerance plus one buffer | close and reopen, with a larger `PeriodFrames`/`Periods` than the error carries if it repeats |
-| Device unplugged during capture | `ErrDeviceGone` | close, wait for the device to reappear |
+| Device unplugged during capture | `ErrDeviceGone` (Linux: the error itself when the removal is not confirmed within 100 ms, see below) | close, wait for the device to reappear |
 | `Close` called from another goroutine | `ErrClosed` | stop reading |
 
 ## Recovery inside Read (Linux)
@@ -39,7 +39,7 @@ Overruns, resumes after a system suspend and restarted stalls are recovered with
 
 `Read` also compares the frames it delivers with wall-clock time and returns a `*ShortfallError` when a device delivers markedly fewer frames than its rate implies. A slow device causes that, and so does a gap in delivery that ends without an error and lasts longer than 10% of the window plus one buffer; a gap that ends in an overrun or a read timeout is recovered instead. The window is at least 2 s and 20 buffers long, so a 540 ms buffer makes it 10.8 s. `*StallError` and `*ShortfallError` both match `errors.Is(err, capture.ErrDeviceStalled)`.
 
-A device unplugged while `Read` is parked, or while it restarts the stream, returns `ErrDeviceGone`.
+A device unplugged while `Read` is parked, or while it restarts the stream, returns `ErrDeviceGone` once the driver has disconnected it; `Read` waits up to 100 ms for that, and otherwise returns the error it got.
 
 ## Platform gaps
 
