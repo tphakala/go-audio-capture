@@ -158,7 +158,7 @@ func TestReadAfterTimeout(t *testing.T) {
 }
 
 // TestReadUnannouncedBuffer pins which buffers count as audio when GetBuffer hands
-// one out after every wait, as some drivers do without an event: after a wait that
+// one out although no event announced it, as some drivers do: after a wait that
 // timed out, only one whose device position has moved.
 func TestReadUnannouncedBuffer(t *testing.T) {
 	const packet = 4 // frames
