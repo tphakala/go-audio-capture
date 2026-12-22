@@ -30,6 +30,9 @@ const (
 	// returns it when no endpoint of the requested role exists, and GetDevice
 	// when the named endpoint id is not present: both mean the device is gone.
 	hrNotFound hresult = 0x80070490
+	// E_ACCESSDENIED: Initialize returns it when the microphone privacy setting
+	// keeps the application off the endpoint (Activate still succeeds).
+	hrAccessDenied hresult = 0x80070005
 
 	// AUDCLNT_E_* values are MAKE_HRESULT(SEVERITY_ERROR, FACILITY_AUDCLNT=0x889, n),
 	// so the low byte is the audioclient.h ordinal n.
@@ -39,6 +42,12 @@ const (
 	hrBufferSizeNotAligned hresult = 0x88890019 // AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED (n=0x19)
 	hrDeviceInvalidated    hresult = 0x88890004 // AUDCLNT_E_DEVICE_INVALIDATED (n=0x04)
 	hrNotInitialized       hresult = 0x88890001 // AUDCLNT_E_NOT_INITIALIZED
+	hrEndpointCreateFailed hresult = 0x8889000F // AUDCLNT_E_ENDPOINT_CREATE_FAILED (n=0x0F)
+	hrServiceNotRunning    hresult = 0x88890010 // AUDCLNT_E_SERVICE_NOT_RUNNING (n=0x10)
+	hrCPUUsageExceeded     hresult = 0x88890017 // AUDCLNT_E_CPUUSAGE_EXCEEDED (n=0x17)
+	hrBufferError          hresult = 0x88890018 // AUDCLNT_E_BUFFER_ERROR (n=0x18)
+	hrInvalidDevicePeriod  hresult = 0x88890020 // AUDCLNT_E_INVALID_DEVICE_PERIOD (n=0x20)
+	hrResourcesInvalidated hresult = 0x88890026 // AUDCLNT_E_RESOURCES_INVALIDATED (n=0x26)
 	hrBufferEmpty          hresult = 0x08890001 // AUDCLNT_S_BUFFER_EMPTY (success)
 )
 
@@ -79,7 +88,6 @@ const (
 	mClientInitialize        = 3
 	mClientGetBufferSize     = 4
 	mClientIsFormatSupported = 7
-	mClientGetMixFormat      = 8
 	mClientGetDevicePeriod   = 9
 	mClientStart             = 10
 	mClientStop              = 11
@@ -89,7 +97,6 @@ const (
 	// IAudioCaptureClient
 	mCaptureGetBuffer     = 3
 	mCaptureReleaseBuffer = 4
-	mCaptureGetNextPacket = 5
 )
 
 // ---- COM constants ----------------------------------------------------------

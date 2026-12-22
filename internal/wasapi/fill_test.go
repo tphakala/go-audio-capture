@@ -15,8 +15,8 @@ import (
 // called with the full packet frame count (even when frames are skipped).
 type fakeCapture struct {
 	pkts     []capturePacket
-	err      error // if set, getPacketFn returns it once the errAt'th packet is reached
-	errAt    int
+	hr       hresult // if set, getPacketFn returns it once the hrAt'th packet is reached
+	hrAt     int
 	i        int
 	released []uint32
 }
@@ -25,17 +25,17 @@ type fakeCapture struct {
 func fillClient(channels, bits int, pkts []capturePacket) (*Client, *fakeCapture) {
 	fc := &fakeCapture{pkts: pkts}
 	c := &Client{neg: Negotiated{Channels: channels, Bits: bits}}
-	c.getPacketFn = func() (capturePacket, error) {
-		if fc.err != nil && fc.i == fc.errAt {
+	c.getPacketFn = func() (capturePacket, hresult) {
+		if fc.hr != sOK && fc.i == fc.hrAt {
 			fc.i++
-			return capturePacket{}, fc.err
+			return capturePacket{}, fc.hr
 		}
 		if fc.i >= len(fc.pkts) {
-			return capturePacket{empty: true}, nil
+			return capturePacket{}, hrBufferEmpty
 		}
 		p := fc.pkts[fc.i]
 		fc.i++
-		return p, nil
+		return p, sOK
 	}
 	c.releaseFn = func(frames uint32) { fc.released = append(fc.released, frames) }
 	return c, fc
@@ -182,28 +182,59 @@ func TestFillForwardGapIsDiscontinuity(t *testing.T) {
 	}
 }
 
+// TestFillDataDiscontinuityFlag pins when the DATA_DISCONTINUITY flag counts:
+// never on the first packet, and otherwise only while the device position is not
+// live. Some drivers set the flag on every packet.
 func TestFillDataDiscontinuityFlag(t *testing.T) {
-	c, _ := fillClient(1, 16, []capturePacket{
-		{data: pcm16(4, 0x11), frames: 4, devPos: 0, flags: bufferFlagsDataDiscontinuity},
-	})
-	_, disc, _ := c.fill(make([]byte, 4*2))
-	if !disc {
-		t.Error("DATA_DISCONTINUITY flag should report a discontinuity")
+	const flag = bufferFlagsDataDiscontinuity
+	tests := []struct {
+		name string
+		pkts []capturePacket
+		want []bool
+	}{
+		{"set on every packet, position live", []capturePacket{
+			{frames: 4, devPos: 0, flags: flag}, {frames: 4, devPos: 4, flags: flag}, {frames: 4, devPos: 8, flags: flag},
+		}, []bool{false, false, false}},
+		{"set on a later packet, position constant", []capturePacket{
+			{frames: 4}, {frames: 4}, {frames: 4, flags: flag},
+		}, []bool{false, false, true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := fillClient(1, 16, tt.pkts)
+			for i, want := range tt.want {
+				if n, disc, err := c.fill(make([]byte, 4*2)); n != 4 || disc != want || err != nil {
+					t.Errorf("packet %d: fill = (%d, %v, %v), want (4, %v, nil)", i, n, disc, err, want)
+				}
+			}
+		})
 	}
 }
 
 // TestFillGetPacketError covers the getPacketFn error path (device-gone etc.).
 func TestFillGetPacketError(t *testing.T) {
-	sentinel := errors.New("getbuffer failed")
 	c, fc := fillClient(1, 16, []capturePacket{{data: pcm16(4, 0x11), frames: 4, devPos: 0}})
-	fc.err, fc.errAt = sentinel, 0 // first getPacket returns the error
+	fc.hr, fc.hrAt = hrDeviceInvalidated, 0 // first getPacket returns the error
 	_, _, err := c.fill(make([]byte, 4*2))
-	if !errors.Is(err, sentinel) {
-		t.Errorf("fill err = %v, want the getPacketFn error", err)
+	if !errors.Is(err, ErrDeviceGone) {
+		t.Errorf("fill err = %v, want ErrDeviceGone", err)
 	}
 }
 
-// TestFillZeroFrameNonEmpty covers a {frames:0, empty:false} packet: nothing
+// TestFillBufferErrorKeepsCarry pins that a BUFFER_ERROR met after carried frames
+// were copied out returns those frames: it only means that no packet is ready.
+func TestFillBufferErrorKeepsCarry(t *testing.T) {
+	c, fc := fillClient(1, 16, []capturePacket{{data: pcm16seq(4, 0x10), frames: 4}})
+	fc.hr, fc.hrAt = hrBufferError, 1
+	if n, _, err := c.fill(make([]byte, 3*2)); n != 3 || err != nil {
+		t.Fatalf("first fill = (%d, %v), want (3, nil)", n, err)
+	}
+	if n, _, err := c.fill(make([]byte, 3*2)); n != 1 || err != nil {
+		t.Errorf("fill with one carried frame and BUFFER_ERROR = (%d, %v), want (1, nil)", n, err)
+	}
+}
+
+// TestFillZeroFrameNonEmpty covers a packet of zero frames: nothing
 // delivered, ReleaseBuffer(0) still called, no discontinuity.
 func TestFillZeroFrameNonEmpty(t *testing.T) {
 	c, fc := fillClient(1, 16, []capturePacket{{frames: 0, devPos: 0}})
@@ -234,7 +265,7 @@ func TestFillCarriesOverflow(t *testing.T) {
 
 // TestFillCarrySpansManyReads drains ONE packet across several under-sized reads,
 // exercising the partial-drain path where carryOff advances to an intermediate
-// value (0 < carryOff < len(carryBuf)) and fill early-returns WITHOUT resetting —
+// value (0 < carryOff < len(carryBuf)) and fill early-returns WITHOUT resetting,
 // the distinct bookkeeping the equal-size carry tests never reach. The whole
 // packet must come back, in order, across the reads.
 func TestFillCarrySpansManyReads(t *testing.T) {
@@ -287,7 +318,7 @@ func TestFillSilentOverflowCarriesZeros(t *testing.T) {
 }
 
 func TestFillEmptyPacket(t *testing.T) {
-	c, _ := fillClient(1, 16, []capturePacket{{empty: true}})
+	c, _ := fillClient(1, 16, nil)
 	n, disc, err := c.fill(make([]byte, 4*2))
 	if n != 0 || disc || err != nil {
 		t.Errorf("empty fill = (%d, %v, %v), want (0, false, nil)", n, disc, err)

@@ -59,13 +59,14 @@ s, err := capture.Open(capture.Config{
 })
 ```
 
-The errors specific to exclusive mode:
+The errors `Open` returns for a setting or a device limit:
 
 - `*BadRateError`: the exact rate is unsupported. It carries the endpoint's supported range when that can be determined.
 - `*BadFormatError`: the channel count and sample format combination is unsupported. Exclusive endpoints commonly accept only specific layouts, such as stereo S16 but not mono.
 - `ErrExclusiveNotAllowed`: exclusive access is disabled for the endpoint.
+- `ErrAccessDenied`: the microphone privacy setting keeps the application off the device.
 
-Capture is event-driven: `Read` blocks on the audio-ready event and an internal close event, so `Close` unblocks a parked `Read` from another goroutine. `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` and device overruns are counted in `Stream.Xruns()`. The backend does not measure yet how much audio a discontinuity lost: `Stream.LostFrames()` is always 0. `Stream.QueuedFrames()` is always 0 too. Delivered frames are kept equal to the device's own advance (the packet `devicePosition`), so drivers that re-present buffers do not over-deliver and high-rate streams do not silently drop.
+Capture is event-driven: `Read` waits on the audio-ready event and an internal close event, so `Close` unblocks a parked `Read` from another goroutine. One wait lasts at most 1 s, after which `Read` checks the endpoint: it returns `ErrDeviceGone` when the endpoint is invalidated or no longer active, and a `*StallError` after about 5 s without a frame, which includes a `Read` on a stream that was never started. A gap in the device position is counted in `Stream.Xruns()`; on a driver whose position does not move, `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` counts instead. The backend does not measure yet how much audio a discontinuity lost: `Stream.LostFrames()` is always 0. `Stream.QueuedFrames()` is always 0 too. Delivered frames are kept equal to the device's own advance (the packet `devicePosition`), so drivers that re-present buffers do not over-deliver and high-rate streams do not silently drop.
 
 ### Validation
 

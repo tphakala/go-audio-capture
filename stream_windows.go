@@ -4,6 +4,8 @@ package capture
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"strings"
 	"sync/atomic"
 
@@ -38,8 +40,8 @@ type Stream struct {
 // WASAPI endpoint-id string, or "" / "default" for the default capture endpoint.
 // The exact requested rate, channel count, and format are negotiated or Open
 // fails with a typed error (*BadRateError, *BadFormatError, ErrExclusiveNotAllowed,
-// or ErrDeviceInUse). The returned stream is prepared but not started; call Start
-// before Read.
+// ErrAccessDenied, ErrDeviceInUse or ErrDeviceGone). The returned stream is
+// prepared but not started; call Start before Read.
 func Open(cfg Config) (*Stream, error) {
 	sf, err := validateStreamConfig(cfg)
 	if err != nil {
@@ -72,7 +74,10 @@ func OpenDevice(d DeviceInfo, cfg Config) (*Stream, error) {
 }
 
 // validateStreamConfig runs the endpoint-independent checks shared by Open and
-// OpenDevice, in the same order as on Linux: rate, channels, then format.
+// OpenDevice, in the same order as on Linux: rate, channels, then format. The
+// upper bounds come last because they depend on the format: a frame has to fit the
+// 16-bit nBlockAlign of the format header, and a second of audio its 32-bit
+// nAvgBytesPerSec.
 func validateStreamConfig(cfg Config) (wasapi.SampleFormat, error) {
 	if cfg.Rate <= 0 {
 		return 0, &ConfigError{Field: "rate", Reason: "must be positive"}
@@ -80,7 +85,18 @@ func validateStreamConfig(cfg Config) (wasapi.SampleFormat, error) {
 	if cfg.Channels < 1 {
 		return 0, &ConfigError{Field: "channels", Reason: "must be at least 1"}
 	}
-	return waFormat(cfg.Format)
+	sf, err := waFormat(cfg.Format)
+	if err != nil {
+		return 0, err
+	}
+	bytesPerSample := cfg.Format.BytesPerSample()
+	if err := checkMax("channels", cfg.Channels, math.MaxUint16/bytesPerSample); err != nil {
+		return 0, err
+	}
+	if err := checkMax("rate", cfg.Rate, math.MaxUint32/(cfg.Channels*bytesPerSample)); err != nil {
+		return 0, err
+	}
+	return sf, nil
 }
 
 // openOn opens the endpoint named by cfg.Device and negotiates cfg on it.
@@ -131,12 +147,13 @@ func (s *Stream) Start() error {
 }
 
 // Read fills buf with whole interleaved frames and returns the number of frames
-// read. It blocks until at least one frame is available. A DATA_DISCONTINUITY is
-// counted as an xrun (Xruns is bumped) but is not an error. Read returns ErrClosed
-// when the stream is closed and ErrDeviceGone once GetBuffer sees the endpoint
-// invalidated; a Read already parked waiting for audio is not woken by the
-// invalidation and returns only when the stream is closed. Any other device
-// error is returned as-is.
+// read. It blocks until at least one frame is available. A gap in the device
+// position is counted as an xrun (Xruns is bumped) but is not an error; on a driver
+// whose position does not move, the DATA_DISCONTINUITY flag counts instead. Read
+// returns ErrClosed when the stream is closed, ErrDeviceGone when the endpoint is
+// invalidated or no longer active, and a *StallError after about 5 s without a
+// frame, which includes a Read on a stream that was never started. Any other
+// device error is returned as-is.
 func (s *Stream) Read(buf []byte) (int, error) {
 	if s.closed.Load() {
 		return 0, ErrClosed
@@ -201,7 +218,8 @@ func waFormat(f Format) (wasapi.SampleFormat, error) {
 
 // translateWASAPIError converts internal/wasapi errors into the public error
 // types so callers never import internal/wasapi. cfg supplies the requested
-// channel count and format for BadFormatError.
+// channel count and format for BadFormatError. The sentinels and StallError wrap err,
+// so the text names the COM call and its HRESULT.
 func translateWASAPIError(err error, cfg Config) error {
 	if bre, ok := errors.AsType[*wasapi.BadRateError](err); ok {
 		return &BadRateError{Requested: bre.Requested, Min: bre.Min, Max: bre.Max}
@@ -209,14 +227,18 @@ func translateWASAPIError(err error, cfg Config) error {
 	if bfe, ok := errors.AsType[*wasapi.BadFormatError](err); ok {
 		return &BadFormatError{Rate: bfe.Rate, Channels: bfe.Channels, Format: cfg.Format}
 	}
-	switch {
-	case errors.Is(err, wasapi.ErrExclusiveNotAllowed):
-		return ErrExclusiveNotAllowed
-	case errors.Is(err, wasapi.ErrDeviceInUse):
-		return ErrDeviceInUse
-	case errors.Is(err, wasapi.ErrDeviceGone):
-		return ErrDeviceGone
-	default:
-		return err
+	if errors.Is(err, wasapi.ErrStalled) {
+		return &StallError{Err: err}
 	}
+	for _, m := range [...]struct{ internal, public error }{
+		{wasapi.ErrExclusiveNotAllowed, ErrExclusiveNotAllowed},
+		{wasapi.ErrAccessDenied, ErrAccessDenied},
+		{wasapi.ErrDeviceInUse, ErrDeviceInUse},
+		{wasapi.ErrDeviceGone, ErrDeviceGone},
+	} {
+		if errors.Is(err, m.internal) {
+			return fmt.Errorf("%w: %w", m.public, err)
+		}
+	}
+	return err
 }

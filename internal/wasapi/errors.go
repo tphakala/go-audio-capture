@@ -19,8 +19,14 @@ var (
 	// exclusive mode.
 	ErrDeviceInUse = errors.New("wasapi: endpoint is in use by another application")
 	// ErrDeviceGone reports that the endpoint was invalidated (unplugged,
-	// disabled, or the device was reconfigured).
+	// disabled, or the device was reconfigured) or that the audio service behind
+	// it is not running.
 	ErrDeviceGone = errors.New("wasapi: endpoint has been invalidated")
+	// ErrAccessDenied reports that Windows refused the application access to the
+	// endpoint (the microphone privacy setting).
+	ErrAccessDenied = errors.New("wasapi: access to the endpoint denied")
+	// ErrStalled reports that a Read got no frame for stallBound.
+	ErrStalled = errors.New("wasapi: endpoint stopped delivering audio")
 )
 
 // BadRateError reports that the endpoint does not support the exact requested
@@ -73,7 +79,9 @@ func (e *hresultError) Unwrap() error {
 		return ErrExclusiveNotAllowed
 	case hrDeviceInUse:
 		return ErrDeviceInUse
-	case hrDeviceInvalidated, hrNotFound:
+	case hrAccessDenied:
+		return ErrAccessDenied
+	case hrDeviceInvalidated, hrResourcesInvalidated, hrServiceNotRunning, hrNotFound:
 		return ErrDeviceGone
 	default:
 		return nil
@@ -101,6 +109,20 @@ func (h hresult) name() string {
 		return "E_NOTFOUND"
 	case hrNotInitialized:
 		return "AUDCLNT_E_NOT_INITIALIZED"
+	case hrEndpointCreateFailed:
+		return "AUDCLNT_E_ENDPOINT_CREATE_FAILED"
+	case hrServiceNotRunning:
+		return "AUDCLNT_E_SERVICE_NOT_RUNNING"
+	case hrCPUUsageExceeded:
+		return "AUDCLNT_E_CPUUSAGE_EXCEEDED"
+	case hrBufferError:
+		return "AUDCLNT_E_BUFFER_ERROR"
+	case hrInvalidDevicePeriod:
+		return "AUDCLNT_E_INVALID_DEVICE_PERIOD"
+	case hrResourcesInvalidated:
+		return "AUDCLNT_E_RESOURCES_INVALIDATED"
+	case hrAccessDenied:
+		return "E_ACCESSDENIED"
 	case hrRPCChangedMode:
 		return "RPC_E_CHANGED_MODE"
 	default:
