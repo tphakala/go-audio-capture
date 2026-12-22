@@ -60,7 +60,7 @@ var ErrDeviceGone = errors.New("capture: device is gone")
 // (wrapped in a *StallError) when a read stall repeats after a restart, or when
 // recovery repeats without any frames being delivered, and (wrapped in a
 // *ShortfallError) when the device delivers markedly fewer frames than its rate
-// over a window of wall-clock time. On Windows Read returns it (wrapped in a
+// for the time it ran. On Windows Read returns it (wrapped in a
 // *StallError) when it got no frame for about 5 s from an endpoint that is still
 // active; it does not restart the stream first. The stream is unusable; Close it
 // and Open a new one.
@@ -151,22 +151,30 @@ func (e *StallError) Error() string {
 func (e *StallError) Unwrap() []error { return []error{ErrDeviceStalled, e.Err} }
 
 // ShortfallError is returned by Stream.Read on Linux when the device delivered
-// markedly fewer frames than its sample rate implies over a window of wall-clock
-// time, with no overrun or other error to show for it. There are two causes. Some
+// markedly fewer frames than its sample rate implies for the time it ran, with no
+// error of its own to show for it. There are two causes. Some
 // period geometries make a driver's hardware pointer itself advance slower than
 // real time, so the reader keeps up with a pointer that is already short and the
 // kernel reports nothing. Or delivery stops for longer than the tolerance plus one
-// buffer and goes on without an error. A gap that ends in an overrun or a read
-// timeout is recovered inside Read instead and restarts the window. That includes
-// a pause of the process (SIGSTOP, the freezer) that outlasts the buffer.
+// buffer and goes on without an error. Overruns and suspends in between do not
+// restart the check: it adds up the time the device ran and leaves out the time it
+// was stopped, which includes a pause of the process (SIGSTOP, the freezer) that
+// outlasts the buffer. It leaves out a run whose end is not known as well: one that
+// ends in a read timeout, in an overrun the driver does not stamp, or in a suspend
+// that follows an overrun. A device is not reported when every run ends like that
+// or after one Read, or when every run is too short for it to fall behind by more
+// than 10 to 15% of the run (the tolerance and a share of the buffer) plus one period
+// plus the frames already waiting when the run began.
 //
 // Rate, PeriodFrames, Periods and BufferFrames are the negotiated values. Window
-// is the span of wall-clock time that was measured: at least 2 s, and 20 times
-// the buffer, so 10.8 s for a 540 ms buffer. Expected is the number of frames
-// Window and Rate imply, and Delivered is the number of frames Read returned in
-// it. The check allows for the frames that sit in the buffer and a 10%
-// tolerance, so a stream is flagged only when it fell short by more than the
-// tolerance plus one buffer.
+// is the run time that was judged, which can be spread over more wall-clock time:
+// at least 2 s, and 20 times the buffer, so 10.8 s for a 540 ms buffer. Expected is
+// the number of frames Window and Rate imply, and Delivered is the number of frames
+// counted for it: those Read returned, and those still unread at an overrun or a
+// suspend. Frames that already waited when a run began are among them, so it can be
+// more than the device captured in Window. The check allows for a 10% tolerance,
+// the frames that sit in the buffer, and one period for every overrun or suspend,
+// and flags a stream only when it fell short by more than that.
 //
 // It unwraps to ErrDeviceStalled, so a caller that closes and reopens on a stall
 // handles it unchanged. Reopening with a larger PeriodFrames or Periods than

@@ -41,11 +41,17 @@ type ringPCM struct {
 	stamp      func(stop int64) int64 // what trigger_tstamp reports for a stop; nil is the stop itself
 	statusErr  error
 	rateOffset int64 // the device captures this many frames per second more than the nominal rate
+	startLag   int64 // the device captures its first frame this long after a restart
+	stepped    bool  // a suspend leaves the pointer at the last whole period, as a real driver does
 }
 
 // rate is the rate the device really captures at.
 func (r *ringPCM) rate() int64 { return shortfallRate + r.rateOffset }
 
+// ring is the buffer Negotiate granted, in frames.
+func (r *ringPCM) ring() int64 { return int64(r.gotPeriodFrames) * int64(r.gotPeriods) }
+
+// ringFrames is the ring of the default geometry (960 x 4 at 48 kHz).
 const ringFrames = 4 * shortfallPeriod
 
 // readTimeout is what READI_FRAMES waits for a silent device: 1.1 buffers, at
@@ -78,8 +84,8 @@ func (r *ringPCM) avail() int64 {
 // update stops the stream at the moment the ring filled, as a period interrupt
 // would have.
 func (r *ringPCM) update() {
-	if r.stopped == 0 && r.avail() >= ringFrames {
-		r.stopped = r.started + (r.read+ringFrames)*nsPerSec/r.rate()
+	if r.stopped == 0 && r.avail() >= r.ring() {
+		r.stopped = r.started + nsIn(r.read+r.ring(), int(r.rate()))
 		r.stopErr = unix.EPIPE
 	}
 }
@@ -97,7 +103,7 @@ func (r *ringPCM) suspend() {
 }
 
 func (r *ringPCM) restart() {
-	r.started, r.read, r.stopped, r.stalled, r.restamped = r.c.now, 0, 0, 0, false
+	r.started, r.read, r.stopped, r.stalled, r.restamped = r.c.now+r.startLag, 0, 0, 0, false
 }
 
 func (r *ringPCM) Start() error {
@@ -112,7 +118,7 @@ func (r *ringPCM) Start() error {
 func (r *ringPCM) ReadI(_ []byte, frames int) (int, error) {
 	r.c.now += 1000 // a system call takes time, so no two events share a stamp
 	if r.started == 0 {
-		if frames <= ringFrames {
+		if int64(frames) <= r.ring() {
 			// Below start_threshold the read waits for a START that never comes, and
 			// wait_for_avail times out with EIO (pcm_lib.c).
 			r.c.now += readTimeout
@@ -180,6 +186,9 @@ func (r *ringPCM) Status() (alsa.Status, error) {
 	}
 	r.update()
 	st := alsa.Status{Running: r.stopped == 0, Avail: r.avail(), Trigger: r.started}
+	if r.stepped && r.stopped != 0 && errors.Is(r.stopErr, unix.ESTRPIPE) {
+		st.Avail = max(st.Avail-(r.read+st.Avail)%int64(r.gotPeriodFrames), 0)
+	}
 	switch {
 	case r.restamped:
 		st.Trigger = 0
@@ -201,11 +210,7 @@ func (r *ringPCM) Status() (alsa.Status, error) {
 // geometry (960 x 4 at 48 kHz) and a fake clock.
 func newRingStream(t *testing.T) (*Stream, *ringPCM) {
 	t.Helper()
-	r := &ringPCM{c: withFakeClock(t)}
-	s := openLifecycleStream(t, r)
-	if err := s.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	s, r, _ := newShortfallRing(t, 0, 0, 0)
 	return s, r
 }
 

@@ -47,10 +47,10 @@ func withFakeClock(t *testing.T) *fakeClock {
 }
 
 // newShortfallStream opens a 1 ch S16 stream at 48 kHz with the given geometry
-// (0 for the default) on fp and returns it with a period-sized read buffer.
-func newShortfallStream(t *testing.T, fp *fakePCM, periodFrames, periods int) (s *Stream, buf []byte) {
+// (0 for the default) on p and returns it with a period-sized read buffer.
+func newShortfallStream(t *testing.T, p pcm, periodFrames, periods int) (s *Stream, buf []byte) {
 	t.Helper()
-	withOpenPCM(t, func(_, _ int) (pcm, error) { return fp, nil })
+	withOpenPCM(t, func(_, _ int) (pcm, error) { return p, nil })
 	s, err := Open(Config{Device: hwAddrCard1, Rate: shortfallRate, Channels: 1, Format: FormatS16LE, PeriodFrames: periodFrames, Periods: periods})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -164,48 +164,211 @@ func TestShortfallCloseWinsOverFlag(t *testing.T) {
 	}
 }
 
-func TestShortfallRecoveryRestartsWindow(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
+// shortOffset makes ringPCM the device of issue 27: 0.65 of the nominal rate.
+const shortOffset = -35 * shortfallRate / 100
+
+// newShortfallRing starts a stream on a ringPCM with the given geometry and rate
+// offset and returns it with a buffer of one period.
+func newShortfallRing(t *testing.T, periodFrames, periods int, rateOffset int64) (*Stream, *ringPCM, []byte) {
+	t.Helper()
+	r := &ringPCM{c: withFakeClock(t), rateOffset: rateOffset}
+	s, _ := newShortfallStream(t, r, periodFrames, periods)
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return s, r, make([]byte, s.cfg.PeriodFrames*s.frameBytes)
+}
+
+// overrun keeps the consumer away until past nanoseconds after the ring is full.
+func (r *ringPCM) overrun(past int64) { r.c.now += nsIn(r.ring()-r.avail(), int(r.rate())) + past }
+
+// TestShortfallIsFoundAcrossOverruns pins that overruns do not hide a short device
+// from a consumer that empties the ring after each: the time to the error is the
+// window plus what the stream did not run.
+func TestShortfallIsFoundAcrossOverruns(t *testing.T) {
+	const sec = nsPerSec
+	for _, tt := range []struct {
+		name     string
+		periods  int   // of 20 ms
+		overruns int   // how often the consumer goes away; -1 is forever
+		every    int64 // how long after the start or the last overrun
+		within   int64
 	}{
-		{"EPIPE overrun", unix.EPIPE},
-		{"ESTRPIPE suspend", unix.ESTRPIPE},
+		{"1.02 s buffer, no overrun", 51, 0, 0, 20_600 * ms},
+		{"2.04 s buffer, no overrun", 102, 0, 0, 41_000 * ms},
+		{"2.04 s buffer, one overrun", 102, 1, 25 * sec, 41_200 * ms},
+		{"1.02 s buffer, every 5 s", 51, -1, 5 * sec, 21_000 * ms},
+		{"1.02 s buffer, every 15 s", 51, -1, 15 * sec, 20_800 * ms},
+		{"2.04 s buffer, every 30 s", 102, -1, 30 * sec, 41_200 * ms},
+		{"80 ms buffer, every 0.5 s", 4, -1, 500 * ms, 3000 * ms},
+		{"80 ms buffer, two reads between overruns", 4, -1, 1, 4200 * ms},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := withFakeClock(t)
-			var recovered []error
-			fp := &fakePCM{recoverFn: okRecover(&recovered)}
-			slow := paced(c, 65, 100)
-			phase := 0 // 0 slow, 1 gap with an error, 2 healthy
-			var healthy func() (int, error)
-			fp.readFn = func() (int, error) {
-				switch phase {
-				case 0:
-					return slow()
-				case 1:
-					phase = 2
-					// The caller was away for a second, longer than the buffer.
-					c.now += nsPerSec
-					healthy = paced(c, 1, 1)
-					return 0, tc.err
-				default:
-					return healthy()
+		t.Run(tt.name, func(t *testing.T) {
+			s, r, buf := newShortfallRing(t, shortfallPeriod, tt.periods, shortOffset)
+			begin, left := r.c.now, tt.overruns
+			next := begin + tt.every
+			for reads := 0; ; reads++ {
+				if left != 0 && r.c.now >= next && reads >= 2 {
+					reads = 0
+					left--
+					r.overrun(100 * ms)
+					next = r.c.now + tt.every
+				}
+				_, err := s.Read(buf)
+				took := r.c.now - begin
+				if err != nil {
+					if _, ok := errors.AsType[*ShortfallError](err); !ok {
+						t.Fatalf("err = %v, want *ShortfallError", err)
+					}
+					return
+				}
+				if took > tt.within {
+					t.Fatalf("not flagged after %v and %d overruns", time.Duration(took), s.Xruns())
 				}
 			}
-			s, buf := newShortfallStream(t, fp, 0, 0)
-			// 1.5 s at 0.65 is inside the first 2 s window, so no flag yet.
-			if err := readFor(c, s, buf, 1500*time.Millisecond); err != nil {
-				t.Fatalf("slow phase flagged inside the first window: %v", err)
+		})
+	}
+}
+
+// TestShortfallHealthyDeviceNeverFlagsAcrossRecoveries is the other side: a device
+// that starts capturing 10 ms after each restart, a consumer that lets it stop after
+// every few reads, and a gap after each stop. None of that is the device being short.
+func TestShortfallHealthyDeviceNeverFlagsAcrossRecoveries(t *testing.T) {
+	// Stopped for a buffer's time: with much more, the 20 ms case never fills a window.
+	overrun := func(r *ringPCM) { r.overrun(nsIn(r.ring(), shortfallRate)) }
+	// Just before a period is complete: the driver has not reported its frames yet.
+	suspend := func(r *ringPCM) {
+		r.c.now += nsIn(int64(r.gotPeriodFrames), shortfallRate) * 98 / 100
+		r.suspend()
+		r.c.slept += 60 * nsPerSec
+	}
+	for _, geo := range []struct {
+		name            string
+		frames, periods int
+	}{{"20 ms", 240, 4}, {"80 ms", 960, 4}, {"1 s, 2 periods", 24000, 2}, {"2 s", 960, 100}} {
+		for _, stop := range []struct {
+			name    string
+			event   func(r *ringPCM)
+			resumes bool
+		}{{"overrun", overrun, false}, {"suspend", suspend, false}, {"suspend, resumed in place", suspend, true}} {
+			t.Run(geo.name+"/"+stop.name, func(t *testing.T) {
+				s, r, buf := newShortfallRing(t, geo.frames, geo.periods, 0)
+				r.resumes, r.stepped, r.startLag = stop.resumes, true, 10*ms
+				for begin := r.c.now; r.c.now-begin < 20*s.window; {
+					for range 4 {
+						if _, err := s.Read(buf); err != nil {
+							t.Fatalf("Read after %d recoveries: %v", s.Xruns(), err)
+						}
+					}
+					stop.event(r)
+				}
+			})
+		}
+	}
+}
+
+// TestShortfallCountsRunTimeOnly pins what the error reports when the window spans
+// a stop: the time the device ran, without the 10 s the consumer or the system was
+// away, and the frames it captured in that time, the ones unread at the stop included.
+func TestShortfallCountsRunTimeOnly(t *testing.T) {
+	const away = 10 * nsPerSec
+	suspend := func(r *ringPCM) {
+		r.c.now += 50 * ms
+		r.suspend()
+		r.c.now += away
+		r.c.slept += away
+	}
+	for _, tt := range []struct {
+		name    string
+		stop    func(r *ringPCM)
+		resumes bool
+	}{
+		{"overrun", func(r *ringPCM) { r.overrun(away) }, false},
+		{"suspend", suspend, false},
+		{"suspend, resumed in place", suspend, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, r, buf := newShortfallRing(t, 0, 0, shortOffset)
+			r.resumes = tt.resumes
+			if err := readFor(r.c, s, buf, 1500*time.Millisecond); err != nil {
+				t.Fatalf("flagged inside the first window: %v", err)
 			}
-			phase = 1
-			// Healthy from here on. Without a restart the window would still hold
-			// the slow 1.5 s and the 1 s gap and flag at its first evaluation.
-			if err := readFor(c, s, buf, 60*time.Second); err != nil {
-				t.Fatalf("Read after recovery flagged: %v", err)
+			tt.stop(r)
+			err := readFor(r.c, s, buf, 5*time.Second)
+			se, ok := errors.AsType[*ShortfallError](err)
+			if !ok {
+				t.Fatalf("err = %v, want *ShortfallError", err)
 			}
-			if len(recovered) != 1 {
-				t.Fatalf("recoveries = %d, want 1", len(recovered))
+			if s.Xruns() != 1 {
+				t.Errorf("Xruns = %d, want 1", s.Xruns())
+			}
+			if se.Window < 2*time.Second || se.Window > 2040*time.Millisecond { // a read takes 31 ms
+				t.Errorf("Window = %v, want 2s of run time and at most one read more", se.Window)
+			}
+			captured := framesIn(int64(se.Window), int(r.rate()))
+			var twice int64 // frames counted on both sides of the stop
+			if tt.resumes {
+				twice = framesIn(50*ms, int(r.rate()))
+			}
+			if diff := se.Delivered - captured; diff < -5 || diff > twice+5 {
+				t.Errorf("Delivered = %d, the device captured %d", se.Delivered, captured)
+			}
+		})
+	}
+}
+
+// TestShortfallUnknownStopDropsOnlyItsRun covers the stops whose time is unknown:
+// the run they end is dropped, because how long the device ran is not known, and
+// the runs before it stay.
+func TestShortfallUnknownStopDropsOnlyItsRun(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		stop func(r *ringPCM)
+	}{
+		{"stamp latched at START", func(r *ringPCM) {
+			r.stamp = func(int64) int64 { return r.started }
+			r.overrun(100 * ms)
+		}},
+		{"STATUS fails", func(r *ringPCM) { r.statusErr = unix.EIO; r.overrun(100 * ms) }},
+		{"suspend after an overrun", func(r *ringPCM) { r.overrun(100 * ms); r.suspend() }},
+		{"stall", func(r *ringPCM) { r.stalled = r.c.now }},
+	} {
+		t.Run(tt.name+"/short device", func(t *testing.T) {
+			s, r, buf := newShortfallRing(t, 0, 0, shortOffset)
+			run := func(d time.Duration) {
+				t.Helper()
+				if err := readFor(r.c, s, buf, d); err != nil {
+					t.Fatalf("flagged too early: %v", err)
+				}
+			}
+			run(1500 * time.Millisecond)
+			r.overrun(100 * ms)
+			run(400 * time.Millisecond)
+			tt.stop(r)
+			mustRead(t, s, buf)
+			mustRead(t, s, buf)
+			r.stamp, r.statusErr = nil, nil
+			if s.Xruns() != 2 {
+				t.Fatalf("Xruns = %d, want 2", s.Xruns())
+			}
+			// 1.6 s are on record; starting over would take 2 s more.
+			err := readFor(r.c, s, buf, time.Second)
+			if _, ok := errors.AsType[*ShortfallError](err); !ok {
+				t.Errorf("err = %v within 1 s of the unknown stop, want *ShortfallError", err)
+			}
+		})
+		t.Run(tt.name+"/healthy device, consumer behind", func(t *testing.T) {
+			s, r, buf := newShortfallRing(t, 0, 0, 0)
+			for range 200 {
+				for range 3 {
+					if _, err := s.Read(buf); err != nil {
+						t.Fatalf("Read after %d recoveries: %v", s.Xruns(), err)
+					}
+					r.stamp, r.statusErr = nil, nil
+				}
+				r.c.now += 64 * ms // 0.8 of the buffer, unread at the next Read
+				mustRead(t, s, buf)
+				tt.stop(r)
 			}
 		})
 	}
@@ -337,6 +500,34 @@ func TestShortfallWindowRestartsAfterEachEvaluation(t *testing.T) {
 	}
 	if took := time.Duration(c.now - changed); took > 5*time.Second {
 		t.Errorf("flagged %v after the slowdown, want within about two windows", took)
+	}
+}
+
+// TestShortfallJudgesEachRunOnce is the same for the runs that overruns ended, and
+// for the slack their stops add: neither may carry over into the next window.
+func TestShortfallJudgesEachRunOnce(t *testing.T) {
+	s, r, buf := newShortfallRing(t, 0, 0, 0)
+	phase := func(d int64) error { // ends with an overrun
+		for end := r.c.now + d; r.c.now < end; {
+			if err := readFor(r.c, s, buf, 500*time.Millisecond); err != nil {
+				return err
+			}
+			r.overrun(ms)
+		}
+		return nil
+	}
+	if err := phase(20 * nsPerSec); err != nil {
+		t.Fatalf("healthy phase flagged: %v", err)
+	}
+	mustRead(t, s, buf)
+	r.rateOffset = shortOffset // right after a restart: the model derives its past from the rate
+	changed := r.c.now
+	err := phase(60 * nsPerSec)
+	if _, ok := errors.AsType[*ShortfallError](err); !ok {
+		t.Fatalf("err = %v, want *ShortfallError after the device slowed down", err)
+	}
+	if took := time.Duration(r.c.now - changed); took > 6*time.Second {
+		t.Errorf("flagged %v after the slowdown, want within about two windows of run time", took)
 	}
 }
 

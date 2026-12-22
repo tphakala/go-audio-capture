@@ -48,24 +48,25 @@ func (s *Stream) originAt(at int64) position {
 // of the last successful ReadI: the frames it returned are all that is known to
 // have been captured since. Whatever already waited in the ring at that moment is
 // missing from the estimate. An unread count without a stop time still bounds that
-// from below: at most rate x (now - at) of it arrived since.
-func (s *Stream) breakPoint(stall bool) position {
+// from below: at most rate x (now - at) of it arrived since. stopped tells the stop
+// from the fallback.
+func (s *Stream) breakPoint(stall bool) (brk position, stopped bool) {
 	last := s.last
 	// STATUS on a running stream moves its pointers and can raise the overrun
 	// itself, and a stalled stream has nothing to tell.
 	if stall || last.at == 0 {
-		return last
+		return last, false
 	}
 	st, err := s.pcm.Status()
 	if err != nil {
-		return last // Recover meets the same condition and reports it
+		return last, false // Recover meets the same condition and reports it
 	}
 	now := monoNow()
 	if s.isStop(st, now) {
-		return position{at: st.Trigger, unread: st.Avail}
+		return position{at: st.Trigger, unread: st.Avail}, true
 	}
 	last.unread = max(last.unread, st.Avail-framesIn(now-last.at, s.cfg.Rate))
-	return last
+	return last, false
 }
 
 // isStop reports whether st.Trigger is the time the stream stopped. The stream
