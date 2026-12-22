@@ -163,23 +163,27 @@ func TestReadAfterTimeout(t *testing.T) {
 func TestReadUnannouncedBuffer(t *testing.T) {
 	const packet = 4 // frames
 	timeouts := func(int) uint32 { return waitTimeout }
+	thenEvent := func(i int) uint32 {
+		if i == 0 {
+			return waitTimeout
+		}
+		return eventAudio
+	}
 	tests := []struct {
 		name    string
 		first   bool // whether a Read gets a packet before any wait
 		wait    func(i int) uint32
 		advance uint64 // how far the position moves per packet
 		want    error
+		disc    bool // the packet not delivered was audio
 		waits   int
 	}{
-		{"no packet seen yet, position constant", false, timeouts, 0, ErrStalled, 5},
-		{"stream goes silent, position constant", true, timeouts, 0, ErrStalled, 5},
-		{"no packet seen yet, position moves with the second", false, timeouts, packet, nil, 2},
-		{"event after a timeout, position constant", true, func(i int) uint32 {
-			if i == 0 {
-				return waitTimeout
-			}
-			return eventAudio
-		}, 0, nil, 2},
+		{"no packet seen yet, position constant", false, timeouts, 0, ErrStalled, false, 5},
+		{"stream goes silent, position constant", true, timeouts, 0, ErrStalled, false, 5},
+		{"no packet seen yet, position moves with the second", false, timeouts, packet, nil, true, 2},
+		{"event after a timeout, position constant", true, thenEvent, 0, nil, true, 2},
+		{"no packet seen yet, event with the same position", false, thenEvent, 0, nil, false, 2},
+		{"no packet seen yet, event with the next position", false, thenEvent, packet, nil, true, 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -197,7 +201,7 @@ func TestReadUnannouncedBuffer(t *testing.T) {
 				}
 				ready = false
 				handedOut++
-				p := capturePacket{data: pcm16(packet, 1), frames: packet, devPos: pos}
+				p := capturePacket{data: pcm16(packet, 1), frames: packet, devPos: pos, flags: bufferFlagsDataDiscontinuity}
 				pos += tt.advance
 				return p, sOK
 			}
@@ -213,11 +217,16 @@ func TestReadUnannouncedBuffer(t *testing.T) {
 				}
 			}
 			n, disc, err := c.Read(buf)
-			if !errors.Is(err, tt.want) || (n == packet) != (tt.want == nil) || disc {
-				t.Errorf("Read = (%d, %v, %v), want error %v and no discontinuity", n, disc, err, tt.want)
+			if !errors.Is(err, tt.want) || (n == packet) != (tt.want == nil) || disc != tt.disc {
+				t.Errorf("Read = (%d, %v, %v), want error %v and discontinuity %v", n, disc, err, tt.want, tt.disc)
 			}
 			if f.waits != tt.waits {
 				t.Errorf("Read ended after %d waits, want %d", f.waits, tt.waits)
+			}
+			if tt.advance > 0 { // the loss is counted once
+				if n, disc, err := c.Read(buf); n != packet || disc || err != nil {
+					t.Errorf("next Read = (%d, %v, %v), want (%d, false, nil)", n, disc, err, packet)
+				}
 			}
 			if released != handedOut {
 				t.Errorf("released %d of %d packets", released, handedOut)

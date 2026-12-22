@@ -78,6 +78,7 @@ type Client struct {
 	nextPos uint64  // monotonic high-water mark of delivered device frames, for overlap/gap detection
 	havePos bool    // whether nextPos has been seeded by the first packet
 	posLive bool    // whether devicePosition has demonstrated a forward advance (arms overlap-skip)
+	unheard bool    // whether nextPos was seeded by a packet that fill did not deliver
 	lastHR  hresult // what the last GetBuffer returned, for stallError
 
 	// timedOut is whether the last wait of the current Read ended without an event,
@@ -283,9 +284,9 @@ func (c *Client) Start() error {
 // read plus whether audio is missing before them (which the caller counts as an
 // xrun). It blocks until at least one frame is available. It returns ErrClosed
 // when Close is called (unblocking a parked Read), an error that wraps
-// ErrDeviceGone when the endpoint is invalidated or no longer active, and one that
-// wraps ErrStalled after stallBound without a frame. buf must be a whole number of
-// frames.
+// ErrDeviceGone when the endpoint is invalidated, or when no frame arrives and it is
+// no longer active, and one that wraps ErrStalled after stallBound without a frame.
+// buf must be a whole number of frames.
 func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 	frameBytes := c.neg.blockAlign()
 	if frameBytes == 0 || len(buf) < frameBytes {
@@ -443,9 +444,10 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 		// this way is not delivered either: it seeds nextPos, and a device that
 		// runs is past it with the next one.
 		skip = pkt.frames
+		c.unheard = c.unheard || !c.havePos
 	case !c.havePos: // first packet: nothing to compare it with
 	case !c.posLive:
-		disc = pkt.flags&bufferFlagsDataDiscontinuity != 0
+		disc = pkt.flags&bufferFlagsDataDiscontinuity != 0 && !c.unheard
 	case pkt.devPos < c.nextPos: // overlap: skip frames already delivered
 		if over := c.nextPos - pkt.devPos; over >= uint64(pkt.frames) {
 			skip = pkt.frames // whole packet already delivered
@@ -454,6 +456,9 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 		}
 	case pkt.devPos > c.nextPos: // gap: device dropped frames (overrun)
 		disc = true
+	}
+	if c.unheard && c.posLive {
+		disc = true // the device has moved past the packet not delivered, so that was audio
 	}
 	// nextPos is a monotonic high-water mark; never let a re-presented earlier
 	// packet rewind it, which would re-admit already-delivered frames as a fresh
@@ -488,6 +493,7 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 			}
 		}
 		n += copied
+		c.unheard = false
 	}
 	c.releaseFn(pkt.frames)
 	return n / frameBytes, disc, nil

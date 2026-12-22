@@ -151,10 +151,10 @@ func (s *Stream) Start() error {
 // position is counted as an xrun (Xruns is bumped) but is not an error; on a driver
 // whose position does not move, the DATA_DISCONTINUITY flag counts instead. Read
 // returns ErrClosed when the stream is closed, ErrDeviceGone when the endpoint is
-// invalidated or no longer active, and a *StallError after about 5 s without a
-// frame, which includes a Read on a stream that was never started (on some drivers
-// its first Read returns one buffer of silence). Any other device error is returned
-// as-is.
+// invalidated, or when no frame arrives and it is no longer active, and a
+// *StallError after about 5 s without a frame, which includes a Read on a stream
+// that was never started (on some drivers its first Read returns one buffer of
+// silence). Any other device error is returned as-is.
 func (s *Stream) Read(buf []byte) (int, error) {
 	if s.closed.Load() {
 		return 0, ErrClosed
