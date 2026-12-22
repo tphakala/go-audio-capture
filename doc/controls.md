@@ -13,7 +13,7 @@ if err != nil {
 }
 defer c.Close()
 
-raw, err := c.SetCaptureVolumePercent(60) // linear in raw steps, returns the raw value written
+raw, err := c.SetCaptureVolumePercent(60) // linear in raw steps, returns that raw value
 switch {
 case errors.Is(err, capture.ErrControlNotFound):
     // The device has no capture volume (the AudioMoth, for one): leave the gain alone.
@@ -22,7 +22,7 @@ case errors.As(err, new(*capture.AmbiguousControlError)):
 case err != nil:
     return err
 }
-info, _ := c.CaptureVolume()
+info, _ := c.CaptureVolume() // range and dB scale; c.Get(info.ID) reads the value the driver reports
 if db, ok := info.ValueDB(raw); ok {
     log.Printf("%s = %d (%.1f dB)", info.ID, raw, db)
 }
@@ -38,4 +38,4 @@ if db, ok := info.ValueDB(raw); ok {
 
 ## Persisting controls
 
-Persist a `ControlID` (interface, device, subdevice, name, index), not its `NumID`: numeric ids are assigned in creation order and can name a different element after a driver reload or replug. Settings are not sticky: another mixer, PipeWire or `alsactl restore` can change the gain afterwards, and there is no read-back after `Set` (a driver that quantizes on write leaves a different value without an error, so call `Get`). A `Controls` handle opened from a stable id is bound to the card it verified: after an unplug it returns `ErrDeviceGone` even if another unit takes the card number. A numeric `hw:N,D` id is not verified, as with `OpenDevice`, and a control node that is missing on a present card is returned as the open error. Every other platform returns `ErrCapabilitiesUnsupported`. `gac-rec -controls`, `-set` and `-capture-volume` drive the same calls from the command line.
+Persist a `ControlID` (interface, device, subdevice, name, index), not its `NumID`: numeric ids are assigned in creation order and can name a different element after a driver reload or replug. Settings are not sticky: another mixer, PipeWire or `alsactl restore` can change the gain afterwards, and there is no read-back after `Set` (a driver that quantizes on write leaves a different value without an error, so call `Get`). `Set` and `SetCaptureVolumePercent` can also return nil on a USB card although some or all values were not written, for example while it is being unplugged ([details](errors.md#unplug-during-a-call-linux)). A `Controls` handle opened from a stable id is bound to the card it verified: after an unplug it returns `ErrDeviceGone` even if another unit takes the card number. A numeric `hw:N,D` id is not verified, as with `OpenDevice`, and a control node that is missing on a present card is returned as the open error. Every other platform returns `ErrCapabilitiesUnsupported`. `gac-rec -controls`, `-set` and `-capture-volume` drive the same calls from the command line.

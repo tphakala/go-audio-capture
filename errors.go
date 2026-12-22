@@ -46,11 +46,13 @@ var ErrDeviceInUse = errors.New("capture: device is in use by another applicatio
 // still in progress can come back as a raw errno instead of ErrDeviceGone.
 // Known cases: an ioctl that fails with EBADFD, EIO or EPIPE in Open, Start,
 // Read's recovery or a rate query is probed and returned as is when the driver
-// has not finished disconnecting the device within 100 ms, and an open of the
-// device node that fails with EIO while the driver disconnects is returned at
-// once. On Windows Open, Start and Read also return it when the audio service is
-// not running. Windows can take a few seconds to report an unplug, and a parked
-// Read returns then.
+// has not finished disconnecting the device within 100 ms, a control call that
+// fails with any errno but those of a missing element or a denied access is
+// probed the same way for up to 400 ms and otherwise keeps its error (from Set
+// this can be a *ControlValueError), and an open of the device node that fails
+// with EIO during a removal is returned at once. On Windows Open, Start and Read
+// also return it when the audio service is not running. Windows can take a few
+// seconds to report an unplug, and a parked Read returns then.
 var ErrDeviceGone = errors.New("capture: device is gone")
 
 // ErrDeviceStalled reports that the device stopped delivering audio while a check

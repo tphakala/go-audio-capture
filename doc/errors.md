@@ -23,7 +23,7 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()` 
 | Several controls match the capture volume rule (Linux) | `*AmbiguousControlError` | choose one from `List` and use `Set` |
 | Control read-only, inactive or write-locked by another application (Linux) | `*ControlAccessError` | nothing to set, or retry later if `Locked` |
 | Control value out of range, wrong count, off the step rule, unsupported type, or refused by the driver (Linux) | `*ControlValueError` (nothing written unless the driver refused) | pass a valid value |
-| Card unplugged during `OpenControls` or a control call, or a stable id's card swapped (Linux) | `ErrDeviceGone` | close, wait for the device to reappear |
+| Card unplugged during `OpenControls` or a control call, or a stable id's card swapped (Linux) | `ErrDeviceGone` ([see below](#unplug-during-a-call-linux) for a card that is still disconnecting) | close, wait for the device to reappear |
 | `Controls` used after `Close` (Linux) | `ErrClosed` | stop using it |
 | Two identical units with one serial (Linux) | `*AmbiguousDeviceError` | configure one of the listed ids |
 | Overrun: consumer too slow, or the process was paused for longer than the buffer | none: recovered and counted in `Xruns()`, on Linux with its length in `LostFrames()` | watch the counter |
@@ -45,7 +45,9 @@ Overruns, resumes after a system suspend and restarted stalls are recovered with
 
 ## Unplug during a call (Linux)
 
-`Open`, `Start`, `Read` and the rate queries return `ErrDeviceGone` for a device unplugged while they run, including while `Read` is parked or restarts the stream. Before a USB driver has finished disconnecting the device, a call can fail with a raw errno instead of `ErrDeviceGone`. In `Open`'s negotiation, `Start`, `Read`'s stream restart and the rate queries, an `EBADFD`, `EIO` or `EPIPE` is checked again every 10 ms for up to 100 ms, and the call returns `ErrDeviceGone` once the device is gone, or the error it got when the driver has not finished by then. An open of the device node that fails with `EIO` while the driver disconnects is returned at once. A read that fails with `EIO` or `EPIPE` is recovered as described above, and the recovery cap checks once.
+`Open`, `Start`, `Read`, the rate queries and the control calls return `ErrDeviceGone` for a device unplugged while they run, including while `Read` is parked or restarts the stream. Before a USB driver has finished disconnecting the device, a call can fail with a raw errno instead of `ErrDeviceGone`. In `Open`'s negotiation, `Start`, `Read`'s stream restart and the rate queries, an `EBADFD`, `EIO` or `EPIPE` is checked again every 10 ms for up to 100 ms, and the call returns `ErrDeviceGone` once the device is gone, or the error it got when the driver has not finished by then. A control call does the same for up to 400 ms, because behind a USB hub the kernel can learn of an unplug that late, and for every error from the kernel except a missing control and a denied access. A genuine failure therefore takes about 0.4 s longer to return, unless `Close` ends the wait. An open of the device node that fails with `EIO` while the driver disconnects is returned at once. A read that fails with `EIO` or `EPIPE` is recovered as described above, and the recovery cap checks once.
+
+A control call can also succeed on a card that is already unplugged, until the driver has finished disconnecting it. The USB driver caches control values and does not report every failed write, on a connected card either, so `Set` and `SetCaptureVolumePercent` can return nil although some or all values were not written. `Get` then usually returns the old value or fails; it reads the value the driver reports, which can be its cached copy.
 
 ## Platform gaps
 

@@ -144,7 +144,7 @@ func setControl(device, spec string) error {
 }
 
 // setCaptureVolume sets the capture volume to percent and prints the element,
-// the raw value written and its dB when known.
+// the raw value the call returned and its dB when known.
 func setCaptureVolume(device string, percent float64) error {
 	c, err := openControls(device)
 	if err != nil {

@@ -434,6 +434,7 @@ func TestControlsErrorClassification(t *testing.T) {
 		}
 	})
 	t.Run("EIO with a live probe keeps the errno", func(t *testing.T) {
+		stubSettleSleep(t, nil)
 		f, c := newOne()
 		f.failOp = func(op string) error {
 			if op == accessOpRead {
@@ -445,12 +446,18 @@ func TestControlsErrorClassification(t *testing.T) {
 		if !errors.Is(err, unix.EIO) || errors.Is(err, ErrDeviceGone) {
 			t.Fatalf("Get = %v, want the wrapped EIO", err)
 		}
+		if got := f.count("probe"); got != 41 {
+			t.Errorf("probed %d times, want 41 (every 10 ms for up to 400 ms)", got)
+		}
 	})
 	t.Run("ENOENT is a missing control, not a lost device", func(t *testing.T) {
-		_, c := newOne()
+		f, c := newOne()
 		err := c.Set(mixerID("Nope"), []int64{1})
 		if _, ok := errors.AsType[*ControlNotFoundError](err); !ok || errors.Is(err, ErrDeviceGone) {
 			t.Fatalf("Set = %v, want *ControlNotFoundError and not ErrDeviceGone", err)
+		}
+		if got := f.count("probe"); got != 1 {
+			t.Errorf("probed %d times, want once: the errno is the control core's own answer", got)
 		}
 	})
 	t.Run("EPERM on write is a held lock", func(t *testing.T) {
@@ -466,8 +473,12 @@ func TestControlsErrorClassification(t *testing.T) {
 		if !ok || !ae.Locked || ae.Op != "write" {
 			t.Fatalf("Set = %v, want *ControlAccessError{Locked: true}", err)
 		}
+		if got := f.count("probe"); got != 1 {
+			t.Errorf("probed %d times, want once: the errno is the control core's own answer", got)
+		}
 	})
 	t.Run("EINVAL from write is a driver rejection", func(t *testing.T) {
+		stubSettleSleep(t, nil)
 		f, c := newOne()
 		f.failOp = func(op string) error {
 			if op == accessOpWrite {
@@ -481,11 +492,11 @@ func TestControlsErrorClassification(t *testing.T) {
 			t.Fatalf("Set = %v, want *ControlValueError carrying the values and range", err)
 		}
 	})
-	t.Run("EINVAL with a dead probe is device gone", func(t *testing.T) {
+	t.Run("EPERM with a dead probe is device gone", func(t *testing.T) {
 		f, c := newOne()
 		f.failOp = func(op string) error {
 			if op == accessOpWrite {
-				return wrapErrno(unix.EINVAL)
+				return wrapErrno(unix.EPERM)
 			}
 			return nil
 		}
@@ -507,6 +518,56 @@ func TestControlsErrorClassification(t *testing.T) {
 			t.Fatalf("Get = %v, want ErrClosed", err)
 		}
 	})
+}
+
+// TestControlsRemovalInProgressIsDeviceGone: the control device answers the probe
+// until the driver has finished disconnecting the card. Until then snd-usb-audio
+// fails a call with EIO, a USB Audio Class 1 card with EINVAL for any failed
+// transfer, and a class 2 card with the host controller's own error. The card
+// goes at the last probe, 400 ms after the failure.
+func TestControlsRemovalInProgressIsDeviceGone(t *testing.T) {
+	for _, errno := range []unix.Errno{unix.EIO, unix.EPROTO, unix.EINVAL} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			waits := stubSettleSleep(t, nil)
+			probes := 0
+			probe := answersThenGone(&probes, 40)
+			f := &fakeCtl{probeFn: func() error { probes++; return probe() }}
+			f.vol(micVol, 0, 10, 0, 1)
+			f.failOp = func(op string) error {
+				if op == accessOpWrite {
+					return wrapErrno(errno)
+				}
+				return nil
+			}
+			err := newTestControls(f).Set(mixerID(micVol), []int64{3})
+			if !errors.Is(err, ErrDeviceGone) || *waits != 40 {
+				t.Errorf("Set = %v after %d waits, want ErrDeviceGone after 40", err, *waits)
+			}
+		})
+	}
+}
+
+// TestControlsErrorWithoutErrnoIsProbedOnce covers the errors internal/alsa makes up
+// itself: no driver returned them, so there is no removal to wait for.
+func TestControlsErrorWithoutErrnoIsProbedOnce(t *testing.T) {
+	waits := stubSettleSleep(t, nil)
+	want := errors.New("alsa: element list kept changing")
+	f := &fakeCtl{failOp: func(string) error { return want }}
+	if _, err := newTestControls(f).List(); !errors.Is(err, want) || f.count("probe") != 1 || *waits != 0 {
+		t.Errorf("List = %v after %d probes and %d waits, want the error itself after one probe", err, f.count("probe"), *waits)
+	}
+}
+
+// TestControlsProbeENXIOIsNotARemoval: ENXIO is a gone device on a PCM fd
+// (alsa.IsDeviceGone) but not on a control fd, where only ENODEV is.
+func TestControlsProbeENXIOIsNotARemoval(t *testing.T) {
+	f := &fakeCtl{
+		failOp:  func(string) error { return wrapErrno(unix.EIO) },
+		probeFn: func() error { return wrapErrno(unix.ENXIO) },
+	}
+	if _, err := newTestControls(f).List(); !errors.Is(err, unix.EIO) || errors.Is(err, ErrDeviceGone) {
+		t.Errorf("List = %v, want the wrapped EIO", err)
+	}
 }
 
 func TestControlsAfterUnplug(t *testing.T) {
@@ -953,6 +1014,7 @@ func TestControlsListToleratesMissingOrOversizedTLV(t *testing.T) {
 }
 
 func TestControlsListErrorsOnBrokenTLVOrItems(t *testing.T) {
+	stubSettleSleep(t, nil)
 	t.Run("TLV read fails with EIO", func(t *testing.T) {
 		f := &fakeCtl{}
 		v := f.vol("Mic Capture Volume", 0, 10, 0, 1)

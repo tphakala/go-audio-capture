@@ -116,6 +116,16 @@ const (
 // gone. Only with a live probe do the element errnos keep their meaning: ENOENT
 // is a missing element and ENXIO a missing TLV, neither of which is a lost
 // device (so alsa.IsDeviceGone is deliberately not used here).
+//
+// The probe answers until the driver has disconnected the card, so it is repeated
+// (settleProbe) for every errno but ENOENT and EPERM, the control core's own
+// answers. There is no short list of what a removal gives: snd-usb-audio fails a
+// call with EIO once it shuts the card down, and before that the transfer fails
+// with whatever the host controller reports (EPROTO, EILSEQ, ETIME, EPIPE), which
+// a USB Audio Class 1 card turns into EINVAL. On Set that would read as a refused
+// value. A genuine failure pays for it by coming back about 400 ms later
+// (ctlSettleWaits). An error without an errno was made up in internal/alsa, so it
+// is probed once.
 func (c *Controls) classify(id ControlID, op int, err error) error {
 	if c.closed.Load() || errors.Is(err, unix.EBADF) {
 		return ErrClosed
@@ -123,7 +133,12 @@ func (c *Controls) classify(id ControlID, op int, err error) error {
 	if alsa.IsCtlGone(err) {
 		return ErrDeviceGone
 	}
-	perr := c.h.Probe()
+	var perr error
+	if errno, ok := errors.AsType[unix.Errno](err); ok && errno != unix.ENOENT && errno != unix.EPERM {
+		perr = settleProbe(c.h, ctlSettleWaits)
+	} else {
+		perr = c.h.Probe()
+	}
 	if c.closed.Load() {
 		return ErrClosed
 	}
@@ -322,7 +337,10 @@ func (c *Controls) Get(id ControlID) ([]int64, error) {
 // built with CONFIG_SND_CTL_INPUT_VALIDATION; a refused value is a
 // *ControlValueError and nothing is written. There is no read-back: a driver
 // that quantizes the value on write leaves a different value without an error,
-// so call Get to see it.
+// so call Get to see it. A nil error does not prove that the value reached the
+// device either: snd-usb-audio does not report every failed write, so Set can
+// return nil although some or all values were not written, for example while a
+// card is being unplugged. Get then usually returns the old value or fails.
 func (c *Controls) Set(id ControlID, values []int64) error {
 	eid, info, err := c.lookup(id)
 	if err != nil {
@@ -416,8 +434,10 @@ func (c *Controls) CaptureVolume() (ControlInfo, error) {
 // of its raw range, mapped linearly in raw steps: Min plus the rounded (half away
 // from zero) share of Max-Min, moved to the nearest value that satisfies the
 // element's step rule (the lower one on a tie). It writes that raw value to
-// every one of the element's values and returns it. The mapping is linear in raw
-// steps, not in dB; use CaptureVolume and ValueDB to see the resulting gain.
+// every one of the element's values and returns it; as with Set, a nil error does
+// not prove that the value reached the device. The mapping is linear in raw
+// steps, not in dB: ValueDB of the element CaptureVolume describes converts it,
+// and Get reads the value the driver reports, which can be its cached copy.
 func (c *Controls) SetCaptureVolumePercent(percent float64) (raw int64, err error) {
 	if c.closed.Load() {
 		return 0, ErrClosed
