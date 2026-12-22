@@ -346,13 +346,14 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 // says nothing either way, so stallBound decides. The caller holds c.mu.
 func (c *Client) checkActive() error {
 	state, err := c.stateFn()
-	if err == nil && state != deviceStateActive {
-		err = fmt.Errorf("wasapi: IMMDevice::GetState: state 0x%X: %w", state, ErrDeviceGone)
-	}
-	if errors.Is(err, ErrDeviceGone) {
+	switch {
+	case errors.Is(err, ErrDeviceGone):
 		return err
+	case err == nil && state != deviceStateActive:
+		return fmt.Errorf("wasapi: IMMDevice::GetState: state 0x%X: %w", state, ErrDeviceGone)
+	default:
+		return nil
 	}
-	return nil
 }
 
 // stallError is the error of a Read that got no frame for stallBound. It names
@@ -617,8 +618,7 @@ func (c *Client) releaseBuffer(frames uint32) {
 }
 
 // reactivate releases the current IAudioClient and activates a fresh one from
-// the retained IMMDevice, for the retries of initializeStream (a client that
-// failed Initialize cannot be re-initialized).
+// the retained IMMDevice, for the retries of initializeStream.
 func (c *Client) reactivate() error {
 	release(c.client)
 	client, err := activateAudioClient(c.device)

@@ -54,22 +54,23 @@ func benchClientSilent(frames uint32, bufFrames int) (c *Client, buf []byte) {
 const (
 	allocWindows     = 8       // measurement windows; the MINIMUM across them is the verdict
 	allocWindowIters = 128_000 // reads per window
+	allocWaitIters   = 10_000  // the same when every read makes a real wait; a regression there allocates once per read
 	allocSlack       = 1000    // pass ceiling for the minimum window
 )
 
 // minMallocsPerWindow reports the FEWEST heap allocations read(buf) performs
-// across any one of allocWindows measurement windows. Taking the minimum makes
+// across any one of allocWindows measurement windows of iters reads. Taking the minimum makes
 // the guard immune to sporadic background allocation (GC workers, sysmon): a
 // truly alloc-free path yields at least one clean window, whereas a per-read
 // regression allocates in every window, so its minimum is still ~iters/2. It
 // pins the runtime to a single P (as testing.AllocsPerRun does) and reads
 // runtime.MemStats directly rather than using testing.AllocsPerRun, whose integer
 // division truncates a sub-1.0 average (e.g. the ~0.5/op pre-fix carry regression)
-// to zero and would hide it. A positive-control fill first proves the measured
+// to zero and would hide it. A positive-control read first proves the measured
 // path actually delivers audio, so a zero-alloc pass cannot be a vacuous early
-// return, and every fill's error is checked so a path that bailed out early cannot
+// return, and every read's error is checked so a path that bailed out early cannot
 // masquerade as allocation-free.
-func minMallocsPerWindow(tb testing.TB, read func([]byte) (int, bool, error), buf []byte) uint64 {
+func minMallocsPerWindow(tb testing.TB, iters int, read func([]byte) (int, bool, error), buf []byte) uint64 {
 	tb.Helper()
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	if frames, _, err := read(buf); err != nil || frames == 0 {
@@ -80,7 +81,7 @@ func minMallocsPerWindow(tb testing.TB, read func([]byte) (int, bool, error), bu
 		var m0, m1 runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&m0)
-		for range allocWindowIters {
+		for range iters {
 			if _, _, err := read(buf); err != nil {
 				tb.Fatalf("read: %v", err)
 			}
@@ -98,7 +99,7 @@ func minMallocsPerWindow(tb testing.TB, read func([]byte) (int, bool, error), bu
 // runs the capture data path with no heap allocation.
 func TestFillZeroAllocSteadyState(t *testing.T) {
 	c, buf := benchClient(480, 480)
-	if got := minMallocsPerWindow(t, c.fill, buf); got > allocSlack {
+	if got := minMallocsPerWindow(t, allocWindowIters, c.fill, buf); got > allocSlack {
 		t.Errorf("steady-state fill allocated %d times in its cleanest window (ceiling %d), want ~0", got, allocSlack)
 	}
 }
@@ -111,7 +112,7 @@ func TestFillZeroAllocSteadyState(t *testing.T) {
 func TestFillZeroAllocOverflow(t *testing.T) {
 	c, buf := benchClient(480, 240) // buf holds half a packet: carry every read
 	warmCarry(t, c, buf)
-	if got := minMallocsPerWindow(t, c.fill, buf); got > allocSlack {
+	if got := minMallocsPerWindow(t, allocWindowIters, c.fill, buf); got > allocSlack {
 		t.Errorf("overflow fill allocated %d times in its cleanest window (ceiling %d), want ~0 (carry buffer must be reused)", got, allocSlack)
 	}
 }
@@ -122,7 +123,7 @@ func TestFillZeroAllocOverflow(t *testing.T) {
 func TestFillZeroAllocSilentOverflow(t *testing.T) {
 	c, buf := benchClientSilent(480, 240)
 	warmCarry(t, c, buf)
-	if got := minMallocsPerWindow(t, c.fill, buf); got > allocSlack {
+	if got := minMallocsPerWindow(t, allocWindowIters, c.fill, buf); got > allocSlack {
 		t.Errorf("silent-overflow fill allocated %d times in its cleanest window (ceiling %d), want ~0", got, allocSlack)
 	}
 }
@@ -145,7 +146,7 @@ func TestReadZeroAllocWait(t *testing.T) {
 	if err := windows.SetEvent(c.events[eventAudio]); err != nil { // manual-reset here: every wait returns at once
 		t.Fatal(err)
 	}
-	if got := minMallocsPerWindow(t, c.Read, buf); got > allocSlack {
+	if got := minMallocsPerWindow(t, allocWaitIters, c.Read, buf); got > allocSlack {
 		t.Errorf("Read with a wait allocated %d times in its cleanest window (ceiling %d), want ~0", got, allocSlack)
 	}
 }
