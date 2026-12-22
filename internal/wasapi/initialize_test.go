@@ -12,13 +12,15 @@ import (
 const hrAlreadyInitialized hresult = 0x88890002
 
 // fakeInitializer scripts initializeStream's calls. Like a real client it refuses
-// a second Initialize until it is activated again.
+// a second Initialize until it is activated again, and only a client that had one
+// knows the aligned size.
 type fakeInitializer struct {
 	defPer, minPer int64
 	periodsErr     error
 	hrs            []hresult // result of each Initialize; the last one repeats
 	frames         uint32
 	framesErr      error
+	reactivateErr  error
 
 	durs []int64
 	used bool
@@ -37,8 +39,17 @@ func (f *fakeInitializer) initialize(_ *waveFormatExtensible, dur int64) hresult
 	return f.hrs[min(len(f.durs), len(f.hrs))-1]
 }
 
-func (f *fakeInitializer) bufferFrames() (uint32, error) { return f.frames, f.framesErr }
-func (f *fakeInitializer) reactivate() error             { f.used = false; return nil }
+func (f *fakeInitializer) bufferFrames() (uint32, error) {
+	if !f.used {
+		return 0, &hresultError{HR: hrNotInitialized}
+	}
+	return f.frames, f.framesErr
+}
+
+func (f *fakeInitializer) reactivate() error {
+	f.used = false
+	return f.reactivateErr
+}
 
 func TestInitializeStream(t *testing.T) {
 	gone := &hresultError{HR: hrDeviceInvalidated}
@@ -60,6 +71,10 @@ func TestInitializeStream(t *testing.T) {
 		{"GetDevicePeriod fails", fakeInitializer{periodsErr: gone, hrs: []hresult{sOK}},
 			nil, hrDeviceInvalidated},
 		{"GetBufferSize fails", fakeInitializer{defPer: 100_000, framesErr: gone, hrs: []hresult{hrBufferSizeNotAligned}},
+			[]int64{100_000}, hrDeviceInvalidated},
+		{"reactivation for a longer period fails", fakeInitializer{defPer: 100_000, reactivateErr: gone, hrs: []hresult{hrInvalidDevicePeriod}},
+			[]int64{100_000}, hrDeviceInvalidated},
+		{"reactivation for the aligned period fails", fakeInitializer{defPer: 100_000, frames: 1056, reactivateErr: gone, hrs: []hresult{hrBufferSizeNotAligned}},
 			[]int64{100_000}, hrDeviceInvalidated},
 	}
 	for _, tt := range tests {
