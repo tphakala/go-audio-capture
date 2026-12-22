@@ -80,10 +80,10 @@ var clockNow = func(id int32) int64 {
 // Shortfall check parameters. The hardware pointer of some drivers advances
 // slower than real time for a small period geometry, so ReadI keeps succeeding on
 // a pointer that is already short and no errno ever reports it. Read therefore
-// compares the frames it delivered with the wall-clock time that passed. The
+// compares the frames the device captured with the time it ran. The
 // window is at least minShortfallWindow and 20 buffers long: the buffer's worth
-// of frames that may sit unread is the check's slack, and at 20 buffers it is 5%
-// of the window, half the 10% tolerance, so a large buffer cannot hide a loss.
+// of frames that may sit unread is the fixed part of the slack, and at 20 buffers
+// it is 5% of the window, half the 10% tolerance, so a large buffer cannot hide a loss.
 const (
 	minShortfallWindow  = 2 * int64(time.Second)
 	shortfallWindowBufs = 20
@@ -102,10 +102,13 @@ type Stream struct {
 	closed     atomic.Bool
 
 	// Shortfall window, touched only by Read (single-consumer). See checkShortfall.
-	window    int64 // window length in ns: max(2 s, 20 x buffer duration)
-	winOn     bool  // the window has started (lazily, at a successful read)
-	winStart  int64 // entry of the ReadI that opened the window
+	window    int64 // window length in ns of run time: max(2 s, 20 x buffer duration)
+	winOn     bool  // a run is open (lazily, at a successful read)
+	winStart  int64 // entry of the ReadI that opened the run
 	winFrames int64 // frames returned by that ReadI and the ones after it
+	ranNs     int64 // length of the runs this window already holds, each ended at a known stop
+	ranFrames int64 // frames captured in them
+	ranStops  int64 // how many they are
 
 	// Loss accounting, set by Start before the first Read and touched only by Read
 	// after that. See countLost.
@@ -384,13 +387,15 @@ func (s *Stream) Start() error {
 // without any frames being delivered, returns a *StallError (which unwraps to
 // ErrDeviceStalled and to the last errno); if one PVERSION probe at that point
 // finds the device gone, it returns ErrDeviceGone instead. Read also compares
-// the frames it delivers with wall-clock time: over a window of at least 2 s
-// (and 20 buffers) it returns a *ShortfallError, which also unwraps to
-// ErrDeviceStalled, when the device delivered more than 10% plus one buffer
+// the frames the device captures with the time it runs: over a window of at least
+// 2 s (and 20 buffers) it returns a *ShortfallError, which also unwraps to
+// ErrDeviceStalled, when the device captured more than 10% plus one buffer
 // fewer frames than the rate implies (a period geometry the driver accepts can
 // make its hardware pointer run slower than real time without any overrun, and
 // delivery can stop for longer than that and go on with no error). The window
-// starts at the first successful Read and restarts after every recovery. Read
+// starts at the first successful Read and goes on across overruns and suspends,
+// without the time they took; ShortfallError has the exact limit and what the
+// check cannot judge. Read
 // returns ErrClosed when the stream is closed and ErrDeviceGone when the device
 // disappears (e.g. a USB capture device unplugged mid-stream, including while
 // Read is parked in the driver or while it restarts the stream); an error a
@@ -435,8 +440,12 @@ func (s *Stream) Read(buf []byte) (int, error) {
 			case s.qAt == 0:
 				unread = s.askUnread()
 			}
-			if serr := s.checkShortfall(entered, n); serr != nil {
-				return 0, serr
+			// The first ReadI after a recovery also waited for the device to start
+			// capturing again, so the next one opens the run.
+			if recoveries == 0 {
+				if serr := s.checkShortfall(entered, n); serr != nil {
+					return 0, serr
+				}
 			}
 			s.noteQueue(returned, n, unread)
 			return n, nil
@@ -454,7 +463,9 @@ func (s *Stream) Read(buf []byte) (int, error) {
 			stalls++
 		}
 		if recoveries == 0 {
-			brk = s.breakPoint(stall)
+			var stopped bool
+			brk, stopped = s.breakPoint(stall)
+			s.endRun(brk, stopped)
 		}
 		recoveries++
 		if rerr := s.pcm.Recover(err); rerr != nil {
@@ -463,47 +474,75 @@ func (s *Stream) Read(buf []byte) (int, error) {
 			// an errno removalConfirmed confirms (see terminalError).
 			return 0, s.terminalError(rerr)
 		}
-		// A restart or resume is a discontinuity the window must not span: frames
-		// lost to an overrun, or time the caller spent away, are not the device
-		// running slow.
-		s.winOn = false
 		s.xruns.Add(1)
 	}
 }
 
+// endRun ends the current run of the shortfall check at brk, where delivery broke
+// (see breakPoint). At a known stop the device had captured the frames returned
+// until then plus the ones unread there, and the run counts towards the window.
+// Without a known stop (a stall, a stamp that is not the stop,
+// a failed STATUS, a suspend that follows an overrun) nothing says how long the
+// device ran, so this run is dropped and the ones before it stay.
+func (s *Stream) endRun(brk position, stopped bool) {
+	if s.winOn && stopped {
+		s.ranNs += brk.at - s.winStart
+		s.ranFrames += s.winFrames + brk.unread
+		s.ranStops++
+	}
+	s.winOn = false
+}
+
 // checkShortfall accounts n frames returned by a successful ReadI that was entered
-// at entered and, once a window has elapsed, returns a *ShortfallError when the
-// stream fell short of its rate by more than the buffer plus the tolerance. The
-// window starts at the first successful read, not at Open or Start: a stream read without Start, or one that
-// sat idle before its first Read, would otherwise look like a long stretch with
-// nothing delivered. It restarts after every evaluation and after every Recover.
-// Frames that arrive while the caller is away from Read stay in the ring and the
-// next Read returns them, so a slow consumer does not trip it; one that is away
-// longer than the buffer gets an overrun, and the Recover restarts the window.
+// at entered and, once the device has run for a window, returns a *ShortfallError
+// when it fell short of its rate by more than the tolerance plus the slack. A run
+// goes from the entry of one ReadI to the entry of another, or to the stop that
+// ends it (endRun), and the window adds runs up, so overruns that come more often
+// than the window do not restart the check. The time between runs is not judged:
+// the caller was away or the system asleep. The window restarts after every
+// evaluation.
 //
-// A window runs from the entry of one ReadI to the entry of another, and holds the
-// frames of every ReadI in between: those of the one just entered belong to the
-// next window. The return time would not do, because a process paused inside ReadI
-// (SIGSTOP, the freezer) gets its frames only after the pause. The ring overran
-// meanwhile, and the next ReadI fails with EPIPE, so no window spans the pause.
-// The price is that a gap is seen by the read after the one that waited.
+// A run opens at the first successful read, not at Open or Start: a stream read
+// without Start, or one that sat idle before its first Read, would otherwise look
+// like a long stretch with nothing delivered. After a recovery it opens at the
+// second one (see Read), so a stream that stops after every read is never judged.
+// Frames that arrive while the caller is away from Read stay in the ring and the
+// next Read returns them, so a slow consumer does not trip it; the ones that
+// already wait when a run opens count in the device's favor, a buffer at most.
+//
+// The frames of the ReadI just entered belong to the next window. The return time
+// would not do, because a process paused inside ReadI (SIGSTOP, the freezer) gets
+// its frames only after the pause. The ring overran meanwhile, and the next ReadI
+// fails with EPIPE, so the run ends at the stop and not after the pause. The price
+// is that a gap is seen by the read after the one that waited.
+//
+// The slack is the buffer, whose frames may not have been read yet, plus one period
+// for every stop: the unread count at a stop can be up to a period old, because a
+// suspend does not update the hardware pointer, and an overrun is stamped only when
+// the driver reports it. The price is that every run can hide that period plus the
+// frames that waited when it opened. A device at 0.65 of its rate goes unseen when
+// every run is shorter than about five times the two together. When the ring is empty
+// as the run opens that is about five periods, which takes a buffer of 2 or 3
+// periods. Reads of less than a period can leave part of one waiting, which reaches
+// somewhat larger buffers, and a consumer that is still behind reaches any buffer.
 //
 // Everything is int64 integer arithmetic, with no clock read of its own and no
 // allocation on the passing path.
 func (s *Stream) checkShortfall(entered int64, n int) error {
 	if !s.winOn {
-		s.winOn, s.winStart, s.winFrames = true, entered, int64(n)
-		return nil
+		s.winOn, s.winStart, s.winFrames = true, entered, 0
 	}
-	elapsed := entered - s.winStart
+	elapsed := s.ranNs + entered - s.winStart
 	if elapsed < s.window {
 		s.winFrames += int64(n)
 		return nil
 	}
 	expected := framesIn(elapsed, s.cfg.Rate)
-	delivered := s.winFrames
+	delivered := s.ranFrames + s.winFrames
+	slack := int64(s.cfg.BufferFrames) + s.ranStops*int64(s.cfg.PeriodFrames)
+	s.ranNs, s.ranFrames, s.ranStops = 0, 0, 0
 	s.winStart, s.winFrames = entered, int64(n)
-	if delivered+int64(s.cfg.BufferFrames) >= expected-expected*shortfallTolPercent/100 {
+	if delivered+slack >= expected-expected*shortfallTolPercent/100 {
 		return nil
 	}
 	// Same classification as a recovery that keeps failing: one probe separates a
