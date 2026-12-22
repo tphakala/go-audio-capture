@@ -4,6 +4,7 @@ package capture
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"sync/atomic"
 	"time"
@@ -396,7 +397,7 @@ func (s *Stream) Start() error {
 // Read is parked in the driver or while it restarts the stream); an error a
 // removal can produce is first probed for up to 100 ms, so it can take that
 // long to return (see ErrDeviceGone for a removal still in progress). Any other
-// unrecoverable error is returned unchanged. Any returned error leaves the
+// unrecoverable error wraps the errno and names the ioctl. Any error leaves the
 // stream unusable (a short read, fewer frames than requested, is not an error
 // and returns a nil error): the caller must Close it (Read does not release the
 // device fd on its own) and, to resume, Open a new stream.
@@ -444,7 +445,7 @@ func (s *Stream) Read(buf []byte) (int, error) {
 		// Only errnos Recover can act on count against the budget; anything
 		// else (a Close, an unplug, a state error) is classified at once.
 		if s.closed.Load() || !alsa.IsRecoverable(err) {
-			return 0, s.terminalError(err)
+			return 0, s.terminalError(fmt.Errorf("capture: READI_FRAMES: %w", err))
 		}
 		stall := errors.Is(err, unix.EIO)
 		if recoveries == maxRecoveriesWithoutData || (stall && stalls == maxStallRestarts) {
@@ -562,7 +563,7 @@ func (s *Stream) stallError(recoveries int, err error) error {
 	return &StallError{Recoveries: recoveries, Err: err}
 }
 
-// The removal windows removalConfirmed waits out: snd-usb-audio's disconnect
+// The removal windows settleProbe waits out: snd-usb-audio's disconnect
 // sets chip->shutdown, waits for the callers inside snd_usb_lock_shutdown to
 // drop their references, and only then calls snd_card_disconnect; the USB core
 // marks the device NOTATTACHED before it tells the driver at all. Both are
@@ -570,9 +571,16 @@ func (s *Stream) stallError(recoveries int, err error) error {
 // an order of magnitude of margin while keeping the delay of a genuine
 // non-removal error short. The step matches the RESUME retry wait and bounds how
 // long a Close during the wait goes unseen. settleSleep is a test seam.
+//
+// A control transfer fails earlier, as soon as the device is gone and before the
+// kernel knows. Behind a hub the kernel learns of it from the hub's status
+// endpoint, which high-speed hubs usually have polled every 256 ms (bInterval
+// 12; by specification, not measured), so controls wait up to 400 ms, which
+// leaves margin for the disconnect itself.
 const (
-	settleWaits = 10
-	settleStep  = 10 * time.Millisecond
+	settleWaits    = 10
+	ctlSettleWaits = 40
+	settleStep     = 10 * time.Millisecond
 )
 
 var settleSleep = func() { time.Sleep(settleStep) }
@@ -585,29 +593,32 @@ var settleSleep = func() { time.Sleep(settleStep) }
 // before the driver's disconnect runs, START fails with EPIPE (usb_submit_urb
 // returns ENODEV, which the endpoint code reports as EPIPE). EBADFD is also what
 // a parked READI_FRAMES gets once the PCM is DISCONNECTED, which the first probe
-// already sees. For these errnos it probes, and while the probe answers it waits
-// settleStep and probes again, up to settleWaits times. Any probe failure ends
-// the wait, including the EBADF a Close causes through the PCM's guard, so a
-// Close is seen within one step. It must run before p is closed: a probe on a
-// closed PCM fails with EBADF, which does not read as gone. An error no probe
-// confirms returns false, and the caller returns it unchanged.
+// already sees. It must run before p is closed: a probe on a closed PCM fails with
+// EBADF, which does not read as gone. An error no probe confirms returns false,
+// and the caller returns it unchanged.
 func removalConfirmed(p prober, err error) bool {
 	if !errors.Is(err, unix.EBADFD) && !errors.Is(err, unix.EIO) && !errors.Is(err, unix.EPIPE) {
 		return false
 	}
+	return probeShowsGone(settleProbe(p, settleWaits))
+}
+
+// settleProbe probes p, and while the probe answers waits settleStep and probes
+// again, up to maxWaits times. It returns the first probe error, or nil when
+// every probe answered. Any probe failure ends the wait, including the EBADF a
+// Close causes through the guard on the fd, so a Close is seen within one step.
+func settleProbe(p prober, maxWaits int) error {
 	for waits := 0; ; waits++ {
-		if perr := p.Probe(); perr != nil {
-			return probeShowsGone(perr)
-		}
-		if waits == settleWaits {
-			return false
+		if err := p.Probe(); err != nil || waits >= maxWaits {
+			return err
 		}
 		settleSleep()
 	}
 }
 
-// prober is the one method removalConfirmed and deviceDisconnected need; both
-// the stream seam (pcm) and the capability-query seam (ratePCM) satisfy it.
+// prober is the one method settleProbe and deviceDisconnected need; the seams of
+// the stream (pcm), the capability queries (ratePCM) and the controls (ctlHandle)
+// satisfy it.
 type prober interface{ Probe() error }
 
 // deviceDisconnected reports whether one PVERSION probe shows the device gone.

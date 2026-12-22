@@ -5,6 +5,7 @@ package capture
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,10 +74,14 @@ func stubSettleSleep(t *testing.T, fn func()) *int {
 
 // TestSettleSleepWaitsOneStep pins the production wait between removal probes.
 // Tests that reach the settle loop replace it with stubSettleSleep, but the
-// documented bound (a probe every 10 ms for up to 100 ms) holds only if the real
-// wait lasts a full settleStep. Only the lower bound is checked, so a loaded
-// machine cannot fail it.
+// documented bounds (a probe every 10 ms for up to 100 ms, or 400 ms for a
+// control call) hold only if the step is 10 ms and the real wait lasts a full
+// one. Only the lower bound of the wait is checked, so a loaded machine cannot fail
+// it.
 func TestSettleSleepWaitsOneStep(t *testing.T) {
+	if settleStep != 10*time.Millisecond {
+		t.Errorf("settleStep = %v, want 10 ms", settleStep)
+	}
 	start := time.Now()
 	settleSleep()
 	if got := time.Since(start); got < settleStep {
@@ -225,8 +230,13 @@ func TestReadParkedUnplugIsErrDeviceGone(t *testing.T) {
 				if !errors.Is(err, ErrDeviceGone) {
 					t.Errorf("Read = %v, want ErrDeviceGone", err)
 				}
-			} else if !errors.Is(err, unix.EBADFD) || errors.Is(err, ErrDeviceGone) || errors.Is(err, ErrClosed) {
-				t.Errorf("Read = %v, want the original EBADFD", err)
+			} else {
+				if !errors.Is(err, unix.EBADFD) || errors.Is(err, ErrDeviceGone) || errors.Is(err, ErrClosed) {
+					t.Errorf("Read = %v, want the original EBADFD", err)
+				}
+				if !strings.HasPrefix(err.Error(), "capture: READI_FRAMES: ") {
+					t.Errorf("Read = %q, want the capture prefix and the name of the ioctl", err)
+				}
 			}
 			if fp.probes != tt.wantProbes || *waits != tt.wantProbes-1 || len(recovered) != 0 {
 				t.Errorf("probes = %d, waits = %d, Recover calls = %d, want %d, %d and 0",
@@ -263,7 +273,7 @@ func TestReadRecoverFailureSettlesRemoval(t *testing.T) {
 		{"EIO / answers, then ENODEV", unix.EIO, 1, 2},
 		{"EBADFD / answers, then ENODEV", unix.EBADFD, 1, 2},
 		{"EPIPE / answers, then ENODEV", unix.EPIPE, 1, 2},
-		{"EIO / always answers", unix.EIO, -1, settleWaits + 1},
+		{"EIO / always answers", unix.EIO, -1, 11},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			waits := stubSettleSleep(t, nil)
@@ -445,7 +455,7 @@ func TestStallErrorMessage(t *testing.T) {
 
 // TestReadUnrecoverableAfterRecoveriesIsClassified pins that the recovery
 // budget counts only errnos Recover can handle: a ninth failure in one gap that
-// is not recoverable is classified at once (ErrDeviceGone for an unplug, the raw
+// is not recoverable is classified at once (ErrDeviceGone for an unplug, its own
 // errno otherwise), never reported as a stall.
 func TestReadUnrecoverableAfterRecoveriesIsClassified(t *testing.T) {
 	cases := []struct {
@@ -461,10 +471,10 @@ func TestReadUnrecoverableAfterRecoveriesIsClassified(t *testing.T) {
 				t.Errorf("Read = %v, want ErrDeviceGone", err)
 			}
 		}},
-		{"EINVAL is returned raw", unix.EINVAL, nil, 0, func(t *testing.T, err error) {
+		{"EINVAL is kept", unix.EINVAL, nil, 0, func(t *testing.T, err error) {
 			t.Helper()
 			if !errors.Is(err, unix.EINVAL) || errors.Is(err, ErrDeviceGone) || errors.Is(err, ErrClosed) {
-				t.Errorf("Read = %v, want the raw EINVAL", err)
+				t.Errorf("Read = %v, want the original EINVAL", err)
 			}
 			if _, ok := errors.AsType[*StallError](err); ok {
 				t.Errorf("Read = %v, want no *StallError", err)
@@ -479,7 +489,7 @@ func TestReadUnrecoverableAfterRecoveriesIsClassified(t *testing.T) {
 		{"EBADFD with probe answering", &recoverError{unix.EBADFD}, nil, settleWaits + 1, func(t *testing.T, err error) {
 			t.Helper()
 			if !errors.Is(err, unix.EBADFD) || errors.Is(err, ErrDeviceGone) || errors.Is(err, ErrDeviceStalled) {
-				t.Errorf("Read = %v, want the raw EBADFD", err)
+				t.Errorf("Read = %v, want the original EBADFD", err)
 			}
 		}},
 	}
