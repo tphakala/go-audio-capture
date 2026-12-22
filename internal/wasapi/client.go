@@ -423,8 +423,8 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 	// evaluated BEFORE the skip so a packet that both advances and overlaps still
 	// gets its overlapping prefix skipped. Some drivers report a constant position
 	// (e.g. always 0): they never advance, posLive never arms, and every packet is
-	// delivered as long as events announce it, rather than being dropped as a
-	// false overlap (which would silence the stream).
+	// delivered unless the wait before it timed out, rather than being dropped as
+	// a false overlap (which would silence the stream).
 	if c.havePos && end > c.nextPos {
 		c.posLive = true
 	}
@@ -434,13 +434,14 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 	disc, skip := false, uint32(0)
 	switch {
 	case c.timedOut && !c.posLive:
-		// Some drivers hand out the buffer again without an event, once per
-		// GetBuffer that follows a timed-out wait (measured on an HDA endpoint: a
-		// full buffer of silence with an unmoved position, also on a stream that
-		// was never started). Delivered, it would be made-up audio and would keep
-		// Read from ever reaching stallBound. Only an advance of the position tells
-		// it from audio, so a first packet found this way is not delivered either:
-		// it seeds nextPos, and a device that runs is past it with the next one.
+		// Some drivers hand out the buffer again without an event. On an HDA
+		// endpoint with a stream that was never started, GetBuffer calls alternate
+		// between BUFFER_EMPTY and a full buffer of silence with an unmoved
+		// position, however long the caller waits (measured). Delivered, it would
+		// be made-up audio and would keep Read from ever reaching stallBound. Only
+		// an advance of the position tells it from audio, so a first packet found
+		// this way is not delivered either: it seeds nextPos, and a device that
+		// runs is past it with the next one.
 		skip = pkt.frames
 	case !c.havePos: // first packet: nothing to compare it with
 	case !c.posLive:
