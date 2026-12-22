@@ -23,8 +23,9 @@
 //
 // COM is initialized multithreaded (MTA) once per process; a host that already
 // initialized STA is tolerated (RPC_E_CHANGED_MODE). Capture is event-driven:
-// Read blocks on the audio-ready event and a close event, so Close unblocks a
-// parked Read. The whole COM surface is six interfaces: IMMDeviceEnumerator,
+// Read waits on the audio-ready event and a close event, so Close unblocks a
+// parked Read. One wait lasts at most a second; after a timeout Read asks GetBuffer
+// and then the endpoint state, so a lost or silent endpoint ends it too. The whole COM surface is six interfaces: IMMDeviceEnumerator,
 // IMMDeviceCollection, IMMDevice, IPropertyStore, IAudioClient, and
 // IAudioCaptureClient.
 package wasapi

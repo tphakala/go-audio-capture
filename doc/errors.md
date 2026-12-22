@@ -9,9 +9,12 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()` 
 | Period geometry refused (Linux) | `*GeometryError` from `Open` (wraps the driver's errno; `ENOMEM` when the buffer cannot be allocated); `SupportedRatesVerified` returns that `ENOMEM` unchanged | pass other `PeriodFrames`/`Periods`/`BufferFrames` (the count asked for is the larger of `Periods` and what `BufferFrames` needs, so lower both for a smaller buffer), or another rate or format; on `ENOMEM` a smaller buffer, or retry later; `SupportedRatesVerified` lists the rates that commit at the default geometry |
 | Non-negative period below 1 ms, fewer than 2 periods, or buffer below 20 ms requested (Linux) | none: raised before negotiation; the device may still grant less, and `Negotiated` reports the result | read `Negotiated` |
 | Negative `PeriodFrames`, `Periods` or `BufferFrames`, or one of these, `Rate` or `Channels` above 2147483647 (Linux; `Channels` also in `SupportedRates` and `SupportedRatesVerified`) | `*ConfigError` | fix the configuration |
+| `Rate` or `Channels` too large for the WASAPI format header (Windows; at most 65535 bytes per frame and 4294967295 bytes per second) | `*ConfigError` | fix the configuration |
 | `BufferFrames` larger than the device allows (Linux) | none: `Open` uses the largest period count the device takes, and `Negotiated` reports the result; `*GeometryError` when that buffer cannot be allocated | read `Negotiated` |
 | Device held by another application | `ErrDeviceInUse`, returned at once (on Linux, a busy card that is no longer the unit a stable id resolved to is `ErrDeviceGone`) | retry later with a backoff |
 | Exclusive access disabled for the endpoint (Windows) | `ErrExclusiveNotAllowed` | the user changes the endpoint setting |
+| Microphone access turned off in the privacy settings (Windows) | `ErrAccessDenied` | the user changes the setting |
+| Audio service not running (Windows) | `ErrDeviceGone` from `Open`, `Start` and `Read` | wait for the service, then reopen |
 | No ALSA on the host, or a container with neither sound devices nor `/proc/asound` (Linux) | none: `Devices` returns an empty list | nothing, or poll again later |
 | Capture nodes in `/dev/snd` but `/proc/asound` hidden or missing, as in a Docker container given `/dev/snd` (Linux) | the read error from `Devices`; `ErrDeviceGone` wrapping it from `Resolve`, and from `Open` with a stable id | expose `/proc/asound`, or open by `hw:card,device` ([containers](platforms.md#containers)) |
 | Configured device not attached, or the `DeviceInfo` passed to `OpenDevice` no longer names the card it was resolved to (Linux) | `ErrDeviceGone` (`*DeviceNotFoundError`, which unwraps to it, for a stable id on Linux and from `Resolve` on both platforms) | wait for it to reappear (`Resolve` again), then open |
@@ -26,6 +29,7 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()` 
 | Overrun: consumer too slow, or the process was paused for longer than the buffer | none: recovered and counted in `Xruns()`, on Linux with its length in `LostFrames()` | watch the counter |
 | System suspend and resume (Linux) | none: recovered and counted, with its length in `LostFrames()` | nothing |
 | Driver stops delivering audio (Linux) | one restart, counted, with its length in `LostFrames()`; if it happens again, `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
+| No audio for about 5 s from a device that is still present (Windows) | `*StallError` (`ErrDeviceStalled`) | close and reopen |
 | Recovery keeps failing with no audio (Linux) | `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
 | Device delivers fewer frames than its rate, with no overrun (Linux; some small period geometries make the driver's pointer run slow), or stops delivering for longer than the tolerance plus one buffer and goes on without an error | `*ShortfallError` (carries the negotiated geometry; `ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone), checked over a window of at least 2 s and 20 buffers, 10% tolerance plus one buffer | close and reopen, with a larger `PeriodFrames`/`Periods` than the error carries if it repeats |
 | Device unplugged during capture | `ErrDeviceGone` (Linux: [see below](#unplug-during-a-call-linux)) | close, wait for the device to reappear |
@@ -45,4 +49,4 @@ Overruns, resumes after a system suspend and restarted stalls are recovered with
 
 ## Platform gaps
 
-Windows does not detect a stalled driver or a delivery shortfall yet, `LostFrames` and `QueuedFrames` always return 0 there, and a Windows `Read` parked while the endpoint is unplugged is not woken until `Close`.
+Windows does not detect a delivery shortfall yet, and `LostFrames` and `QueuedFrames` always return 0 there.

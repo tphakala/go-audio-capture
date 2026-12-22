@@ -173,6 +173,9 @@ func TestHResultErrorClassifies(t *testing.T) {
 		{hrExclusiveNotAllowed, ErrExclusiveNotAllowed},
 		{hrDeviceInUse, ErrDeviceInUse},
 		{hrDeviceInvalidated, ErrDeviceGone},
+		{hrResourcesInvalidated, ErrDeviceGone},
+		{hrServiceNotRunning, ErrDeviceGone},
+		{hrAccessDenied, ErrAccessDenied},
 	}
 	for _, tt := range tests {
 		err := error(&hresultError{Op: "Initialize", HR: tt.hr})
@@ -182,7 +185,7 @@ func TestHResultErrorClassifies(t *testing.T) {
 	}
 	// An unclassified HRESULT unwraps to nil (matches no sentinel).
 	other := error(&hresultError{Op: "Initialize", HR: hrUnsupportedFormat})
-	if errors.Is(other, ErrExclusiveNotAllowed) || errors.Is(other, ErrDeviceInUse) || errors.Is(other, ErrDeviceGone) {
+	if errors.Is(other, ErrExclusiveNotAllowed) || errors.Is(other, ErrAccessDenied) || errors.Is(other, ErrDeviceInUse) || errors.Is(other, ErrDeviceGone) {
 		t.Errorf("unclassified HRESULT matched a sentinel")
 	}
 }
@@ -215,10 +218,20 @@ func TestHResultConstantValues(t *testing.T) {
 		{"AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED", hrBufferSizeNotAligned, 0x88890019},
 		{"AUDCLNT_E_DEVICE_INVALIDATED", hrDeviceInvalidated, 0x88890004},
 		{"AUDCLNT_E_NOT_INITIALIZED", hrNotInitialized, 0x88890001},
+		{"AUDCLNT_E_ENDPOINT_CREATE_FAILED", hrEndpointCreateFailed, 0x8889000F},
+		{"AUDCLNT_E_SERVICE_NOT_RUNNING", hrServiceNotRunning, 0x88890010},
+		{"AUDCLNT_E_CPUUSAGE_EXCEEDED", hrCPUUsageExceeded, 0x88890017},
+		{"AUDCLNT_E_BUFFER_ERROR", hrBufferError, 0x88890018},
+		{"AUDCLNT_E_INVALID_DEVICE_PERIOD", hrInvalidDevicePeriod, 0x88890020},
+		{"AUDCLNT_E_RESOURCES_INVALIDATED", hrResourcesInvalidated, 0x88890026},
+		{"E_ACCESSDENIED", hrAccessDenied, 0x80070005},
 	}
 	for _, tt := range tests {
 		if uint32(tt.got) != tt.want {
 			t.Errorf("%s = 0x%08X, want 0x%08X", tt.name, uint32(tt.got), tt.want)
+		}
+		if got := tt.got.name(); got != tt.name {
+			t.Errorf("name of 0x%08X = %q, want %q", tt.want, got, tt.name)
 		}
 	}
 }

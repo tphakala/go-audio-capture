@@ -230,7 +230,7 @@ func validateStreamConfig(cfg Config) (uint32, error) {
 		if f.v < 0 {
 			return 0, &ConfigError{Field: f.name, Reason: "must not be negative"}
 		}
-		if err := checkMax(f.name, f.v); err != nil {
+		if err := checkMax(f.name, f.v, math.MaxInt32); err != nil {
 			return 0, err
 		}
 	}
@@ -272,17 +272,7 @@ func checkChannels(channels int) error {
 	if channels < 1 {
 		return &ConfigError{Field: "channels", Reason: "must be at least 1"}
 	}
-	return checkMax("channels", channels)
-}
-
-// checkMax rejects a stream parameter too large for the ALSA fields, which are 32
-// bits wide: on a 64-bit build 2^32+48000 would wrap to 48000 when narrowed and
-// open at a rate nobody asked for.
-func checkMax(field string, v int) error {
-	if v > math.MaxInt32 {
-		return &ConfigError{Field: field, Reason: "must be at most 2147483647"}
-	}
-	return nil
+	return checkMax("channels", channels, math.MaxInt32) // the ALSA fields are 32 bits wide
 }
 
 // openResolved opens the card r names, confirms it is still the unit r was

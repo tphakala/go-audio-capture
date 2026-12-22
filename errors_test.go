@@ -35,6 +35,13 @@ func TestGeometryErrorStringAndUnwrap(t *testing.T) {
 	}
 }
 
+func TestStallErrorWithoutRecoveries(t *testing.T) {
+	err := &StallError{Err: errors.New("no audio")}
+	if got, want := err.Error(), "capture: device stalled: no audio"; got != want {
+		t.Errorf("Error() = %q, want %q", got, want)
+	}
+}
+
 func TestShortfallErrorMessageAndUnwrap(t *testing.T) {
 	var err error = &ShortfallError{Rate: 48000, Window: 2 * time.Second, Expected: 96000, Delivered: 62400, PeriodFrames: 8, Periods: 120, BufferFrames: 960}
 	want := "capture: device delivered 62400 of 96000 expected frames at 48000 Hz over 2s (8 frames x 120 periods, buffer 960 frames)"

@@ -74,25 +74,13 @@ const (
 	bufferFlagsSilent            = 0x2 // AUDCLNT_BUFFERFLAGS_SILENT
 )
 
-// waveFormatEx is the base WAVEFORMATEX header, used to read the tag/channels/
-// rate/bits of a format returned by GetMixFormat.
-type waveFormatEx struct {
-	wFormatTag      uint16
-	nChannels       uint16
-	nSamplesPerSec  uint32
-	nAvgBytesPerSec uint32
-	nBlockAlign     uint16
-	wBitsPerSample  uint16
-	cbSize          uint16
-}
-
 // waveFormatExtensible is the FLAT WAVEFORMATEXTENSIBLE layout (exactly 40
-// bytes, matching the C ABI). It must NOT embed waveFormatEx: that struct's
-// uint32 fields give it 4-byte alignment, so Go would pad it 18->20 bytes and
-// shift wValidBitsPerSample/dwChannelMask/subFormat by two, producing a
-// malformed format the driver rejects with AUDCLNT_E_UNSUPPORTED_FORMAT (and a
-// garbage read of GetMixFormat). Flattening keeps the exact C offsets:
-// validBits@18, channelMask@20, subFormat@24.
+// bytes, matching the C ABI). It must NOT embed a separate WAVEFORMATEX struct:
+// the uint32 fields give that one 4-byte alignment, so Go would pad it 18->20
+// bytes and shift wValidBitsPerSample/dwChannelMask/subFormat by two, producing a
+// malformed format the driver rejects with AUDCLNT_E_UNSUPPORTED_FORMAT.
+// Flattening keeps the exact C offsets: validBits@18, channelMask@20,
+// subFormat@24.
 type waveFormatExtensible struct {
 	wFormatTag          uint16
 	nChannels           uint16

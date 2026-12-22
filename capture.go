@@ -216,7 +216,9 @@ type RateSupport struct {
 // can still fail to allocate the buffer, which is a *GeometryError.
 //
 // On Linux a negative PeriodFrames, Periods or BufferFrames, and any numeric field
-// above 2147483647, is a *ConfigError.
+// above 2147483647, is a *ConfigError. On Windows a Rate or Channels that does not
+// fit the WASAPI format header is a *ConfigError: at most 65535 bytes per frame and
+// 4294967295 bytes per second.
 type Config struct {
 	// Device names the capture device. On Linux it accepts a DeviceInfo.ID in
 	// any of its stable forms ("usb:...", "hw:CARD=name,DEV=0"), which is what a
@@ -231,4 +233,14 @@ type Config struct {
 	PeriodFrames int // frames per period; Linux: 0 => Rate/50 (20 ms), raised to at least 1 ms, negative rejected; ignored on Windows
 	Periods      int // periods per buffer; Linux: 0 => 4, at least 2, raised to reach a 20 ms buffer, negative rejected; ignored on Windows
 	BufferFrames int // smallest buffer wanted in frames; Linux: 0 => PeriodFrames x Periods, raised to at least 20 ms, negative rejected; ignored on Windows
+}
+
+// checkMax rejects a stream parameter above limit, the largest value that fits
+// the kernel or WASAPI field it ends up in: narrowed unchecked, a rate of
+// 2^32+48000 would become 48000 and open at a rate nobody asked for.
+func checkMax(field string, v, limit int) error {
+	if v > limit {
+		return &ConfigError{Field: field, Reason: fmt.Sprintf("must be at most %d", limit)}
+	}
+	return nil
 }

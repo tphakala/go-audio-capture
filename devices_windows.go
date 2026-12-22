@@ -4,6 +4,7 @@ package capture
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/tphakala/go-audio-capture/internal/wasapi"
@@ -50,13 +51,15 @@ func Resolve(id string) (DeviceInfo, error) {
 	if trimmed == "" || trimmed == "default" {
 		ep, err := wasapi.DefaultCaptureEndpoint()
 		if err != nil {
-			// A not-found default endpoint (no capture device present at all) is
+			// An error that means the default endpoint is gone (no capture device
+			// present at all, but also an audio service that is not running) is
 			// the resolve-time "device absent" case this function documents:
-			// surface it as *DeviceNotFoundError, which unwraps to ErrDeviceGone,
-			// so both errors.Is(err, ErrDeviceGone) and errors.AsType[*DeviceNotFoundError](err)
-			// hold as promised. Any other failure is a real COM error, returned as is.
+			// surface it as *DeviceNotFoundError, which unwraps to ErrDeviceGone, with
+			// the failing call added, so both errors.Is(err, ErrDeviceGone) and
+			// errors.AsType[*DeviceNotFoundError](err) hold as promised. Any other
+			// failure is a real COM error, returned as is.
 			if errors.Is(err, wasapi.ErrDeviceGone) {
-				return DeviceInfo{}, &DeviceNotFoundError{ID: id}
+				return DeviceInfo{}, fmt.Errorf("%w: %w", &DeviceNotFoundError{ID: id}, err)
 			}
 			return DeviceInfo{}, err
 		}

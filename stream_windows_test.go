@@ -4,6 +4,7 @@ package capture
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -264,6 +265,13 @@ func TestOpenTranslatesNegotiateErrors(t *testing.T) {
 			func(e error) bool { return errors.Is(e, ErrExclusiveNotAllowed) },
 		},
 		{
+			"access denied",
+			wasapi.ErrAccessDenied,
+			func(e error) bool { // the cause stays, so the text names the COM call
+				return errors.Is(e, ErrAccessDenied) && errors.Is(e, wasapi.ErrAccessDenied)
+			},
+		},
+		{
 			"device in use",
 			wasapi.ErrDeviceInUse,
 			func(e error) bool { return errors.Is(e, ErrDeviceInUse) },
@@ -288,6 +296,37 @@ func TestOpenTranslatesNegotiateErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestReadReportsStall pins the public form of a stall on Windows: a *StallError
+// that keeps the cause and does not talk about Linux ioctls.
+func TestReadReportsStall(t *testing.T) {
+	cause := fmt.Errorf("%w: GetBuffer failed", wasapi.ErrStalled)
+	defer swapOpenEndpoint(&fakeDevice{readFn: func() (int, bool, error) { return 0, false, cause }})()
+	s, err := Open(Config{Rate: 48000, Channels: 1, Format: FormatS16LE})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	_, err = s.Read(make([]byte, 96))
+	se, ok := errors.AsType[*StallError](err)
+	if !ok || se.Recoveries != 0 || !errors.Is(err, ErrDeviceStalled) || !errors.Is(err, cause) {
+		t.Fatalf("Read = %v, want a *StallError that wraps the cause", err)
+	}
+	if want := "capture: device stalled: " + cause.Error(); err.Error() != want {
+		t.Errorf("Error() = %q, want %q", err.Error(), want)
+	}
+}
+
+// TestOpenAcceptsLargestFormatHeader pins the other side of the bounds: the largest
+// values that fit the format header are left to the endpoint to judge.
+func TestOpenAcceptsLargestFormatHeader(t *testing.T) {
+	defer swapOpenEndpoint(&fakeDevice{})()
+	s, err := Open(Config{Rate: 65538, Channels: 32767, Format: FormatS16LE})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_ = s.Close()
 }
 
 func TestOpenDevicePassesEndpointID(t *testing.T) {
@@ -327,14 +366,18 @@ func TestOpenDeviceRejectsEmptyID(t *testing.T) {
 }
 
 func TestOpenDeviceChecksConfigBeforeDevice(t *testing.T) {
+	const rate, channels = "rate", "channels"
 	for _, tt := range []struct {
 		name  string
 		cfg   Config
 		field string
 	}{
-		{"rate", Config{Rate: 0, Channels: 1, Format: FormatS16LE}, "rate"},
-		{"channels", Config{Rate: 48000, Channels: 0, Format: FormatS16LE}, "channels"},
+		{rate, Config{Rate: 0, Channels: 1, Format: FormatS16LE}, rate},
+		{channels, Config{Rate: 48000, Channels: 0, Format: FormatS16LE}, channels},
 		{"format", Config{Rate: 48000, Channels: 1, Format: Format(99)}, "format"},
+		{"s16 frame above 65535 bytes", Config{Rate: 48000, Channels: 32768, Format: FormatS16LE}, channels},
+		{"s32 frame above 65535 bytes", Config{Rate: 48000, Channels: 16384, Format: FormatS32LE}, channels},
+		{"above 4294967295 bytes per second", Config{Rate: 65539, Channels: 32767, Format: FormatS16LE}, rate},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := OpenDevice(DeviceInfo{}, tt.cfg)

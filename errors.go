@@ -19,6 +19,13 @@ var ErrClosed = errors.New("capture: closed")
 // applications to take exclusive control of this device" is unchecked).
 var ErrExclusiveNotAllowed = errors.New("capture: exclusive access disabled for this device")
 
+// ErrAccessDenied reports that Windows refuses the application access to the
+// device: the microphone privacy setting (Settings, Privacy & security,
+// Microphone, which has a separate switch for desktop apps) is off. Open returns
+// it. On Linux a device node the process may not open fails with an error that
+// wraps EACCES instead.
+var ErrAccessDenied = errors.New("capture: access to the device denied (check the microphone privacy settings in Windows)")
+
 // ErrDeviceInUse reports that the device is held exclusively by another
 // application. On Linux, a busy card that is no longer the unit a stable id
 // resolved to is reported as ErrDeviceGone instead.
@@ -41,19 +48,22 @@ var ErrDeviceInUse = errors.New("capture: device is in use by another applicatio
 // Read's recovery or a rate query is probed and returned as is when the driver
 // has not finished disconnecting the device within 100 ms, and an open of the
 // device node that fails with EIO while the driver disconnects is returned at
-// once. On Windows a Read parked while the endpoint is invalidated is not woken
-// yet, so it may not return until Close.
+// once. On Windows Open, Start and Read also return it when the audio service is
+// not running. Windows can take a few seconds to report an unplug, and a parked
+// Read returns then.
 var ErrDeviceGone = errors.New("capture: device is gone")
 
-// ErrDeviceStalled reports that the device stopped delivering audio while a
-// PVERSION probe did not find it gone (a device the probe finds gone is
-// reported as ErrDeviceGone instead; an answered probe does not prove the
-// device is healthy): Stream.Read on Linux returns it (wrapped in a
-// *StallError) when a read stall repeats after a restart, or when recovery
-// repeats without any frames being delivered, and (wrapped in a *ShortfallError)
-// when the device delivers markedly fewer frames than its rate over a window of
-// wall-clock time. The stream is unusable; Close it and Open a new one. Windows
-// does not return it yet.
+// ErrDeviceStalled reports that the device stopped delivering audio while a check
+// did not find it gone (on Linux a PVERSION probe, on Windows the endpoint state;
+// a device the check finds gone is reported as ErrDeviceGone instead, and a passed
+// check does not prove the device is healthy): Stream.Read on Linux returns it
+// (wrapped in a *StallError) when a read stall repeats after a restart, or when
+// recovery repeats without any frames being delivered, and (wrapped in a
+// *ShortfallError) when the device delivers markedly fewer frames than its rate
+// over a window of wall-clock time. On Windows Read returns it (wrapped in a
+// *StallError) when it got no frame for about 5 s from an endpoint that is still
+// active; it does not restart the stream first. The stream is unusable; Close it
+// and Open a new one.
 var ErrDeviceStalled = errors.New("capture: device stopped delivering audio")
 
 // ErrCapabilitiesUnsupported reports that a device capability feature is not
@@ -121,18 +131,23 @@ func (e *DeviceNotFoundError) Unwrap() error { return ErrDeviceGone }
 
 // StallError is the concrete error behind ErrDeviceStalled. Recoveries is the
 // number of recoveries attempted in the failing Read, none of which delivered
-// frames; Err is the last READI_FRAMES errno (EIO for a timeout, EPIPE for an
-// overrun, ESTRPIPE for a suspend). It unwraps to both ErrDeviceStalled and Err.
+// frames. On Linux Err is the last READI_FRAMES errno (EIO for a timeout, EPIPE
+// for an overrun, ESTRPIPE for a suspend). On Windows Recoveries is 0, because
+// Read does not restart the stream, and Err names the GetBuffer failure when
+// there was one. It unwraps to both ErrDeviceStalled and Err.
 type StallError struct {
 	Recoveries int
 	Err        error
 }
 
 func (e *StallError) Error() string {
+	if e.Recoveries == 0 {
+		return fmt.Sprintf("capture: device stalled: %v", e.Err)
+	}
 	return fmt.Sprintf("capture: device stalled: no audio after %d recovery attempt(s) (READI_FRAMES: %v)", e.Recoveries, e.Err)
 }
 
-// Unwrap reports ErrDeviceStalled and the last errno, so errors.Is matches both.
+// Unwrap reports ErrDeviceStalled and Err, so errors.Is matches both.
 func (e *StallError) Unwrap() []error { return []error{ErrDeviceStalled, e.Err} }
 
 // ShortfallError is returned by Stream.Read on Linux when the device delivered
