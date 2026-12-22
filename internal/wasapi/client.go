@@ -80,6 +80,10 @@ type Client struct {
 	posLive bool    // whether devicePosition has demonstrated a forward advance (arms overlap-skip)
 	lastHR  hresult // what the last GetBuffer returned, for stallError
 
+	// timedOut is whether the last wait of the current Read ended without an event,
+	// so that fill does not take what GetBuffer returns next for announced audio.
+	timedOut bool
+
 	// getPacketFn/releaseFn are the IAudioCaptureClient seam fill() drives, and
 	// stateFn is IMMDevice::GetState; production wires the real calls, tests
 	// inject fakes.
@@ -302,7 +306,8 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 
 	// Read returns with the first frame, so the time without one starts here.
 	var idle time.Duration
-	last, timedOut := clockNow(), false
+	last := clockNow()
+	c.timedOut = false
 	for {
 		c.mu.Lock()
 		if c.closed.Load() {
@@ -310,7 +315,7 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 			return 0, false, ErrClosed
 		}
 		n, disc, err := c.fill(buf)
-		if n == 0 && err == nil && (timedOut || idle >= stallBound) {
+		if n == 0 && err == nil && (c.timedOut || idle >= stallBound) {
 			err = c.checkActive()
 		}
 		c.mu.Unlock()
@@ -331,7 +336,7 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 		if err != nil {
 			return 0, false, err
 		}
-		timedOut = w == uint32(windows.WAIT_TIMEOUT)
+		c.timedOut = w == uint32(windows.WAIT_TIMEOUT)
 		// A round that took longer than one wait was a system suspend or a paused
 		// process, not a silent device, so it counts as one wait.
 		now := clockNow()
@@ -341,7 +346,7 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 }
 
 // checkActive returns an error that wraps ErrDeviceGone when the endpoint is no
-// longer active. Call it only once GetBuffer has come back empty: a stream on an
+// longer active. Call it only once GetBuffer has yielded no frames: a stream on an
 // endpoint the user disabled can go on delivering. Any other failure of GetState
 // says nothing either way, so stallBound decides. The caller holds c.mu.
 func (c *Client) checkActive() error {
@@ -418,8 +423,8 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 	// evaluated BEFORE the skip so a packet that both advances and overlaps still
 	// gets its overlapping prefix skipped. Some drivers report a constant position
 	// (e.g. always 0): they never advance, posLive never arms, and every packet is
-	// delivered unconditionally as the pre-devicePosition drain loop did, rather
-	// than being dropped as a false overlap (which would silence the stream).
+	// delivered as long as events announce it, rather than being dropped as a
+	// false overlap (which would silence the stream).
 	if c.havePos && end > c.nextPos {
 		c.posLive = true
 	}
@@ -427,19 +432,27 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 	// go by, because some drivers set it on every packet. It is undefined on the
 	// first packet after Start.
 	disc, skip := false, uint32(0)
-	if c.havePos {
-		switch {
-		case !c.posLive:
-			disc = pkt.flags&bufferFlagsDataDiscontinuity != 0
-		case pkt.devPos < c.nextPos: // overlap: skip frames already delivered
-			if over := c.nextPos - pkt.devPos; over >= uint64(pkt.frames) {
-				skip = pkt.frames // whole packet already delivered
-			} else {
-				skip = uint32(over)
-			}
-		case pkt.devPos > c.nextPos: // gap: device dropped frames (overrun)
-			disc = true
+	switch {
+	case c.timedOut && !c.posLive:
+		// Some drivers hand out the buffer again without an event, once per
+		// GetBuffer that follows a timed-out wait (measured on an HDA endpoint: a
+		// full buffer of silence with an unmoved position, also on a stream that
+		// was never started). Delivered, it would be made-up audio and would keep
+		// Read from ever reaching stallBound. Only an advance of the position tells
+		// it from audio, so a first packet found this way is not delivered either:
+		// it seeds nextPos, and a device that runs is past it with the next one.
+		skip = pkt.frames
+	case !c.havePos: // first packet: nothing to compare it with
+	case !c.posLive:
+		disc = pkt.flags&bufferFlagsDataDiscontinuity != 0
+	case pkt.devPos < c.nextPos: // overlap: skip frames already delivered
+		if over := c.nextPos - pkt.devPos; over >= uint64(pkt.frames) {
+			skip = pkt.frames // whole packet already delivered
+		} else {
+			skip = uint32(over)
 		}
+	case pkt.devPos > c.nextPos: // gap: device dropped frames (overrun)
+		disc = true
 	}
 	// nextPos is a monotonic high-water mark; never let a re-presented earlier
 	// packet rewind it, which would re-admit already-delivered frames as a fresh

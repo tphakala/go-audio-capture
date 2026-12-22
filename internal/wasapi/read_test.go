@@ -102,6 +102,7 @@ func TestReadWithoutFrames(t *testing.T) {
 // TestReadAfterTimeout pins that GetBuffer is asked before the endpoint state once a
 // wait has timed out, and that its answer stands.
 func TestReadAfterTimeout(t *testing.T) {
+	const packet = 4 // frames, also how far the position moves per packet
 	const disabled = 0x2
 	tests := []struct {
 		name  string
@@ -117,14 +118,23 @@ func TestReadAfterTimeout(t *testing.T) {
 			f := useFakeWaits(t, timeoutAfterStep)
 			c := silentClient(hrBufferEmpty, tt.state, nil)
 			c.releaseFn = func(uint32) {}
+			calls := 0
 			c.getPacketFn = func() (capturePacket, hresult) {
-				if f.waits == 0 {
+				calls++
+				switch calls {
+				case 1: // the packet that starts the stream
+					return capturePacket{data: pcm16(packet, 1), frames: packet}, sOK
+				case 2:
 					return capturePacket{}, hrBufferEmpty
+				default:
+					return capturePacket{data: pcm16(packet, 1), frames: packet, devPos: packet}, tt.hr
 				}
-				return capturePacket{data: pcm16(4, 1), frames: 4}, tt.hr
 			}
-			n, _, err := c.Read(make([]byte, 8))
-			if !errors.Is(err, tt.want) || (n == 4) != (tt.want == nil) {
+			if n, _, err := c.Read(make([]byte, 2*packet)); n != packet || err != nil {
+				t.Fatalf("first Read = (%d, %v), want (%d, nil)", n, err, packet)
+			}
+			n, _, err := c.Read(make([]byte, 2*packet))
+			if !errors.Is(err, tt.want) || (n == packet) != (tt.want == nil) {
 				t.Errorf("Read = (%d, %v), want %v", n, err, tt.want)
 			}
 			if f.waits != 1 {
@@ -134,10 +144,79 @@ func TestReadAfterTimeout(t *testing.T) {
 	}
 }
 
+// TestReadUnannouncedBuffer pins which buffers count as audio when GetBuffer hands
+// one out after every wait, as some drivers do without an event: after a wait that
+// timed out, only one whose device position has moved.
+func TestReadUnannouncedBuffer(t *testing.T) {
+	const packet = 4 // frames
+	timeouts := func(int) uint32 { return waitTimeout }
+	tests := []struct {
+		name    string
+		first   bool // whether a Read gets a packet before any wait
+		wait    func(i int) uint32
+		advance uint64 // how far the position moves per packet
+		want    error
+		waits   int
+	}{
+		{"no packet seen yet, position constant", false, timeouts, 0, ErrStalled, 5},
+		{"stream goes silent, position constant", true, timeouts, 0, ErrStalled, 5},
+		{"no packet seen yet, position moves with the second", false, timeouts, packet, nil, 2},
+		{"event after a timeout, position constant", true, func(i int) uint32 {
+			if i == 0 {
+				return waitTimeout
+			}
+			return eventAudio
+		}, 0, nil, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ready := tt.first
+			f := useFakeWaits(t, func(i int) (uint32, time.Duration) {
+				ready = true
+				return tt.wait(i), waitStep
+			})
+			c := silentClient(hrBufferEmpty, deviceStateActive, nil)
+			var pos uint64
+			handedOut, released := 0, 0
+			c.getPacketFn = func() (capturePacket, hresult) {
+				if !ready {
+					return capturePacket{}, hrBufferEmpty
+				}
+				ready = false
+				handedOut++
+				p := capturePacket{data: pcm16(packet, 1), frames: packet, devPos: pos}
+				pos += tt.advance
+				return p, sOK
+			}
+			c.releaseFn = func(frames uint32) {
+				if frames == packet {
+					released++
+				}
+			}
+			buf := make([]byte, 2*packet)
+			if tt.first {
+				if n, _, err := c.Read(buf); n != packet || err != nil {
+					t.Fatalf("first Read = (%d, %v), want (%d, nil)", n, err, packet)
+				}
+			}
+			n, disc, err := c.Read(buf)
+			if !errors.Is(err, tt.want) || (n == packet) != (tt.want == nil) || disc {
+				t.Errorf("Read = (%d, %v, %v), want error %v and no discontinuity", n, disc, err, tt.want)
+			}
+			if f.waits != tt.waits {
+				t.Errorf("Read ended after %d waits, want %d", f.waits, tt.waits)
+			}
+			if released != handedOut {
+				t.Errorf("released %d of %d packets", released, handedOut)
+			}
+		})
+	}
+}
+
 // TestReadStallBoundIsPerRead pins that the no-frames bound starts again with each
 // Read and counts neither the time between two Reads nor a system suspend: every
-// Read here waits 4 s for its packet, one of them across an hour of sleep, and the
-// caller is away for a minute after each.
+// Read here but the first waits 4 s for its packet, one of them across an hour of
+// sleep, and the caller is away for a minute after each.
 func TestReadStallBoundIsPerRead(t *testing.T) {
 	c := silentClient(hrBufferEmpty, deviceStateActive, nil)
 	c.releaseFn = func(uint32) {}
@@ -145,7 +224,7 @@ func TestReadStallBoundIsPerRead(t *testing.T) {
 	calls := 0
 	c.getPacketFn = func() (capturePacket, hresult) {
 		calls++
-		if calls%5 != 0 {
+		if calls%5 != 1 {
 			return capturePacket{}, hrBufferEmpty
 		}
 		pos += 4
@@ -157,7 +236,7 @@ func TestReadStallBoundIsPerRead(t *testing.T) {
 		}
 		return timeoutAfterStep(i)
 	})
-	for i := range 3 {
+	for i := range 4 {
 		if n, disc, err := c.Read(make([]byte, 8)); n != 4 || disc || err != nil {
 			t.Fatalf("Read %d = (%d, %v, %v), want (4, false, nil)", i, n, disc, err)
 		}
