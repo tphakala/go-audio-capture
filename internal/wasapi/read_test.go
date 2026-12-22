@@ -125,13 +125,14 @@ func TestReadAfterTimeout(t *testing.T) {
 			calls := 0
 			c.getPacketFn = func() (capturePacket, hresult) {
 				calls++
+				p := capturePacket{data: pcm16(packet, 1), frames: packet, devPos: uint64(calls/2) * packet}
 				switch calls {
 				case 1: // the packet that starts the stream
-					return capturePacket{data: pcm16(packet, 1), frames: packet}, sOK
-				case 2:
+					return p, sOK
+				case 2, 4: // each later Read has to wait once
 					return capturePacket{}, hrBufferEmpty
 				default:
-					return capturePacket{data: pcm16(packet, 1), frames: packet, devPos: packet}, tt.hr
+					return p, tt.hr
 				}
 			}
 			if n, _, err := c.Read(make([]byte, 2*packet)); n != packet || err != nil {
@@ -143,6 +144,14 @@ func TestReadAfterTimeout(t *testing.T) {
 			}
 			if f.waits != 1 {
 				t.Errorf("Read ended after %d waits, want 1", f.waits)
+			}
+			if tt.want != nil {
+				return
+			}
+			// The timeout belongs to the Read it ended a wait of: the next one has
+			// not waited yet, so its first empty GetBuffer says nothing.
+			if n, _, err := c.Read(make([]byte, 2*packet)); n != packet || err != nil {
+				t.Errorf("next Read = (%d, %v), want (%d, nil)", n, err, packet)
 			}
 		})
 	}
