@@ -50,7 +50,8 @@ func Resolve(id string) (DeviceInfo, error) {
 	if trimmed == "" || trimmed == "default" {
 		ep, err := wasapi.DefaultCaptureEndpoint()
 		if err != nil {
-			// A not-found default endpoint (no capture device present at all) is
+			// An error that means the default endpoint is gone (no capture device
+			// present at all, but also an audio service that is not running) is
 			// the resolve-time "device absent" case this function documents:
 			// surface it as *DeviceNotFoundError, which unwraps to ErrDeviceGone,
 			// so both errors.Is(err, ErrDeviceGone) and errors.AsType[*DeviceNotFoundError](err)

@@ -220,7 +220,7 @@ func waFormat(f Format) (wasapi.SampleFormat, error) {
 // translateWASAPIError converts internal/wasapi errors into the public error
 // types so callers never import internal/wasapi. cfg supplies the requested
 // channel count and format for BadFormatError. The sentinels and StallError wrap err,
-// so the text names the COM call and its HRESULT.
+// so the text keeps the COM call and the HRESULT that err names.
 func translateWASAPIError(err error, cfg Config) error {
 	if bre, ok := errors.AsType[*wasapi.BadRateError](err); ok {
 		return &BadRateError{Requested: bre.Requested, Min: bre.Min, Max: bre.Max}
