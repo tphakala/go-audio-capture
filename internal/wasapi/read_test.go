@@ -20,14 +20,18 @@ type fakeWaits struct {
 }
 
 // useFakeWaits installs a fakeWaits: wait returns the result of the i'th wait and
-// how far the clock moves meanwhile.
+// how far the clock moves meanwhile. A wait with any other timeout than a second
+// fails the test: one without a limit would hang on a driver that stops signaling.
 func useFakeWaits(t *testing.T, wait func(i int) (uint32, time.Duration)) *fakeWaits {
 	t.Helper()
 	prevWait, prevClock := waitEvents, clockNow
 	t.Cleanup(func() { waitEvents, clockNow = prevWait, prevClock })
 	f := &fakeWaits{now: time.Now()}
 	clockNow = func() time.Time { return f.now }
-	waitEvents = func([]windows.Handle, bool, uint32) (uint32, error) {
+	waitEvents = func(_ []windows.Handle, _ bool, ms uint32) (uint32, error) {
+		if ms != 1000 {
+			t.Errorf("wait with a timeout of %d ms, want 1000", ms)
+		}
 		w, took := wait(f.waits)
 		f.now = f.now.Add(took)
 		f.waits++
@@ -244,7 +248,8 @@ func TestReadStallBoundIsPerRead(t *testing.T) {
 	}
 }
 
-// TestCloseWakesParkedRead parks a Read in the real wait and closes the client.
+// TestCloseWakesParkedRead parks a Read in the real wait and closes the client. The
+// wait has no timeout here, so only the close event can end it.
 func TestCloseWakesParkedRead(t *testing.T) {
 	c := silentClient(hrBufferEmpty, deviceStateActive, nil)
 	var err error
@@ -257,9 +262,9 @@ func TestCloseWakesParkedRead(t *testing.T) {
 	prev := waitEvents
 	t.Cleanup(func() { waitEvents = prev })
 	parked, woken := make(chan struct{}), uint32(0)
-	waitEvents = func(h []windows.Handle, all bool, ms uint32) (uint32, error) {
+	waitEvents = func(h []windows.Handle, all bool, _ uint32) (uint32, error) {
 		close(parked)
-		w, err := prev(h, all, ms)
+		w, err := prev(h, all, windows.INFINITE)
 		woken = w
 		return w, err
 	}
