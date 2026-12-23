@@ -38,7 +38,7 @@ var openRateEndpoint = func(id string) (rateEndpoint, error) {
 // endpoint with exclusive access disabled ErrExclusiveNotAllowed. An endpoint that
 // stays present but contradicts itself when it is asked again (it refuses a format it
 // took, or takes its default format only after a refusal) could give a short list, so
-// an error that names IsFormatSupported is returned instead.
+// an error that fits none of these and names IsFormatSupported is returned instead.
 func SupportedRates(device string, channels int, format Format) (RateSupport, error) {
 	sf, err := validateLayout(channels, format)
 	if err != nil {
