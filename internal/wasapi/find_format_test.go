@@ -480,6 +480,11 @@ func TestSupportedRates(t *testing.T) {
 			176400, 192000, 200000, 250000, 256000, 352800, 384000,
 		}}, nil},
 		{"default format at a rate that is not standard", SampleS32, fakeEndpoint{accepts: accepts, blob: atRate(def, 50000), rates: []int{48000, 50000, 96000}}, nil},
+		// Such a device can have an 18-byte WAVEFORMATEX as its default format.
+		{"plain default format at the only rate", SampleS16, fakeEndpoint{
+			accepts: []layout{{validBits: 16, mask: 0x3}}, rates: []int{500000},
+			blob: atRate(formatBlob(2, SampleS16, plainHeader)[:18], 500000),
+		}, nil},
 		{"layout of the default format", SampleS32, fakeEndpoint{accepts: []layout{odd}, blob: formatBlob(2, SampleS32, odd), rates: rates}, nil},
 		{"plain header", SampleS16, fakeEndpoint{accepts: []layout{plainHeader}, rates: rates}, nil},
 		{"nothing accepted", SampleS32, fakeEndpoint{blob: def}, &BadFormatError{Channels: 2, Format: SampleS32}},
