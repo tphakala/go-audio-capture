@@ -895,8 +895,12 @@ func TestNegotiateShortensARefusedBuffer(t *testing.T) {
 				t.Errorf("err = %v, want %v", err, tt.wantErr)
 			}
 			refused := tt.wantErr != nil && !errors.Is(tt.wantErr, unix.ENODEV)
-			if _, geometry := errors.AsType[*GeometryError](err); geometry != refused {
+			ge, geometry := errors.AsType[*GeometryError](err)
+			if geometry != refused {
 				t.Errorf("err = %v, want a *GeometryError only when every buffer was refused", err)
+			}
+			if last := tt.commits[len(tt.commits)-1]; geometry && ge.Periods != int(last) {
+				t.Errorf("GeometryError names %d periods, want the last tried, %d", ge.Periods, last)
 			}
 			if !slices.Equal(d.commits, tt.commits) {
 				t.Errorf("HW_PARAMS with %v periods, want %v", d.commits, tt.commits)
