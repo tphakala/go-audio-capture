@@ -227,8 +227,9 @@ func TestFindFormatErrors(t *testing.T) {
 	}
 }
 
-// A refusal is returned only once the endpoint takes its own default format: one
-// that is being unplugged refuses everything before its state changes.
+// A refusal is checked against the endpoint's own default format, when it has a
+// usable one: an endpoint that is being unplugged refuses that too, for a moment
+// before its state changes.
 func TestFindFormatConfirmsRefusal(t *testing.T) {
 	const ms = time.Millisecond
 	badRate := &BadRateError{Requested: 192000, Min: 44100, Max: 96000}
