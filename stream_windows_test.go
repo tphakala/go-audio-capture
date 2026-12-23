@@ -443,11 +443,15 @@ func TestCaptureFromDefaultEndpoint(t *testing.T) {
 	}
 	cfg.BufferFrames = second / 4
 	short, err2 := open(cfg)
-	if err := errors.Join(err, err2); err != nil {
+	again, err3 := open(short.Config)
+	if err := errors.Join(err, err2, err3); err != nil {
 		t.Fatal(err)
 	}
 	if short.BufferFrames >= second/2 || long.BufferFrames < short.BufferFrames {
 		t.Errorf("granted %d frames of buffer for %d and %d by default", short.BufferFrames, cfg.BufferFrames, long.BufferFrames)
+	}
+	if again != short {
+		t.Errorf("the Config of %+v was granted %+v", short, again)
 	}
 	t.Logf("default %+v, short %+v", long, short)
 }

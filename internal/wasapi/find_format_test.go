@@ -348,16 +348,20 @@ type fakeOpener struct {
 	fakeInitializer
 }
 
-// Initialize gets the header the search found, the first one the endpoint takes.
+// Initialize gets the header the search found, the first one the endpoint takes, and the
+// geometry asked for.
 func TestOpenFormat(t *testing.T) {
 	want := layout{validBits: 24, mask: 0x3}
 	c := &fakeOpener{
 		fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{want}, rates: []int{48000}},
 		fakeInitializer{defPer: 100_000, hrs: []hresult{sOK}},
 	}
-	f, _, err := openFormat(c, 48000, 2, SampleS32, Geometry{Periods: 2, BufferFrames: 96000})
+	f, period, err := openFormat(c, 48000, 2, SampleS32, Geometry{PeriodFrames: 960, Periods: 5, BufferFrames: 48000})
 	if err != nil {
 		t.Fatalf("openFormat: %v", err)
+	}
+	if size := [2]int64{10_000_000, 200_000}; len(c.sizes) != 1 || c.sizes[0] != size || period != size[1] {
+		t.Errorf("Initialize got %v and openFormat returned period %d, want %v", c.sizes, period, size)
 	}
 	if len(c.headers) != 1 || spelling(&c.headers[0]) != want || *f != c.headers[0] {
 		t.Errorf("headers of Initialize = %+v, returned %+v, want one with %+v", c.headers, *f, want)

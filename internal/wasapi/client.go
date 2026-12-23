@@ -232,16 +232,32 @@ func framesIn(hns int64, rate int) int {
 	return max(int((hns*int64(rate)+hnsPerSecond/2)/hnsPerSecond), 1)
 }
 
+// bufferFor returns the buffer to ask for: as many periods as BufferFrames or Periods of
+// own need, whichever is more. period is own or longer. usbaudio.sys rounds to the nearest
+// whole period, so anything else could get less. The other drivers round up to a page, and
+// what they grant is rarely a whole number of periods. So what a Negotiated holds is asked
+// for as it is, or the buffer would grow every time a stream is reopened with it.
+func (g Geometry) bufferFor(own, period int64, rate int) int64 {
+	want := hnsIn(g.BufferFrames, rate)
+	if g.PeriodFrames == framesIn(own, rate) && g.Periods == g.BufferFrames/g.PeriodFrames {
+		return want
+	}
+	least := max(int64(g.Periods)*own, want)
+	frames := framesIn(period, rate) // of a packet: whole ones, so a little more or less than the period
+	return max((least+period-1)/period, int64((g.BufferFrames+frames-1)/frames)) * period
+}
+
 // initializeStream initializes c for f with the geometry nearest g that the endpoint
-// takes, and returns its period. A refused geometry is changed step by step, always
-// towards a longer period or a shorter buffer, so the search ends:
+// takes, and returns its period. A refused geometry is changed step by step, so the
+// search ends:
 //
 //   - A period the endpoint does not take at this format is doubled.
-//   - A buffer size error means too many periods or too long a buffer. A period the
-//     caller left open is lengthened until mostPeriods of them hold the buffer, and with
-//     one it chose the buffer goes down to mostPeriods periods. After that the buffer is
-//     halved, until 2 periods are left.
-//   - Without the memory for the buffer it is halved as well.
+//   - A buffer size error can mean too many periods. If the caller left the period open,
+//     the same buffer is tried with one so long that mostPeriods of them hold it. If
+//     that does not help either, or the caller chose the period, the buffer goes down to
+//     mostPeriods of the endpoint's or the caller's period.
+//   - After that, and without the memory for the buffer, it is halved until 2 periods
+//     are left.
 //
 // Every retry needs a fresh IAudioClient, because one that failed Initialize cannot be
 // initialized again. The last refusal is a *GeometryError.
@@ -251,29 +267,31 @@ func initializeStream(c streamInitializer, f *waveFormatExtensible, g Geometry) 
 		return 0, err
 	}
 	rate := int(f.nSamplesPerSec)
-	period = max(defPer, minPer)
+	own := max(defPer, minPer)
 	if g.PeriodFrames > 0 {
-		period = min(max(hnsIn(g.PeriodFrames, rate), minPer, shortestPeriod), longestPeriod)
-	} else if period <= 0 {
-		period = fallbackPeriod
+		own = min(max(hnsIn(g.PeriodFrames, rate), minPer, shortestPeriod), longestPeriod)
+	} else if own <= 0 {
+		own = fallbackPeriod
 	}
+	period = own
 	for limit := int64(longestBuffer); ; {
-		// Whole periods, so that a driver has nothing to round down.
-		periods := max(int64(g.Periods), (hnsIn(g.BufferFrames, rate)+period-1)/period)
-		buffer := min(periods*period, limit)
+		buffer := min(g.bufferFor(own, period, rate), limit)
 		hr := c.initialize(f, buffer, period)
 		tooLong := hr == hrBufferSizeError || hr == hrOutOfMemory
 		switch {
 		case !hr.failed():
 			return period, nil
-		case hr == hrInvalidDevicePeriod && period < longestPeriod:
-			period, limit = min(2*period, longestPeriod), longestBuffer
-		case hr == hrBufferSizeError && buffer > mostPeriods*period && g.PeriodFrames == 0:
+		case period != own && (tooLong || hr == hrInvalidDevicePeriod):
+			period, limit = own, mostPeriods*own
+		case hr == hrInvalidDevicePeriod && own < longestPeriod:
+			own = min(2*own, longestPeriod)
+			period, limit = own, longestBuffer
+		case hr == hrBufferSizeError && buffer > mostPeriods*own && g.PeriodFrames == 0:
 			period = (buffer/mostPeriods/periodStep + 1) * periodStep
-		case hr == hrBufferSizeError && buffer > mostPeriods*period:
-			limit = mostPeriods * period
-		case tooLong && buffer > 2*period:
-			limit = max(buffer/2, 2*period)
+		case hr == hrBufferSizeError && buffer > mostPeriods*own:
+			limit = mostPeriods * own
+		case tooLong && buffer > 2*own:
+			limit = max(buffer/2, 2*own)
 		default:
 			err := error(&hresultError{Op: "IAudioClient::Initialize", HR: hr})
 			if tooLong || hr == hrInvalidDevicePeriod {

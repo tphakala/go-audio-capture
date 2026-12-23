@@ -205,7 +205,7 @@ type RateSupport struct {
 // is lost, and how much memory the driver takes. It does not delay the audio: Read
 // returns about once a period. With Periods and BufferFrames both zero, Open asks for
 // 2 s. PeriodFrames zero is a 20 ms period (Rate/50) on Linux and the endpoint's own on
-// Windows, mostly 10 ms, or a longer one when the driver takes too few periods for the
+// Windows, mostly 10 ms, or fewer and longer ones when the driver takes too few for the
 // buffer (USB Audio 1.0: 40 ms for 2 s).
 //
 // All three are targets: the device may adjust the period size and count to the
@@ -221,7 +221,9 @@ type RateSupport struct {
 // granted period size needs. When the device allows no more, Open succeeds with less: it
 // takes the largest period count the device has, and halves a buffer that the driver
 // refuses, mostly because it cannot allocate it, on Linux down to Periods (4 when that
-// is 0). On Windows it asks for 2 s at most.
+// is 0). On Windows it asks for 2 s at most, and for exactly BufferFrames when Periods is
+// BufferFrames / PeriodFrames, as in a Negotiated: the driver for USB Audio 1.0, which
+// rounds to whole periods, can then grant up to half a period less.
 //
 // A negative PeriodFrames, Periods or BufferFrames, or one above 2147483647, is a
 // *ConfigError. So is a Rate or Channels above that on Linux, and on Windows one that

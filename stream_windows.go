@@ -44,10 +44,11 @@ type Stream struct {
 // *BadFormatError, *GeometryError, ErrExclusiveNotAllowed, ErrAccessDenied,
 // ErrDeviceInUse or ErrDeviceGone). Any other failure is returned as it is. The period
 // and the buffer are targets, as on Linux: by default the endpoint's own period and a
-// 2 s buffer, the longest that WASAPI allows. A driver that refuses them gets a longer
-// period (up to 40 ms, unless PeriodFrames is set) and then a shorter buffer, and
-// Negotiated reports the result. The returned stream is prepared but not started; call
-// Start before Read.
+// 2 s buffer, the longest that WASAPI allows. A period that the endpoint refuses is
+// doubled, up to 1 s. When it refuses the buffer, a longer period is tried, unless
+// PeriodFrames is set, because some drivers limit the number of periods (USB Audio 1.0:
+// 40 ms for 2 s), and then a shorter buffer. Negotiated reports the result. The returned
+// stream is prepared but not started; call Start before Read.
 func Open(cfg Config) (*Stream, error) {
 	sf, err := validateStreamConfig(cfg)
 	if err != nil {
