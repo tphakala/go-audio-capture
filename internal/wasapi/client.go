@@ -261,7 +261,8 @@ func (g Geometry) bufferFor(own, period int64, rate int) int64 {
 //   - A buffer size error can mean too many periods. If the caller left the period open,
 //     the same buffer is tried with one so long that mostPeriods of them hold it.
 //   - After that the buffer is halved until 2 periods are left, with a stop at mostPeriods
-//     of the endpoint's or the caller's period, where a longer one is given up.
+//     of the endpoint's or the caller's period, where a longer one is given up. A longer
+//     one that is refused as a period is given up at once.
 //   - Without the memory for the buffer it is halved as well.
 //
 // Every retry needs a fresh IAudioClient, because one that failed Initialize cannot be
