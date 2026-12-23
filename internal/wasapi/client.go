@@ -150,8 +150,9 @@ func Open(id string) (*Client, error) {
 // device-gone). findFormat picks the valid bits, channel mask and header form, and
 // ValidBits reports the width. On success the endpoint is initialized event-driven
 // and prepared; call Start. On error the Client may hold partially initialized
-// state; the caller must still call Close (idempotent) to release it. The sole
-// caller (the public Stream) does this.
+// state or have lost its IAudioClient, so the caller must still call Close
+// (idempotent), and may call nothing else. The sole caller (the public Stream)
+// does this.
 func (c *Client) Negotiate(rate, channels int, sf SampleFormat) (Negotiated, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
