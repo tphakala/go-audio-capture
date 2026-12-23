@@ -5,6 +5,7 @@ package capture
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -314,6 +315,23 @@ func TestOpenTranslatesNegotiateErrors(t *testing.T) {
 				t.Errorf("Open with %v = %v, want translated public error", tt.negErr, err)
 			}
 		})
+	}
+}
+
+// An endpoint that cannot be opened gives a public error as well.
+func TestOpenTranslatesEndpointErrors(t *testing.T) {
+	prev := openEndpoint
+	t.Cleanup(func() { openEndpoint = prev })
+	reason := errors.New("it names a playback endpoint")
+	for _, tt := range []struct{ err, want error }{
+		{&wasapi.BadIDError{ID: "id", Err: reason}, &BadDeviceError{Value: "id", Err: reason}},
+		{wasapi.ErrDeviceGone, ErrDeviceGone},
+	} {
+		openEndpoint = func(string) (wasapiDevice, error) { return nil, tt.err }
+		_, err := Open(Config{Device: "id", Rate: 48000, Channels: 1, Format: FormatS16LE})
+		if !errors.Is(err, tt.want) && !reflect.DeepEqual(err, tt.want) {
+			t.Errorf("Open with %v = %v, want %v", tt.err, err, tt.want)
+		}
 	}
 }
 

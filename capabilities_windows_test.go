@@ -32,6 +32,7 @@ func (f *fakeRateEndpoint) Close() error {
 
 func TestSupportedRates(t *testing.T) {
 	const endpointID = "{0.0.1.00000000}.{id}"
+	reason := errors.New("it names a playback endpoint")
 	tests := []struct {
 		name     string
 		ep       fakeRateEndpoint
@@ -47,6 +48,8 @@ func TestSupportedRates(t *testing.T) {
 		{"no rate in this format", fakeRateEndpoint{err: &wasapi.BadFormatError{Channels: 2, Format: wasapi.SampleS32}}, nil, 2, FormatS32LE,
 			RateSupport{}, &BadFormatError{Channels: 2, Format: FormatS32LE}, 1},
 		{"endpoint missing", fakeRateEndpoint{}, wasapi.ErrDeviceGone, 2, FormatS32LE, RateSupport{}, ErrDeviceGone, 1},
+		{"wrong id", fakeRateEndpoint{}, &wasapi.BadIDError{ID: endpointID, Err: reason}, 2, FormatS32LE,
+			RateSupport{}, &BadDeviceError{Value: endpointID, Err: reason}, 1},
 		{"unplugged during the query", fakeRateEndpoint{err: wasapi.ErrDeviceGone}, nil, 2, FormatS32LE, RateSupport{}, ErrDeviceGone, 1},
 		{"exclusive access disabled", fakeRateEndpoint{err: wasapi.ErrExclusiveNotAllowed}, nil, 2, FormatS32LE, RateSupport{}, ErrExclusiveNotAllowed, 1},
 		{"format without a WASAPI layout", fakeRateEndpoint{}, nil, 2, FormatS24LE, RateSupport{}, &ConfigError{Field: fieldFormat}, 0},
