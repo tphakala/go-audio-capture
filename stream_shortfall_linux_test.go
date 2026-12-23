@@ -628,6 +628,46 @@ func TestShortfallForgetsAShortageWithItsRun(t *testing.T) {
 	}
 }
 
+func TestShortfallLeavesOutTheStartOfTheDevice(t *testing.T) {
+	// The device needs 0.5 s before it captures. Nothing tells that time from a silence
+	// after the first frames when a signal cuts the first Read short.
+	for cut := range 3 { // Reads in a row
+		s, r, buf := newShortfallRing(t, shortfallPeriod, 100, 0)
+		r.started += 500 * ms
+		for range cut {
+			r.lateBy = 1
+			mustRead(t, s, buf)
+		}
+		if err := readFor(r.c, s, buf, 5*time.Second); err != nil {
+			t.Errorf("%d short Reads: err = %v for a healthy device", cut, err)
+		}
+	}
+}
+
+func TestShortfallAllowsForAStopThatTheCheckFinds(t *testing.T) {
+	// The system suspends in the Read that ends a half window, so STATUS finds the stop
+	// before a ReadI returns ESTRPIPE. That stop has a period of slack all the same. The
+	// device then loses 23% for a second, which is over the limit with one period of slack
+	// and under it with two.
+	s, r, buf := newShortfallRing(t, shortfallPeriod, 100, 0)
+	if err := readFor(r.c, s, buf, 1500*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	for r.c.now+20*ms-s.run.at < s.window/2 {
+		mustRead(t, s, buf)
+	}
+	r.sleepBy = 1
+	mustRead(t, s, buf)
+	if s.last.at != r.stopped {
+		t.Fatal("the half window does not end at the stop")
+	}
+	mustRead(t, s, buf)
+	r.rateOffset = -23 * shortfallRate / 100 // right after a restart: the model derives its past from the rate
+	if err := readFor(r.c, s, buf, 1100*time.Millisecond); err != nil {
+		t.Errorf("Read = %v within the documented limit", err)
+	}
+}
+
 func TestShortfallFindsADeviceThatOnlyGivesShortReads(t *testing.T) {
 	// A period takes this device longer than the read timeout, so READI_FRAMES returns what
 	// came meanwhile, without an error, for good.

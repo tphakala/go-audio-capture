@@ -25,10 +25,10 @@ type position struct{ at, unread int64 }
 // The number is an estimate from the sample rate and the kernel's timestamps,
 // not a count of samples. When it is not known when capture stopped (a stall, a driver
 // that does not stamp the stop, a suspend that follows an overrun), it can be off by up
-// to two periods for that gap, and it can be too low when the process is paused while
-// Read counts. After a suspend on a device that resumes in place, the frames still in the
-// buffer are delivered first, so there the loss sits up to one buffer later than
-// reported.
+// to two periods for that gap, and soon after Start also by the time the device took to
+// start. It can be too low when the process is paused while Read counts. After a suspend
+// on a device that resumes in place, the frames still in the buffer are delivered first,
+// so there the loss sits up to one buffer later than reported.
 func (s *Stream) LostFrames() uint64 { return s.lost.Load() }
 
 // originAt returns the position of a stream that starts at at with an empty ring,
@@ -44,12 +44,10 @@ func (s *Stream) originAt(at int64) position {
 // froze the unread count and stamped trigger_tstamp at the same moment.
 //
 // A stall has no stop (READI_FRAMES timed out on a stream that still runs), and
-// the stamp can be unusable. Then every frame due since the last position STATUS gave
-// that was not returned is lost, which is what s.run holds: no half window ends while
-// the device is silent (checkShortfall). Without an open run the fallback is s.last,
-// usually the entry of the last successful ReadI: the frames it returned are all that is
-// known to have been captured since, and what already waited in the ring at that moment
-// is missing from the estimate. stopped tells the stop from the fallback.
+// the stamp can be unusable. Then every frame due since the last known position that was
+// not returned is lost, which is what s.last holds. It never lies after a silence that is
+// still to be counted, because no half window ends while the device is silent
+// (checkShortfall). stopped tells the stop from the fallback.
 func (s *Stream) breakPoint(stall bool) (brk position, stopped bool) {
 	// STATUS on a running stream moves its pointers and can raise the overrun
 	// itself, and a stalled stream has nothing to tell. When STATUS fails, Recover
@@ -59,21 +57,18 @@ func (s *Stream) breakPoint(stall bool) (brk position, stopped bool) {
 			return position{at: st.Trigger, unread: st.Avail}, true
 		}
 	}
-	if s.run.at != 0 {
-		return s.run, false
-	}
 	return s.last, false
 }
 
-// isStop reports whether st.Trigger is the time the stream stopped. The stream
-// had not stopped before s.last (READI_FRAMES succeeds only on a stream that was
-// running when it was entered; see originAt for the first one), so a new stop is
-// later than that. An earlier stamp is the START one (HDA latches it there on
-// v5.10 and v6.1), and one after now is on another clock. The return of that
-// ReadI would not do as the bound: a process paused inside it gets its frames
-// long after the stop.
+// isStop reports whether st.Trigger is the time the stream stopped. The stream had not
+// stopped before s.last, which can be that very stop when STATUS found it first
+// (positionNow). An earlier stamp is the START one (HDA latches it there on v5.10 and
+// v6.1), and one after now is on another clock. After a recovery the bound is the entry of
+// the ReadI that succeeded, not its return: a process paused inside it gets its frames
+// long after the next stop. The only stop before the bound is a suspend less than a buffer
+// after Start (see originAt), which then counts like one without a time.
 func (s *Stream) isStop(st alsa.Status, now int64) bool {
-	return !st.Running && st.Trigger > s.last.at && st.Trigger <= now
+	return !st.Running && st.Trigger >= s.last.at && st.Trigger <= now
 }
 
 // countLost adds the frames lost between brk and now, after the first successful

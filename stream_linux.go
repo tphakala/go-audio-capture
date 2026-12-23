@@ -112,7 +112,7 @@ type Stream struct {
 
 	// Loss accounting, set by Start before the first Read and touched only by Read
 	// after that. See countLost.
-	last  position // the entry of the last successful ReadI, or the end of the last counted gap when that is later; at is 0 before Start
+	last  position // the last position known, less the frames returned since: from Start, after a recovery, or at the end of a half window; at is 0 before Start
 	slept int64    // sleepTime already accounted for
 
 	// Queue estimate, touched only by Read. See noteQueue.
@@ -400,31 +400,28 @@ func (s *Stream) Read(buf []byte) (int, error) {
 		n, err := s.pcm.ReadI(buf, frames)
 		if err == nil {
 			returned := rawNow()
-			origin := s.last // in the first Read what Start left
-			s.last = position{at: entered}
-			if unstarted {
+			switch {
+			case unstarted:
 				// A read of more than the buffer starts a prepared stream by itself.
 				s.last, s.slept = s.originAt(entered), slept
-				origin = s.last
+			case recoveries > 0:
+				s.last = position{at: entered} // brk holds the one before
 			}
 			s.last.unread -= int64(n)
 			if recoveries > 0 || s.qAt == 0 {
 				// The first read of an epoch, which also waited for the device to start
-				// capturing: STATUS gives the point where all three estimates begin.
+				// capturing: STATUS gives the point where the estimates begin. In the first
+				// Read of a stream s.last stays what Start left, because the device can have
+				// gone silent since, and only a half window shows that it goes on.
 				here, ran := s.positionNow()
-				switch {
-				case recoveries == 0 && n < frames:
-					// Something cut the very first Read short, and the silence of a stall
-					// would lie before here.
-					s.run = position{at: origin.at, unread: origin.unread - int64(n)}
-				case ran:
+				s.setQueue(here.unread)
+				if ran {
 					s.run = here
 					err = s.judge(here)
 				}
 				if recoveries > 0 && err == nil {
 					s.countLost(brk, slept, n, here)
 				}
-				s.setQueue(here.unread)
 			} else {
 				s.noteQueue(returned, n)
 				err = s.checkShortfall(entered, n)
@@ -510,7 +507,7 @@ func (s *Stream) ranUntil(p position) span {
 // A device that is silent right now may have stalled. The read timeout finds that, up to
 // three ReadI after the ring is empty, and one restart may cure it. So when the open run
 // lacks more than a period, the half window ends there only once the device is seen to go
-// on.
+// on, which STATUS tells in every Read until then.
 func (s *Stream) checkShortfall(entered int64, n int) error {
 	if s.run.at == 0 {
 		s.run = position{at: entered, unread: -int64(n)}
@@ -558,7 +555,8 @@ func (s *Stream) judge(end position) error {
 		return nil
 	}
 	both := span{s.before.ns + half.ns, s.before.frames + half.frames, s.before.stops + half.stops}
-	s.before, s.ran, s.run, s.short = half, span{}, end, shortage{}
+	s.before, s.ran, s.short = half, span{}, shortage{}
+	s.run, s.last = end, end
 	expected := framesIn(both.ns, s.cfg.Rate)
 	slack := (both.stops + 1) * int64(s.cfg.PeriodFrames)
 	if both.ns < s.window || both.frames+slack >= expected-expected*shortfallTolPercent/100 {
