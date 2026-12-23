@@ -821,11 +821,10 @@ func TestShortfallClockFarFromZeroKeepsInt64(t *testing.T) {
 	}
 }
 
-func TestShortfallWindowRestartsAfterEachEvaluation(t *testing.T) {
-	// 20 s of healthy capture (10 windows), then a device that drops to 0.65 x
-	// real time. A window that kept accumulating across evaluations would dilute
-	// the slow phase with the healthy 20 s and need about 8 s to flag; a window
-	// that restarts flags at its first evaluation after the change.
+func TestShortfallWindowMovesOn(t *testing.T) {
+	// 20 s of healthy capture, then a device that drops to 0.65 x real time. A window that
+	// kept growing would dilute the slow phase with the healthy 20 s and need about 8 s to
+	// flag.
 	c := withFakeClock(t)
 	fp := &fakePCM{}
 	healthy := paced(c, 1, 1)
@@ -851,9 +850,9 @@ func TestShortfallWindowRestartsAfterEachEvaluation(t *testing.T) {
 	}
 }
 
-// TestShortfallJudgesEachRunOnce is the same for the runs that overruns ended, and
-// for the slack their stops add: neither may carry over into the next window.
-func TestShortfallJudgesEachRunOnce(t *testing.T) {
+// TestShortfallWindowMovesOnAcrossOverruns is the same for the runs that overruns ended,
+// and for the slack their stops add.
+func TestShortfallWindowMovesOnAcrossOverruns(t *testing.T) {
 	s, r, buf := newShortfallRing(t, shortfallPeriod, 4, 0)
 	phase := func(d int64) error { // ends with an overrun
 		for end := r.c.now + d; r.c.now < end; {
