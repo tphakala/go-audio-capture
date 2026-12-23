@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// noticed is how much later than it could a Read may see that something changed.
+const noticed = 250 * time.Millisecond
+
 // silentClient is a started Client that gets hr from every GetBuffer, with periods of 10
 // ms and a buffer of 2 s. Make it inside the synctest bubble that reads from it.
 func silentClient(hr hresult, state uint32, stateErr error) *Client {
@@ -34,24 +37,30 @@ func TestReadWithoutFrames(t *testing.T) {
 		after    time.Duration
 	}{
 		{"endpoint gone", hrBufferEmpty, notPresent, nil, ErrDeviceGone, "0x4", time.Second},
-		{"active but silent", hrBufferEmpty, deviceStateActive, nil, ErrStalled, "", stallBound},
-		{"GetState fails", hrBufferEmpty, 0, &hresultError{HR: hrNotInitialized}, ErrStalled, "", stallBound},
+		{"active but silent", hrBufferEmpty, deviceStateActive, nil, ErrStalled, "", 5 * time.Second},
+		{"GetState fails", hrBufferEmpty, 0, &hresultError{HR: hrNotInitialized}, ErrStalled, "", 5 * time.Second},
 		{"GetState finds the endpoint invalidated", hrBufferEmpty, 0, &hresultError{HR: hrDeviceInvalidated}, ErrDeviceGone, "", time.Second},
-		{"BUFFER_ERROR every time", hrBufferError, deviceStateActive, nil, ErrStalled, "AUDCLNT_E_BUFFER_ERROR (0x88890018)", stallBound},
+		{"BUFFER_ERROR every time", hrBufferError, deviceStateActive, nil, ErrStalled, "AUDCLNT_E_BUFFER_ERROR (0x88890018)", 5 * time.Second},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				start := time.Now()
-				n, _, err := silentClient(tt.hr, tt.state, tt.stateErr).Read(make([]byte, 8))
-				if n != 0 || !errors.Is(err, tt.want) || !strings.Contains(err.Error(), tt.text) {
-					t.Errorf("Read = (%d, %v), want %v with %q", n, err, tt.want, tt.text)
-				}
-				if took := time.Since(start); took < tt.after || took > tt.after+maxPoll {
-					t.Errorf("Read ended after %v, want %v and at most one poll more", took, tt.after)
-				}
+		for _, started := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, started %v", tt.name, started), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					c := silentClient(tt.hr, tt.state, tt.stateErr)
+					if !started {
+						c.lastPacket = time.Time{}
+					}
+					begin := time.Now()
+					n, _, err := c.Read(make([]byte, 8))
+					if n != 0 || !errors.Is(err, tt.want) || !strings.Contains(err.Error(), tt.text) {
+						t.Errorf("Read = (%d, %v), want %v with %q", n, err, tt.want, tt.text)
+					}
+					if took := time.Since(begin); took < tt.after || took > tt.after+noticed {
+						t.Errorf("Read ended after %v, want %v and at most %v more", took, tt.after, noticed)
+					}
+				})
 			})
-		})
+		}
 	}
 }
 
@@ -71,13 +80,16 @@ func TestReadAsksForAPacketBeforeTheState(t *testing.T) {
 				c := silentClient(hrBufferEmpty, tt.state, nil)
 				start := time.Now()
 				c.getPacketFn = func() (capturePacket, hresult) {
-					if time.Since(start) < silenceStep {
+					if time.Since(start) < time.Second {
 						return capturePacket{}, hrBufferEmpty
 					}
 					return capturePacket{data: pcm16(4, 1), frames: 4}, tt.hr
 				}
 				if n, _, err := c.Read(make([]byte, 8)); !errors.Is(err, tt.want) || (n == 4) != (tt.want == nil) {
 					t.Errorf("Read = (%d, %v), want %v", n, err, tt.want)
+				}
+				if took := time.Since(start); took > time.Second+noticed {
+					t.Errorf("Read ended after %v, want at most %v", took, time.Second+noticed)
 				}
 			})
 		})
@@ -106,8 +118,8 @@ func TestReadStallBoundIsPerRead(t *testing.T) {
 			if n, disc, err := c.Read(make([]byte, 8)); n != 4 || disc || err != nil {
 				t.Fatalf("Read %d = (%d, %v, %v), want (4, false, nil)", i, n, disc, err)
 			}
-			if late := time.Since(due); late > maxPoll {
-				t.Errorf("Read %d returned %v after its packet came, want at most %v", i, late, maxPoll)
+			if late := time.Since(due); late > noticed {
+				t.Errorf("Read %d returned %v after its packet came, want at most %v", i, late, noticed)
 			}
 			time.Sleep(time.Minute)
 		}
@@ -132,6 +144,48 @@ func TestCloseWakesWaitingRead(t *testing.T) {
 			t.Errorf("Read returned %v after Close, want at once", took)
 		}
 	})
+}
+
+func TestReadAfterCloseMakesNoCall(t *testing.T) {
+	// Close has released the COM objects that GetBuffer and GetState use.
+	c := silentClient(hrBufferEmpty, deviceStateActive, nil)
+	c.getPacketFn = func() (capturePacket, hresult) {
+		t.Error("GetBuffer after Close")
+		return capturePacket{}, hrDeviceInvalidated
+	}
+	for range 2 {
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+	if n, _, err := c.Read(make([]byte, 8)); n != 0 || !errors.Is(err, ErrClosed) {
+		t.Errorf("Read = (%d, %v), want ErrClosed", n, err)
+	}
+}
+
+func TestReadThatWakesAsItIsClosedMakesNoCall(t *testing.T) {
+	// The first wait ends at the instant of Close, so in some of the rounds Read gets the
+	// lock second: it may not go on with objects that Close has released.
+	for range 200 {
+		synctest.Test(t, func(t *testing.T) {
+			c := silentClient(hrBufferEmpty, deviceStateActive, nil)
+			c.getPacketFn = func() (capturePacket, hresult) { // under the lock
+				if c.closed {
+					t.Error("GetBuffer after Close")
+				}
+				return capturePacket{}, hrBufferEmpty
+			}
+			done := make(chan error, 1)
+			go func() { _, _, err := c.Read(make([]byte, 8)); done <- err }()
+			time.Sleep(pollWait(c.period, c.longestWait, 0))
+			if err := c.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if err := <-done; !errors.Is(err, ErrClosed) {
+				t.Errorf("Read = %v, want ErrClosed", err)
+			}
+		})
+	}
 }
 
 // deliver makes c hand out a packet of 4 frames every period, the first after half of
@@ -195,6 +249,25 @@ func TestReadPollsWhenAPacketIsDue(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestReadCatchesUp(t *testing.T) {
+	// A consumer that was held up finds many packets and must get them without a wait, or
+	// the buffer, which is still nearly full, overflows at the next hold-up.
+	synctest.Test(t, func(t *testing.T) {
+		c := silentClient(hrBufferEmpty, deviceStateActive, nil)
+		taken, _ := deliver(c, false)
+		time.Sleep(1500 * time.Millisecond)
+		start := time.Now()
+		for range 150 {
+			if n, _, err := c.Read(make([]byte, 8)); n != 4 || err != nil {
+				t.Fatalf("Read = (%d, %v), want 4 frames", n, err)
+			}
+		}
+		if took := time.Since(start); took != 0 || *taken != 150 {
+			t.Errorf("%d packets read in %v, want the 150 that waited at once", *taken, took)
+		}
+	})
 }
 
 func TestReadPollsTwicePerBuffer(t *testing.T) {
