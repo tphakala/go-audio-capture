@@ -26,6 +26,9 @@ var (
 	devSndRoot = "/dev/snd"
 )
 
+// deviceIDForms says in a BadDeviceError what a valid id looks like.
+const deviceIDForms = "hw:card,device, hw:CARD=name,DEV=dev, or usb:vid:pid:..."
+
 // Devices enumerates capture-capable PCM devices from /proc/asound. A device
 // appears when its card has a capture PCM node (card{C}/pcm{D}c); playback-only
 // cards are skipped. The result is a point-in-time snapshot: there is no

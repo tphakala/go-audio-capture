@@ -3,7 +3,6 @@ package capture
 import (
 	"errors"
 	"fmt"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -109,14 +108,10 @@ type BadDeviceError struct {
 }
 
 func (e *BadDeviceError) Error() string {
-	want := "hw:card,device, hw:CARD=name,DEV=dev, or usb:vid:pid:..."
-	if runtime.GOOS == "windows" {
-		want = "the ID of an entry of Devices"
-	}
 	if e.Err != nil {
-		return fmt.Sprintf("capture: invalid device id %q: %v (want %s)", e.Value, e.Err, want)
+		return fmt.Sprintf("capture: invalid device id %q: %v (want %s)", e.Value, e.Err, deviceIDForms)
 	}
-	return fmt.Sprintf("capture: invalid device id %q (want %s)", e.Value, want)
+	return fmt.Sprintf("capture: invalid device id %q (want %s)", e.Value, deviceIDForms)
 }
 
 // Unwrap reports the specific parse failure so errors.Is and errors.As can

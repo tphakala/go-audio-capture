@@ -2,6 +2,9 @@
 
 package capture
 
+// deviceIDForms completes the text of BadDeviceError, which nothing returns here.
+const deviceIDForms = "a platform with a capture backend"
+
 // SupportedRates returns ErrCapabilitiesUnsupported on this platform.
 func SupportedRates(device string, channels int, format Format) (RateSupport, error) {
 	_ = device
