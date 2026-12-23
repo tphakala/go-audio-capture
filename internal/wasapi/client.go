@@ -390,7 +390,8 @@ func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layo
 // SupportedRates returns the standard rates, in ascending order, at which the
 // endpoint takes the channel count and sample format in exclusive mode. There is
 // at least one when err is nil: an endpoint that takes none gives a
-// *BadFormatError with Rate 0.
+// *BadFormatError with Rate 0. Like Negotiate it does not lock against Close, so call
+// it before the Client is shared.
 func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
 	return supportedRates(c, channels, sf)
 }
@@ -509,7 +510,8 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 // longer active. On a running stream call it only once GetBuffer has yielded no
 // frames: a stream on an endpoint the user disabled can go on delivering. Any other
 // failure of GetState says nothing either way, so the caller's bound decides. The
-// caller holds c.mu, except in Negotiate, before the stream is shared.
+// caller holds c.mu, except in Negotiate and SupportedRates, before the Client is
+// shared.
 func (c *Client) checkActive() error {
 	state, err := c.stateFn()
 	switch {
