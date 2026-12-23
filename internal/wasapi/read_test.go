@@ -239,6 +239,7 @@ func TestReadPollsWhenAPacketIsDue(t *testing.T) {
 					if *taken > 1 { // the wait for the first one starts from Start
 						late = max(late, time.Since(start)-time.Duration(*taken-1)*tt.period-tt.period/2)
 					}
+					time.Sleep(tt.period / 4) // the consumer works on it
 				}
 				if late > tt.latest {
 					t.Errorf("a packet waited %v, want at most %v", late, tt.latest)
