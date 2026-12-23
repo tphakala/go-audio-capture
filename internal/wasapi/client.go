@@ -153,6 +153,9 @@ func Open(id string) (*Client, error) {
 // state or have lost its IAudioClient, so the caller must still call Close
 // (idempotent), and may call nothing else. The sole caller (the public Stream)
 // does this.
+//
+// Do not call it while SupportedRates runs: it can replace the IAudioClient that the
+// query uses.
 func (c *Client) Negotiate(rate, channels int, sf SampleFormat) (Negotiated, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -436,8 +439,7 @@ func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layo
 // the channel count and sample format in exclusive mode, out of the standard rates
 // and that of its default format. There is at least one when err is nil: an endpoint
 // that takes none gives a *BadFormatError with Rate 0. It does not hold up a Read in
-// another goroutine, and Close waits for it. Do not call it while Negotiate runs,
-// which can replace the IAudioClient.
+// another goroutine, and Close waits for it.
 func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
 	c.mu.Lock()
 	if c.closed.Load() {
