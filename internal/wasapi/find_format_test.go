@@ -4,8 +4,10 @@ package wasapi
 
 import (
 	"errors"
+	"reflect"
 	"slices"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -22,8 +24,12 @@ type fakeEndpoint struct {
 	blob     []byte  // the default format
 	failAt   int     // the query (from 1) that hr answers, 0 for none
 	hr       hresult // what query failAt returns
+	// An endpoint that is being unplugged refuses every format from query removedAt
+	// on, and state check inactiveAt is the first to find it gone (0 for never).
+	removedAt, inactiveAt int
 
-	queries, reads int
+	queries, reads, checks int
+	slept                  time.Duration
 }
 
 // plainHeader is the layout of a WAVEFORMATEX, which has no valid bits or mask.
@@ -46,12 +52,19 @@ func (e *fakeEndpoint) isFormatSupported(f *waveFormatExtensible) hresult {
 		subtype = ksSubtypeIEEEFloat
 	}
 	block := e.channels * bytes
-	if int(f.nChannels) != e.channels || int(f.wBitsPerSample) != 8*bytes || f.subFormat != subtype ||
-		int(f.nBlockAlign) != block || int(f.nAvgBytesPerSec) != block*int(f.nSamplesPerSec) {
+	// The default format may differ from the request.
+	header := unsafe.Slice((*byte)(unsafe.Pointer(f)), unsafe.Sizeof(*f))
+	isDefault := len(e.blob) > 0 && slices.Equal(header[:len(e.blob)], e.blob)
+	deviates := int(f.nChannels) != e.channels || int(f.wBitsPerSample) != 8*bytes || f.subFormat != subtype ||
+		int(f.nBlockAlign) != block || int(f.nAvgBytesPerSec) != block*int(f.nSamplesPerSec)
+	if deviates && !isDefault {
 		e.t.Errorf("query %d deviates from %d ch %v: %+v", e.queries, e.channels, e.sf, *f)
 	}
 	if e.queries == e.failAt {
 		return e.hr
+	}
+	if e.removedAt > 0 && e.queries >= e.removedAt {
+		return hrUnsupportedFormat
 	}
 	if slices.Contains(e.rates, int(f.nSamplesPerSec)) && slices.Contains(e.accepts, spelling(f)) {
 		return sOK
@@ -63,6 +76,16 @@ func (e *fakeEndpoint) defaultFormat() []byte {
 	e.reads++
 	return e.blob
 }
+
+func (e *fakeEndpoint) checkActive() error {
+	e.checks++
+	if e.inactiveAt > 0 && e.checks >= e.inactiveAt {
+		return ErrDeviceGone
+	}
+	return nil
+}
+
+func (e *fakeEndpoint) settleSleep(d time.Duration) { e.slept += d }
 
 // formatBlob is the property value for a default format.
 func formatBlob(channels int, sf SampleFormat, l layout) []byte {
@@ -202,6 +225,65 @@ func TestFindFormatErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A refusal is returned only once the endpoint takes its own default format: one
+// that is being unplugged refuses everything before its state changes.
+func TestFindFormatConfirmsRefusal(t *testing.T) {
+	const ms = time.Millisecond
+	badRate := &BadRateError{Requested: 192000, Min: 44100, Max: 96000}
+	badFormat := &BadFormatError{Rate: 192000, Channels: 2, Format: SampleS32}
+	s32 := layout{validBits: 24, mask: 0x3}
+	def := formatBlob(2, SampleS32, s32)
+	tooLong := slices.Clone(def)
+	tooLong[16]++ // cbSize past the end of the struct
+
+	// The search takes 42 queries: 3 layouts at 192 kHz, then 3 at each of the 11
+	// refused standard rates and 2 at each of the 3 accepted ones.
+	tests := []struct {
+		name                  string
+		blob                  []byte
+		removedAt, inactiveAt int
+		failAt                int
+		want                  error
+		queries, checks       int
+		slept                 time.Duration
+	}{
+		{"healthy", def, 0, 0, 0, badRate, 43, 0, 0},
+		{"no default format", nil, 1, 0, 0, badFormat, 45, 0, 0},
+		{"default format longer than the struct", tooLong, 0, 0, 0, badRate, 42, 0, 0},
+		{"unplugged before the search", def, 1, 3, 0, ErrDeviceGone, 48, 3, 20 * ms},
+		{"unplugged in the rate sweep", def, 21, 1, 0, ErrDeviceGone, 0, 1, 0},
+		{"query fails once the endpoint is gone", def, 1, 0, 47, ErrDeviceGone, 47, 1, 10 * ms},
+		{"refuses its default format but stays active", def, 1, 0, 0, badFormat, 66, 21, 200 * ms},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := &fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{s32}, rates: []int{44100, 48000, 96000},
+				blob: tt.blob, removedAt: tt.removedAt, inactiveAt: tt.inactiveAt, failAt: tt.failAt, hr: hrDeviceInvalidated}
+			_, err := findFormat(e, 192000, 2, SampleS32)
+			if !errors.Is(err, tt.want) && !reflect.DeepEqual(err, tt.want) {
+				t.Errorf("err = %v, want %v", err, tt.want)
+			}
+			if tt.queries != 0 && e.queries != tt.queries {
+				t.Errorf("%d queries, want %d", e.queries, tt.queries)
+			}
+			if e.checks != tt.checks || e.slept != tt.slept {
+				t.Errorf("%d state checks and %v of sleep, want %d and %v", e.checks, e.slept, tt.checks, tt.slept)
+			}
+		})
+	}
+
+	// The default format of some devices is an 18-byte WAVEFORMATEX, which a driver
+	// takes as it is. The search takes 30 queries: 2 layouts at each of 15 rates.
+	t.Run("plain default format", func(t *testing.T) {
+		e := &fakeEndpoint{t: t, channels: 2, sf: SampleS16, accepts: []layout{plainHeader}, rates: []int{48000},
+			blob: formatBlob(2, SampleS16, layout{validBits: 16, plain: true})[:18]}
+		_, err := findFormat(e, 192000, 2, SampleS16)
+		if _, ok := errors.AsType[*BadRateError](err); !ok || e.queries != 31 || e.checks != 0 {
+			t.Errorf("err = %v after %d queries and %d state checks, want *BadRateError after 31 and 0", err, e.queries, e.checks)
+		}
+	})
 }
 
 // The default format is a user setting, so an endpoint that takes a usual layout

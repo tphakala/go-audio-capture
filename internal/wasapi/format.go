@@ -123,6 +123,10 @@ type waveFormatExtensible struct {
 	subFormat           windows.GUID
 }
 
+// waveFormatExSize is the size of a WAVEFORMATEX, the first fields of
+// waveFormatExtensible up to and including cbSize.
+const waveFormatExSize = 18
+
 // Compile-time guard: the two struct sizes are load-bearing for the ABI. If
 // either drifts, one of these declarations becomes a negative array length or a
 // non-constant index and the package fails to compile.
@@ -212,19 +216,26 @@ func extraLayouts(channels int, sf SampleFormat, usual []layout, def *waveFormat
 	return extra
 }
 
+// rawHeader returns the header in b, the value of PKEY_AudioEngine_DeviceFormat,
+// or nil when b is shorter than a WAVEFORMATEX. What b lacks is zero.
+func rawHeader(b []byte) *waveFormatExtensible {
+	if len(b) < waveFormatExSize {
+		return nil
+	}
+	f := new(waveFormatExtensible)
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(f)), unsafe.Sizeof(*f)), b)
+	return f
+}
+
 // parseDeviceFormat reads the header in b, the value of PKEY_AudioEngine_DeviceFormat.
 // It returns the zero value unless b holds a whole WAVEFORMATEXTENSIBLE: a plain
 // WAVEFORMATEX has neither a mask nor separate valid bits to offer.
 func parseDeviceFormat(b []byte) waveFormatExtensible {
-	var f waveFormatExtensible
-	if len(b) < int(unsafe.Sizeof(f)) {
-		return f
-	}
-	copy(unsafe.Slice((*byte)(unsafe.Pointer(&f)), unsafe.Sizeof(f)), b)
-	if f.wFormatTag != wfTagExtensible {
+	f := rawHeader(b)
+	if f == nil || len(b) < int(unsafe.Sizeof(*f)) || f.wFormatTag != wfTagExtensible {
 		return waveFormatExtensible{}
 	}
-	return f
+	return *f
 }
 
 // pcmFormat builds the header for the exact rate, channel count and sample format,

@@ -31,6 +31,14 @@ const (
 	stallBound = 5 * time.Second
 )
 
+// While an endpoint is being unplugged it refuses every format before its state
+// changes (measured for up to 59 ms on a USB device). confirmRefusal checks every
+// settleStep until settleBound has passed.
+const (
+	settleStep  = 10 * time.Millisecond
+	settleBound = 200 * time.Millisecond
+)
+
 // Stream periods in the 100 ns units of REFERENCE_TIME.
 const (
 	fallbackPeriod = 10 * 10_000  // 10 ms, when the endpoint reports no period
@@ -247,6 +255,14 @@ func initializeStream(c streamInitializer, f *waveFormatExtensible) error {
 type formatProber interface {
 	isFormatSupported(f *waveFormatExtensible) hresult
 	defaultFormat() []byte
+	checkActive() error
+	settleSleep(d time.Duration)
+}
+
+// refusesFormat reports whether h, from IsFormatSupported, says that the endpoint
+// does not take the format.
+func (h hresult) refusesFormat() bool {
+	return h == sFALSE || h == hrUnsupportedFormat || h == hrInvalidArg
 }
 
 // errRefused is firstAccepted's answer when the endpoint refused every layout.
@@ -257,7 +273,8 @@ var errRefused = errors.New("wasapi: format refused")
 // format adds and the plain header. If all are refused, it asks for all of them at
 // the standard rates: if some rate works, the requested rate was the problem
 // (*BadRateError with the working range), otherwise the channel/format combo is
-// unsupported (*BadFormatError).
+// unsupported (*BadFormatError). Either is confirmed first, because an endpoint
+// that is being unplugged refuses everything (confirmRefusal).
 func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveFormatExtensible, error) {
 	if channels < 1 || channels > math.MaxUint16 {
 		// The header holds the count in 16 bits, so it would ask for another one.
@@ -268,7 +285,8 @@ func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveForma
 	if !errors.Is(err, errRefused) {
 		return f, err
 	}
-	def := parseDeviceFormat(p.defaultFormat())
+	raw := p.defaultFormat()
+	def := parseDeviceFormat(raw)
 	extra := extraLayouts(channels, sf, layouts, &def)
 	f, err = firstAccepted(p, rate, channels, sf, extra)
 	if !errors.Is(err, errRefused) {
@@ -279,9 +297,37 @@ func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveForma
 		return nil, err
 	}
 	if len(rates) == 0 {
-		return nil, &BadFormatError{Rate: rate, Channels: channels, Format: sf}
+		return nil, confirmRefusal(p, raw, &BadFormatError{Rate: rate, Channels: channels, Format: sf})
 	}
-	return nil, &BadRateError{Requested: rate, Min: rates[0], Max: rates[len(rates)-1]}
+	return nil, confirmRefusal(p, raw, &BadRateError{Requested: rate, Min: rates[0], Max: rates[len(rates)-1]})
+}
+
+// confirmRefusal returns refusal, or an error that wraps ErrDeviceGone when the
+// endpoint is being unplugged. Until its state changes, such an endpoint refuses
+// every format, so refusal holds only if it takes raw, its own default format.
+// While it refuses that too, the state decides, checked every settleStep for up to
+// settleBound. Without a default format, or with one whose cbSize would make the
+// driver read past the header struct, there is nothing to ask for.
+func confirmRefusal(p formatProber, raw []byte, refusal error) error {
+	def := rawHeader(raw)
+	if def == nil || waveFormatExSize+uintptr(def.cbSize) > unsafe.Sizeof(*def) {
+		return refusal
+	}
+	for waited := time.Duration(0); ; waited += settleStep {
+		switch hr := p.isFormatSupported(def); {
+		case hr == sOK:
+			return refusal
+		case !hr.refusesFormat():
+			return &hresultError{Op: "IsFormatSupported", HR: hr}
+		}
+		if err := p.checkActive(); err != nil {
+			return err
+		}
+		if waited >= settleBound {
+			return refusal
+		}
+		p.settleSleep(settleStep)
+	}
 }
 
 // firstAccepted returns the header of the first layout the endpoint takes, or
@@ -290,11 +336,10 @@ func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveForma
 func firstAccepted(p formatProber, rate, channels int, sf SampleFormat, layouts []layout) (*waveFormatExtensible, error) {
 	for _, l := range layouts {
 		f := pcmFormat(rate, channels, sf, l)
-		switch hr := p.isFormatSupported(f); hr {
-		case sOK:
+		switch hr := p.isFormatSupported(f); {
+		case hr == sOK:
 			return f, nil
-		case sFALSE, hrUnsupportedFormat, hrInvalidArg:
-		default:
+		case !hr.refusesFormat():
 			return nil, &hresultError{Op: "IsFormatSupported", HR: hr}
 		}
 	}
@@ -400,9 +445,10 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 }
 
 // checkActive returns an error that wraps ErrDeviceGone when the endpoint is no
-// longer active. Call it only once GetBuffer has yielded no frames: a stream on an
-// endpoint the user disabled can go on delivering. Any other failure of GetState
-// says nothing either way, so stallBound decides. The caller holds c.mu.
+// longer active. On a running stream call it only once GetBuffer has yielded no
+// frames: a stream on an endpoint the user disabled can go on delivering. Any other
+// failure of GetState says nothing either way, so the caller's bound decides. The
+// caller holds c.mu, except in Negotiate, before the stream is shared.
 func (c *Client) checkActive() error {
 	state, err := c.stateFn()
 	switch {
@@ -655,6 +701,9 @@ func (c *Client) devicePeriods() (defPer, minPer int64, err error) {
 	}
 	return defPer, minPer, nil
 }
+
+// settleSleep waits between two checks of confirmRefusal.
+func (c *Client) settleSleep(d time.Duration) { time.Sleep(d) }
 
 // defaultFormat returns the raw header of the endpoint's default format, or nil.
 func (c *Client) defaultFormat() []byte { return deviceFormat(c.device) }
