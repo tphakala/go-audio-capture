@@ -440,7 +440,8 @@ func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layo
 // the channel count and sample format in exclusive mode, out of the standard rates
 // and that of its default format. There is at least one when err is nil: an endpoint
 // that takes none gives a *BadFormatError with Rate 0. It does not hold up a Read in
-// another goroutine, and Close waits for it.
+// another goroutine. A Close during the call waits for it, and the result is then
+// ErrClosed.
 func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
 	c.mu.Lock()
 	if c.closed.Load() {
@@ -450,7 +451,11 @@ func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
 	c.readerWG.Add(1) // under c.mu, as in Read
 	c.mu.Unlock()
 	defer c.readerWG.Done()
-	return supportedRates(c, channels, sf)
+	rates, err := supportedRates(c, channels, sf)
+	if c.closed.Load() {
+		return nil, ErrClosed
+	}
+	return rates, err
 }
 
 // supportedRates asks for every layout findFormat would try, at each rate of
