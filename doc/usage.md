@@ -43,7 +43,7 @@ for {
 
 `Read` is blocking and single-consumer. `Close` may be called from another goroutine to unblock it. Overruns are recovered internally and counted in `Stream.Xruns()`; [Failure handling](errors.md) lists every error and what to do about it.
 
-`Stream.Negotiated` reports what the hardware agreed to: a `Config` with the actual values, and `ValidBits`, the number of bits per sample the driver accepted as audio (for `FormatS32LE`, 32 is tried before 24 and 20). On Linux `ValidBits` is always 0 (not known).
+`Stream.Negotiated` reports what the hardware agreed to: a `Config` with the actual values, and `ValidBits`, the number of bits per sample the driver accepted as audio. On Windows `FormatS32LE` is tried with 32, then 24, then 20 of them; on Linux `ValidBits` is always 0 (not known).
 
 ### Lost frames (Linux)
 
