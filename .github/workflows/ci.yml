@@ -109,9 +109,9 @@ jobs:
       - name: Build
         run: go build ./...
 
-      # The GitHub Windows runner has no capture hardware; the enumeration
-      # integration test skips gracefully on an empty device list, and the rest
-      # of the suite is seam-injected and hardware-free.
+      # The GitHub Windows runner has no audio hardware, so the tests that call a
+      # real endpoint skip there, and a green run says nothing about those COM
+      # calls. The rest of the suite is seam-injected and hardware-free.
       - name: Test with race detector
         run: go test -race ./...
 
