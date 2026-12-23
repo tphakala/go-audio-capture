@@ -326,7 +326,8 @@ func (e *GeometryError) Error() string {
 // Unwrap returns the driver's error so errors.Is can match its errno.
 func (e *GeometryError) Unwrap() error { return e.Err }
 
-// ConfigError reports an invalid field in a Config passed to Open.
+// ConfigError reports an invalid field in a Config passed to Open, or an invalid
+// channel count or format passed to a rate query.
 type ConfigError struct {
 	Field  string
 	Reason string
