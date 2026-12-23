@@ -42,17 +42,17 @@ func TestResolveDeviceRejectsNUL(t *testing.T) {
 	}
 }
 
-// TestDataFlow reads the data flow of the first active playback and capture endpoint
-// of this machine. It skips where there is none, as on GitHub's Windows runners.
-func TestDataFlow(t *testing.T) {
-	for name, want := range map[string]uint32{"playback": eRender, "capture": eCapture} {
+// TestResolveDeviceByID looks up the first active playback and capture endpoint of this
+// machine by its id. It skips where there is none, as on GitHub's Windows runners.
+func TestResolveDeviceByID(t *testing.T) {
+	for name, flow := range map[string]uint32{"playback": eRender, "capture": eCapture} {
 		t.Run(name, func(t *testing.T) {
 			enum, err := createEnumerator()
 			if err != nil {
 				t.Skip(err)
 			}
 			defer release(enum)
-			coll, err := enumEndpoints(enum, want, deviceStateActive)
+			coll, err := enumEndpoints(enum, flow, deviceStateActive)
 			if err != nil {
 				t.Skip(err)
 			}
@@ -62,8 +62,15 @@ func TestDataFlow(t *testing.T) {
 				t.Skipf("no active endpoint: %v", err)
 			}
 			defer release(dev)
-			if flow, err := dataFlow(dev); err != nil || flow != want {
-				t.Errorf("dataFlow = %d, %v, want %d", flow, err, want)
+			id, err := deviceID(dev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := resolveDevice(enum, id)
+			defer release(got)
+			_, bad := errors.AsType[*BadIDError](err)
+			if want := flow == eRender; bad != want || (err != nil) != want {
+				t.Errorf("resolveDevice = %v, want *BadIDError for a playback endpoint only", err)
 			}
 		})
 	}
