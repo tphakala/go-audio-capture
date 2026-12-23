@@ -18,8 +18,10 @@ import (
 	"github.com/tphakala/go-audio-capture/internal/samplerate"
 )
 
-// ErrClosed is returned by Client.Read after Close has been called (including
-// when Close unblocks a parked Read). The public layer maps it to capture.ErrClosed.
+// ErrClosed is returned by Negotiate, SupportedRates, Start and Read after Close has
+// been called (including when Close unblocks a parked Read). The public layer maps it
+// to capture.ErrClosed in Stream.Start and Stream.Read, where the Close can come from
+// another goroutine.
 var ErrClosed = errors.New("wasapi: stream closed")
 
 const (
