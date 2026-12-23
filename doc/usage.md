@@ -129,7 +129,7 @@ Both return:
 - on Linux, `*AmbiguousDeviceError` when several units report the serial in the id;
 - `ErrDeviceGone` when the device is missing or was removed during the query, or the Windows audio service is not running (on Linux, [unplug during a call](errors.md#unplug-during-a-call-linux) covers a removal still in progress);
 - on Windows, `ErrExclusiveNotAllowed` when exclusive access is disabled for the endpoint;
-- on Windows, an error that names `IsFormatSupported` when the endpoint, asked again at the end, refuses a format it took during the query, because the list could be short;
+- on Windows, an error that matches no type or sentinel listed here and names `IsFormatSupported`, when the endpoint contradicts itself on being asked again at the end (it refuses a format it took, or takes its default format only after a refusal), because the list could be short;
 - on Linux, from `SupportedRatesVerified` only, the driver's `ENOMEM` unchanged when the buffer for a rate cannot be allocated, which can be temporary;
 - `ErrCapabilitiesUnsupported` on platforms other than Linux and Windows on amd64 or arm64.
 
