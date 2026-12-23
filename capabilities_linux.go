@@ -47,9 +47,8 @@ var openRatePCM = func(card, device int) (ratePCM, error) {
 // id can also fail before any open, with *BadDeviceError for a malformed id,
 // *DeviceNotFoundError (which unwraps to ErrDeviceGone) when a stable id
 // matches nothing present, or *AmbiguousDeviceError when it matches more than
-// one. In the ErrDeviceInUse and
-// ErrDeviceGone cases the caller should fall back to a static rate list rather
-// than treating the query as authoritative.
+// one. After ErrDeviceInUse the caller should fall back to a static rate list
+// rather than treating the query as authoritative.
 func SupportedRates(device string, channels int, format Format) (RateSupport, error) {
 	r, err := prepareQuery(device, channels, format)
 	if err != nil {
@@ -145,12 +144,12 @@ func queryRates(p ratePCM, channels int, format Format) (RateSupport, error) {
 // It is more expensive than SupportedRates (one commit per advertised rate) so it
 // is meant for occasional capability discovery, not a hot path. The open is
 // non-blocking (alsa.OpenPCM, like every query here) so it never waits on a busy
-// device. Errors map exactly as SupportedRates: a busy or missing device yields
-// ErrDeviceInUse / ErrDeviceGone (a device removed during the HW_REFINE or
-// HW_PARAMS passes included; see ErrDeviceGone for a removal still in
-// progress) and the caller should fall back to a static list. An ENOMEM from a
-// commit is returned unchanged: it can be temporary, and dropping the rate for
-// it would silently shorten the list.
+// device. Errors map exactly as SupportedRates: a missing device yields
+// ErrDeviceGone (a device removed during the HW_REFINE or HW_PARAMS passes
+// included; see ErrDeviceGone for a removal still in progress), and a busy one
+// ErrDeviceInUse, after which the caller should fall back to a static list. An
+// ENOMEM from a commit is returned unchanged: it can be temporary, and dropping
+// the rate for it would silently shorten the list.
 func SupportedRatesVerified(device string, channels int, format Format) (RateSupport, error) {
 	r, err := prepareQuery(device, channels, format)
 	if err != nil {
