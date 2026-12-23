@@ -508,8 +508,9 @@ func (s *Stream) ranUntil(p position) span {
 // read, as if nothing waited there, which can only make the device look faster.
 //
 // A device that is silent right now may have stalled. The read timeout finds that, up to
-// three ReadI later, and one restart may cure it. So when the open run lacks more than a
-// period, the half window ends there only once the device is seen to go on.
+// three ReadI after the ring is empty, and one restart may cure it. So when the open run
+// lacks more than a period, the half window ends there only once the device is seen to go
+// on.
 func (s *Stream) checkShortfall(entered int64, n int) error {
 	if s.run.at == 0 {
 		s.run = position{at: entered, unread: -int64(n)}
