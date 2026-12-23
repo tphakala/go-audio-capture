@@ -32,10 +32,11 @@ var openRateEndpoint = func(id string) (rateEndpoint, error) {
 // *BadFormatError, so a nil error comes with at least one rate. FormatS24LE, which
 // WASAPI does not have, and a channel count out of range yield *ConfigError before
 // the endpoint is opened. An endpoint that is missing or removed during the query,
-// or a stopped audio service, yields ErrDeviceGone, and one with exclusive access
-// disabled ErrExclusiveNotAllowed. When the endpoint refuses a format it took, but
-// stays present, the list could be short, and an error that names IsFormatSupported
-// is returned instead.
+// or a stopped audio service, yields ErrDeviceGone, an id that Windows does not take
+// for an endpoint id, or that names a playback endpoint, *BadDeviceError, and an
+// endpoint with exclusive access disabled ErrExclusiveNotAllowed. When the endpoint
+// refuses a format it took, but stays present, the list could be short, and an error
+// that names IsFormatSupported is returned instead.
 func SupportedRates(device string, channels int, format Format) (RateSupport, error) {
 	sf, err := validateLayout(channels, format)
 	if err != nil {

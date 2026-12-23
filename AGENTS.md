@@ -52,7 +52,7 @@ This is the robustness contract. A change to any row is a behaviour change and n
 
 | Condition | Linux | Windows | What the caller should do |
 |---|---|---|---|
-| Malformed device id | `*BadDeviceError` | n/a (endpoint ids are opaque) | fix the configuration |
+| Malformed device id | `*BadDeviceError` | `*BadDeviceError` from `Open` and `SupportedRates*` for an id that Windows does not take for an endpoint id (it checks only the beginning, so one that was cut off is `ErrDeviceGone`), and for the id of a playback endpoint; `*DeviceNotFoundError` from `Resolve` | fix the configuration |
 | Stable id matches no present device | `*DeviceNotFoundError` (unwraps to `ErrDeviceGone`) | `ErrDeviceGone` from `Open`; `*DeviceNotFoundError` (unwraps to `ErrDeviceGone`) from `Resolve` | wait for the device to reappear, then reopen |
 | `/proc/asound/cards` missing and no capture node in `/dev/snd` (no ALSA, or a container without sound devices) | empty list and nil error from `Devices` | n/a | nothing, or poll again later |
 | `/proc/asound/cards` missing while `/dev/snd` has a capture node (masked by Docker, or `CONFIG_SND_PROC_FS=n`) | the read error from `Devices`; `ErrDeviceGone` wrapping it from `Resolve` and from `Open` with a stable id | n/a | expose `/proc/asound`, or open by `hw:N,D` |

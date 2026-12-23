@@ -59,6 +59,7 @@ const (
 var (
 	clsidMMDeviceEnumerator = windows.GUID{Data1: 0xBCDE0395, Data2: 0xE52F, Data3: 0x467C, Data4: [8]byte{0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}}
 	iidIMMDeviceEnumerator  = windows.GUID{Data1: 0xA95664D2, Data2: 0x9614, Data3: 0x4F35, Data4: [8]byte{0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}}
+	iidIMMEndpoint          = windows.GUID{Data1: 0x1BE09788, Data2: 0x6894, Data3: 0x4089, Data4: [8]byte{0x85, 0x86, 0x9A, 0x2A, 0x6C, 0x26, 0x5A, 0xC5}}
 	iidIAudioClient         = windows.GUID{Data1: 0x1CB9AD4C, Data2: 0xDBFA, Data3: 0x4C32, Data4: [8]byte{0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}}
 	iidIAudioCaptureClient  = windows.GUID{Data1: 0xC8ADBD64, Data2: 0xE71E, Data3: 0x48A0, Data4: [8]byte{0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}}
 )
@@ -67,7 +68,8 @@ var (
 
 const (
 	// IUnknown
-	mRelease = 2
+	mQueryInterface = 0
+	mRelease        = 2
 
 	// IMMDeviceEnumerator
 	mEnumAudioEndpoints      = 3
@@ -83,6 +85,9 @@ const (
 	mDevOpenPropertyStore = 4
 	mDevGetID             = 5
 	mDevGetState          = 6
+
+	// IMMEndpoint
+	mEndpointGetDataFlow = 3
 
 	// IPropertyStore
 	mPropGetValue = 5

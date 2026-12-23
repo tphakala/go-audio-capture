@@ -61,6 +61,20 @@ func (e *BadFormatError) Error() string {
 	return fmt.Sprintf("wasapi: format %d ch / %s @ %d Hz not supported in exclusive mode", e.Channels, e.Format, e.Rate)
 }
 
+// BadIDError reports an id that can never name a capture endpoint: Windows does not
+// take it for an endpoint id, or it is the id of a playback endpoint. An id Windows
+// does not find is ErrDeviceGone.
+type BadIDError struct {
+	ID  string
+	Err error // the reason
+}
+
+func (e *BadIDError) Error() string {
+	return fmt.Sprintf("wasapi: bad endpoint id %q: %v", e.ID, e.Err)
+}
+
+func (e *BadIDError) Unwrap() error { return e.Err }
+
 // hresultError wraps a failing COM call with the call name and its HRESULT, so
 // callers never see a bare "unspecified error". It unwraps to a sentinel for the
 // classifiable exclusive-mode failures.

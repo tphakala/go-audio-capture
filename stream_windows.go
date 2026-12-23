@@ -40,10 +40,10 @@ type Stream struct {
 // Open configures and opens an exclusive-mode capture stream. Config.Device is a
 // WASAPI endpoint-id string, or "" / "default" for the default capture endpoint.
 // The exact requested rate, channel count, and format are negotiated or Open
-// fails with a typed error (*ConfigError, *BadRateError, *BadFormatError,
-// ErrExclusiveNotAllowed, ErrAccessDenied, ErrDeviceInUse or ErrDeviceGone). Any
-// other failure is returned as it is. The returned stream is prepared but not
-// started; call Start before Read.
+// fails with a typed error (*ConfigError, *BadDeviceError, *BadRateError,
+// *BadFormatError, ErrExclusiveNotAllowed, ErrAccessDenied, ErrDeviceInUse or
+// ErrDeviceGone). Any other failure is returned as it is. The returned stream is
+// prepared but not started; call Start before Read.
 func Open(cfg Config) (*Stream, error) {
 	sf, err := validateStreamConfig(cfg)
 	if err != nil {
@@ -239,6 +239,9 @@ func translateWASAPIError(err error, format Format) error {
 	}
 	if bfe, ok := errors.AsType[*wasapi.BadFormatError](err); ok {
 		return &BadFormatError{Rate: bfe.Rate, Channels: bfe.Channels, Format: format}
+	}
+	if be, ok := errors.AsType[*wasapi.BadIDError](err); ok {
+		return &BadDeviceError{Value: be.ID, Err: be.Err}
 	}
 	if errors.Is(err, wasapi.ErrStalled) {
 		return &StallError{Err: err}

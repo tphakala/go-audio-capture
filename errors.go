@@ -3,6 +3,7 @@ package capture
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -91,7 +92,9 @@ var ErrControlNotFound = errors.New("capture: no such control")
 // "usb:vid:pid:p=port:if=n,dev" and "hw:CARD=name,DEV=dev", plus the
 // current-boot "hw:card,device" (or "card,device", or "hw:card"). The id is
 // malformed, as opposed to well-formed but not currently present, which is
-// *DeviceNotFoundError.
+// *DeviceNotFoundError. On Windows Open and the rate queries return it for an id that
+// Windows does not take for an endpoint id, and for the id of a playback endpoint.
+// Windows checks only the beginning, so an id that was cut off is ErrDeviceGone.
 //
 // Err names the specific reason the id was rejected (which separator was
 // missing, which field was not a number, a malformed percent-escape, and so
@@ -106,10 +109,14 @@ type BadDeviceError struct {
 }
 
 func (e *BadDeviceError) Error() string {
-	if e.Err != nil {
-		return fmt.Sprintf("capture: invalid device id %q: %v (want hw:card,device, hw:CARD=name,DEV=dev, or usb:vid:pid:...)", e.Value, e.Err)
+	want := "hw:card,device, hw:CARD=name,DEV=dev, or usb:vid:pid:..."
+	if runtime.GOOS == "windows" {
+		want = "the ID of an entry of Devices"
 	}
-	return fmt.Sprintf("capture: invalid device id %q (want hw:card,device, hw:CARD=name,DEV=dev, or usb:vid:pid:...)", e.Value)
+	if e.Err != nil {
+		return fmt.Sprintf("capture: invalid device id %q: %v (want %s)", e.Value, e.Err, want)
+	}
+	return fmt.Sprintf("capture: invalid device id %q (want %s)", e.Value, want)
 }
 
 // Unwrap reports the specific parse failure so errors.Is and errors.As can
