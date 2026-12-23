@@ -148,7 +148,9 @@ func Open(id string) (*Client, error) {
 // (idempotent), and may call nothing else. The sole caller (the public Stream)
 // does this.
 //
-// It holds c.mu to the end, so a Read, Start or Close would wait for the whole search.
+// Call it once, before another goroutine uses the Client: it holds c.mu to the end, so
+// a Start or Close would wait for the whole search, and Read looks at the format before
+// it takes the lock.
 func (c *Client) Negotiate(rate, channels int, sf SampleFormat, g Geometry) (Negotiated, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -202,11 +202,12 @@ type RateSupport struct {
 //
 // PeriodFrames, Periods and BufferFrames set the driver's buffer. It goes on filling
 // while the reader is held up, so it decides how long a CPU spike may last before audio
-// is lost, and how much memory the driver takes. It does not delay the audio: Read
-// returns about once a period. With Periods and BufferFrames both zero, Open asks for
-// 2 s. PeriodFrames zero is a 20 ms period (Rate/50) on Linux and the endpoint's own on
-// Windows, mostly 10 ms, or fewer and longer ones when the driver takes too few for the
-// buffer (USB Audio 1.0: 40 ms for 2 s).
+// is lost, and how much memory the driver takes. It does not delay the audio, but on
+// Linux the length of a Read does, because Read returns once the slice is full. With
+// Periods and BufferFrames both zero, Open asks for 2 s. PeriodFrames zero is a 20 ms
+// period (Rate/50) on Linux and the endpoint's own on Windows, mostly 10 ms, or fewer
+// and longer ones when the driver takes too few for the buffer (USB Audio 1.0: 40 ms for
+// 2 s).
 //
 // All three are targets: the device may adjust the period size and count to the
 // nearest values it accepts (some drivers need the period in whole multiples of a block

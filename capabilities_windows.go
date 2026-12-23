@@ -57,9 +57,8 @@ func SupportedRates(device string, channels int, format Format) (RateSupport, er
 }
 
 // SupportedRatesVerified is the same query as SupportedRates on Windows. It does
-// not commit the rates as it does on Linux: initializing an endpoint fails while
-// another application holds it, and on some USB devices also right after the
-// previous client was released.
+// not commit the rates as it does on Linux, because initializing an endpoint fails
+// while another application holds it.
 func SupportedRatesVerified(device string, channels int, format Format) (RateSupport, error) {
 	return SupportedRates(device, channels, format)
 }

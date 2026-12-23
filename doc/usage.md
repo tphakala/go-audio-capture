@@ -80,7 +80,7 @@ It is 0 while the caller keeps up and counts a backlog down as the caller drains
 
 ## Period and buffer size
 
-The driver's buffer goes on filling while your reader is held up, for example by an analysis that uses every CPU. When it is full, audio is lost. By default `Open` therefore asks for a buffer of 2 s, or as much as the device takes. A long buffer costs memory in the driver and does not delay the audio: `Read` returns about once a period.
+The driver's buffer goes on filling while your reader is held up, for example by an analysis that uses every CPU. When it is full, audio is lost. By default `Open` therefore asks for a buffer of 2 s, or as much as the device takes. A long buffer costs memory in the driver and does not delay the audio. A long `Read` does on Linux, where it returns once the slice is full: one period (`Negotiated().PeriodFrames`) at a time keeps the delay short. On Windows it returns with each packet, mostly one period.
 
 `Config.PeriodFrames` defaults to a 20 ms period on Linux and to the endpoint's own on Windows, mostly 10 ms. `Config.Periods` is the fewest periods the buffer may have. All of these are targets: a period below 1 ms (on Windows, below the endpoint's minimum), fewer than 2 periods, or a buffer below 20 ms is raised, the device may adjust the result to the nearest values it accepts, and `Negotiated` reports what it granted.
 

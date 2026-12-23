@@ -63,6 +63,7 @@ The errors `Open` returns for a setting or a device limit:
 
 - `*BadRateError`: the exact rate is unsupported. It carries the lowest and highest rate the endpoint takes, out of the standard rates and the rate of its default format.
 - `*BadFormatError`: the channel count and sample format combination is unsupported. Exclusive endpoints commonly accept only specific layouts, such as stereo S16 but not mono.
+- `*GeometryError`: the endpoint refuses every period and buffer length that `Open` tries.
 - `ErrExclusiveNotAllowed`: exclusive access is disabled for the endpoint.
 - `ErrAccessDenied`: the microphone privacy setting keeps the application off the device.
 
@@ -72,6 +73,6 @@ Capture is timer-driven, because an event-driven exclusive stream has a buffer o
 
 ### Validation
 
-Tested on a Sound Blaster ZxR (48 kHz) and a Solid State Logic SSL 2 MkII (48 and 192 kHz). Captured duration matches wall-clock time with zero xruns and no gaps, including at 192 kHz. `*BadRateError` and `*BadFormatError` were confirmed on unsupported rates and channel layouts.
+Earlier versions, whose capture was event-driven, were tested on a Sound Blaster ZxR (48 kHz) and a Solid State Logic SSL 2 MkII (48 and 192 kHz): captured duration matched wall-clock time with zero xruns and no gaps, including at 192 kHz. The timer-driven capture has not been tested on the drivers of these two. `*BadRateError` and `*BadFormatError` were confirmed on unsupported rates and channel layouts.
 
 On the USB audio drivers that come with Windows 11 it was tested on a ZOOM AMS-24 (24 valid bits in 32, 44.1 to 96 kHz) and a 384 kHz AudioMoth, and on emulated USB Audio 1.0 and 2.0 devices with 2 to 10 channels, with packed 24-bit samples, and with 18, 20, 24 and 32 valid bits in 32. The emulated devices send a frame counter, and it arrives bit for bit and in channel order. A device unplugged while `Open` runs is reported as `ErrDeviceGone`.

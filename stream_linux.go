@@ -347,9 +347,11 @@ func (s *Stream) Start() error {
 }
 
 // Read fills buf with whole interleaved frames and returns the number of frames
-// read. It blocks until at least one period is available. Recoverable failures
-// are handled internally and counted (see Xruns): an overrun is restarted, a
-// system suspend is resumed, and a stalled stream (EIO, the kernel's read
+// read. It blocks until buf is full, so a buf of one period (Negotiated reports its
+// size) keeps the delay short, however long the driver's buffer is.
+//
+// Recoverable failures are handled internally and counted (see Xruns): an overrun is
+// restarted, a system suspend is resumed, and a stalled stream (EIO, the kernel's read
 // timeout) gets one restart. A process that was paused for longer than the
 // buffer (SIGSTOP, the freezer) comes back to an overrun. LostFrames (Linux
 // only) estimates the frames lost to each of these, and QueuedFrames (Linux
@@ -357,17 +359,19 @@ func (s *Stream) Start() error {
 // is bounded per call: a second stall, or more than a handful of recoveries
 // without any frames being delivered, returns a *StallError (which unwraps to
 // ErrDeviceStalled and to the last errno); if one PVERSION probe at that point
-// finds the device gone, it returns ErrDeviceGone instead. Read also compares
-// the frames the device captures with the time it runs: over a window of at least
-// 2 s (and 20 periods) it returns a *ShortfallError, which also unwraps to
-// ErrDeviceStalled, when the device captured more than 10% plus one period
+// finds the device gone, it returns ErrDeviceGone instead.
+//
+// Read also compares the frames the device captures with the time it runs: over a
+// window of at least 2 s (and 20 periods) it returns a *ShortfallError, which also
+// unwraps to ErrDeviceStalled, when the device captured more than 10% plus one period
 // fewer frames than the rate implies (a period geometry the driver accepts can
 // make its hardware pointer run slower than real time without any overrun, and
 // delivery can stop for longer than that and go on with no error). The window
 // starts at the first successful Read and goes on across overruns and suspends,
 // without the time they took; ShortfallError has the exact limit and what the
-// check cannot judge. Read
-// returns ErrClosed when the stream is closed and ErrDeviceGone when the device
+// check cannot judge.
+//
+// Read returns ErrClosed when the stream is closed and ErrDeviceGone when the device
 // disappears (e.g. a USB capture device unplugged mid-stream, including while
 // Read is parked in the driver or while it restarts the stream); an error a
 // removal can produce is first probed for up to 100 ms, so it can take that

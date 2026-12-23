@@ -303,11 +303,11 @@ func (e *BadFormatError) Error() string {
 // PeriodFrames may work, and so may a retry, because other streams on the card can hold
 // the memory.
 //
-// Some USB devices only reveal at the commit that they cannot deliver a rate they
-// advertised, and then fail here rather than with *BadRateError. If trying another
+// On Linux some USB devices only reveal at the commit that they cannot deliver a rate
+// they advertised, and then fail here rather than with *BadRateError. If trying another
 // PeriodFrames does not help, pick a rate from SupportedRatesVerified, which lists the
-// rates that commit at a 20 ms period and 4 periods, where a default Open ends its
-// search.
+// rates that commit there at a 20 ms period and 4 periods, where a default Open ends its
+// search. On Windows that query commits nothing, so it can list the rate that failed.
 type GeometryError struct {
 	Rate         int
 	PeriodFrames int
