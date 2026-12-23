@@ -101,7 +101,7 @@ type Client struct {
 
 	mu       sync.Mutex // serializes buffer access against Close teardown
 	closed   atomic.Bool
-	readerWG sync.WaitGroup // tracks an in-flight Read so Close waits before closing event handles
+	readerWG sync.WaitGroup // tracks an in-flight Read or SupportedRates, so Close waits before it closes the event handles and releases the COM objects
 
 	diag captureDiag // device-position evidence, dumped by Close under GAC_WASAPI_DIAG (updated under mu)
 }
@@ -151,6 +151,11 @@ func Open(id string) (*Client, error) {
 // state; the caller must still call Close (idempotent) to release it. The sole
 // caller (the public Stream) does this.
 func (c *Client) Negotiate(rate, channels int, sf SampleFormat) (Negotiated, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return Negotiated{}, ErrClosed
+	}
 	format, err := openFormat(c, rate, channels, sf)
 	if err != nil {
 		return Negotiated{}, err
@@ -410,9 +415,18 @@ func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layo
 // SupportedRates returns the standard rates, in ascending order, at which the
 // endpoint takes the channel count and sample format in exclusive mode. There is
 // at least one when err is nil: an endpoint that takes none gives a
-// *BadFormatError with Rate 0. Like Negotiate it does not lock against Close, so call
-// it before the Client is shared.
+// *BadFormatError with Rate 0. It does not hold up a Read in another goroutine, and
+// Close waits for it. Do not call it while Negotiate runs, which can replace the
+// IAudioClient.
 func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return nil, ErrClosed
+	}
+	c.readerWG.Add(1) // under c.mu, as in Read
+	c.mu.Unlock()
+	defer c.readerWG.Done()
 	return supportedRates(c, channels, sf)
 }
 
@@ -517,8 +531,8 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 // longer active. On a running stream call it only once GetBuffer has yielded no
 // frames: a stream on an endpoint the user disabled can go on delivering. Any other
 // failure of GetState says nothing either way, so the caller's bound decides. The
-// caller holds c.mu, except in Negotiate and SupportedRates, before the Client is
-// shared.
+// caller holds c.mu or is counted in readerWG, so that Close does not release the
+// endpoint meanwhile.
 func (c *Client) checkActive() error {
 	state, err := c.stateFn()
 	switch {

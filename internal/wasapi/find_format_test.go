@@ -484,3 +484,17 @@ func TestSupportedRates(t *testing.T) {
 		})
 	}
 }
+
+// A closed Client has released the COM objects that a query and Negotiate need.
+func TestSupportedRatesAfterClose(t *testing.T) {
+	c := new(Client)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rates, err := c.SupportedRates(2, SampleS16); rates != nil || !errors.Is(err, ErrClosed) {
+		t.Errorf("SupportedRates = %v, %v, want ErrClosed", rates, err)
+	}
+	if _, err := c.Negotiate(48000, 2, SampleS16); !errors.Is(err, ErrClosed) {
+		t.Errorf("Negotiate = %v, want ErrClosed", err)
+	}
+}
