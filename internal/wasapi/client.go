@@ -14,6 +14,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/tphakala/go-audio-capture/internal/samplerate"
 )
 
 // ErrClosed is returned by Client.Read after Close has been called (including
@@ -57,12 +59,6 @@ var (
 	waitEvents = windows.WaitForMultipleObjects
 	clockNow   = time.Now
 )
-
-// standardRates is the ladder, in ascending order, that SupportedRates lists from
-// and Negotiate probes to classify an unsupported format as a rate problem versus
-// a channel/format problem, and to bound a *BadRateError. It spans the usual PCM
-// rates plus the ultrasonic rates used for bat audio.
-var standardRates = []int{8000, 11025, 16000, 22050, 32000, 44100, 48000, 64000, 88200, 96000, 176400, 192000, 250000, 256000, 352800, 384000}
 
 // Client is an exclusive-mode WASAPI capture client over one endpoint. Read is
 // single-consumer; Close may be called from another goroutine to unblock a
@@ -210,7 +206,7 @@ func openFormat(c formatOpener, rate, channels int, sf SampleFormat) (*waveForma
 	if he, ok := errors.AsType[*hresultError](err); ok && he.Unwrap() == nil {
 		// The endpoint took this header a moment ago, so a failure that names no
 		// cause can be an unplug whose state change is still to come.
-		err = confirmRefusal(c, c.defaultFormat(), err)
+		err = confirmRefusal(c, f, err)
 	}
 	if err != nil {
 		return nil, err
@@ -310,34 +306,32 @@ func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveForma
 		return f, err
 	}
 	raw := p.defaultFormat()
-	def := parseDeviceFormat(raw)
-	extra := extraLayouts(channels, sf, layouts, &def)
+	extra := extraLayouts(channels, sf, layouts, raw)
 	f, err = firstAccepted(p, rate, channels, sf, extra)
 	if !errors.Is(err, errRefused) {
 		return f, err
 	}
-	rates, _, err := acceptedRates(p, channels, sf, append(layouts, extra...))
+	rates, last, err := acceptedRates(p, channels, sf, append(layouts, extra...))
 	if err != nil {
 		return nil, err
 	}
 	if len(rates) == 0 {
-		return nil, confirmRefusal(p, raw, &BadFormatError{Rate: rate, Channels: channels, Format: sf})
+		return nil, confirmRefusal(p, passableHeader(raw), &BadFormatError{Rate: rate, Channels: channels, Format: sf})
 	}
-	return nil, confirmRefusal(p, raw, &BadRateError{Requested: rate, Min: rates[0], Max: rates[len(rates)-1]})
+	return nil, confirmRefusal(p, last, &BadRateError{Requested: rate, Min: rates[0], Max: rates[len(rates)-1]})
 }
 
 // confirmRefusal returns refusal, the error of a refused format or a failed
 // Initialize, or an error that wraps ErrDeviceGone when the endpoint is being
 // unplugged. Until its state changes, such an endpoint refuses every format, so
-// refusal is returned at once only if it takes raw, its own default format
-// (stillTakes). Without a default format, or with one whose cbSize would make the
-// driver read past the header struct, there is nothing to ask for.
-func confirmRefusal(p formatProber, raw []byte, refusal error) error {
-	def := rawHeader(raw)
-	if def == nil || waveFormatExSize+uintptr(def.cbSize) > unsafe.Sizeof(*def) {
+// refusal is returned at once only if it takes f (stillTakes): the last header it
+// took, or its default format when it took none. Without either (nil) there is
+// nothing to ask for.
+func confirmRefusal(p formatProber, f *waveFormatExtensible, refusal error) error {
+	if f == nil {
 		return refusal
 	}
-	if err := stillTakes(p, def); err != nil && !errors.Is(err, errRefused) {
+	if err := stillTakes(p, f); err != nil && !errors.Is(err, errRefused) {
 		return err
 	}
 	return refusal
@@ -387,7 +381,7 @@ func firstAccepted(p formatProber, rate, channels int, sf SampleFormat, layouts 
 // endpoint takes any of the layouts, and the last header it took. Both are empty
 // when there is none.
 func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layout) (rates []int, last *waveFormatExtensible, err error) {
-	for _, r := range standardRates {
+	for _, r := range samplerate.Standard {
 		f, err := firstAccepted(p, r, channels, sf, layouts)
 		if errors.Is(err, errRefused) {
 			continue
@@ -420,14 +414,13 @@ func supportedRates(p formatProber, channels int, sf SampleFormat) ([]int, error
 	}
 	layouts := usualLayouts(channels, sf)
 	raw := p.defaultFormat()
-	def := parseDeviceFormat(raw)
-	layouts = append(layouts, extraLayouts(channels, sf, layouts, &def)...)
+	layouts = append(layouts, extraLayouts(channels, sf, layouts, raw)...)
 	rates, last, err := acceptedRates(p, channels, sf, layouts)
 	if err != nil {
 		return nil, err
 	}
 	if len(rates) == 0 {
-		return nil, confirmRefusal(p, raw, &BadFormatError{Channels: channels, Format: sf})
+		return nil, confirmRefusal(p, passableHeader(raw), &BadFormatError{Channels: channels, Format: sf})
 	}
 	if err := stillTakes(p, last); err != nil {
 		return nil, err

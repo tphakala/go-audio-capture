@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/tphakala/go-audio-capture/internal/alsa"
+	"github.com/tphakala/go-audio-capture/internal/samplerate"
 )
 
 // fakeRatePCM is a hardware-free ratePCM for exercising SupportedRates' public
@@ -97,8 +98,8 @@ func TestSupportedRatesHappyPath(t *testing.T) {
 	if fake.gotCh != 1 || fake.gotFormat != 10 /* alsa.FormatS32LE */ {
 		t.Errorf("probe called with ch=%d format=%d, want 1, 10", fake.gotCh, fake.gotFormat)
 	}
-	if !reflect.DeepEqual(fake.gotCands, standardRates) {
-		t.Errorf("probe candidates = %v, want standardRates", fake.gotCands)
+	if !reflect.DeepEqual(fake.gotCands, samplerate.Standard) {
+		t.Errorf("probe candidates = %v, want the standard rates", fake.gotCands)
 	}
 	if fake.closeCalls != 1 {
 		t.Errorf("Close called %d times, want 1", fake.closeCalls)

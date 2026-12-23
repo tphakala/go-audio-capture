@@ -118,7 +118,7 @@ On Linux it opens the device once, non-blocking, and issues only `HW_REFINE` ioc
 
 `Min` and `Max` are the raw `HW_REFINE` window, so a rate between them can work although it is not listed. Some USB devices advertise a continuous rate window but commit only one rate. `SupportedRatesVerified` runs the same query and then commits each advertised rate with `HW_PARAMS` at the default period size, dropping the ones the device refuses. It costs one commit per rate, so use it for occasional discovery.
 
-On Windows it asks the driver with `IsFormatSupported` and initializes nothing. It therefore also answers while another process holds the endpoint, without disturbing that capture, and `SupportedRatesVerified` is the same query. `Min` and `Max` are the lowest and highest listed rate; a rate between them that is not listed was refused, or is not a standard rate. A list does not prove that `Open` succeeds: with the microphone privacy setting off the query still answers, and only `Open` returns `ErrAccessDenied`.
+On Windows both are the same query: it asks the driver with `IsFormatSupported` and initializes nothing, so it does not disturb a capture in another process. `Min` and `Max` are the lowest and highest listed rate. A list does not prove that `Open` succeeds: the query notices neither an endpoint in use nor the microphone privacy setting.
 
 Both return:
 

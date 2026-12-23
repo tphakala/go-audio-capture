@@ -189,11 +189,12 @@ func usualLayouts(channels int, sf SampleFormat) []layout {
 }
 
 // extraLayouts lists the spellings to try once the endpoint refused the usual
-// ones: those that take the valid bits or the mask from def, the endpoint's
+// ones: those that take the valid bits or the mask from raw, the endpoint's
 // default format, and then the plain header, which some drivers for one or two
-// channels need. def is a user setting, so its layouts come after the usual ones:
+// channels need. raw is a user setting, so its layouts come after the usual ones:
 // an endpoint that takes a usual layout opens the same whatever it is set to.
-func extraLayouts(channels int, sf SampleFormat, usual []layout, def *waveFormatExtensible) []layout {
+func extraLayouts(channels int, sf SampleFormat, usual []layout, raw []byte) []layout {
+	def := parseDeviceFormat(raw)
 	widths, masks := sf.validBits(), channelMasks(channels)
 	valid := def.wValidBitsPerSample
 	if def.wBitsPerSample == uint16(sf.Bits()) && def.subFormat == sf.subtype() && valid > 0 && valid < def.wBitsPerSample {
@@ -224,6 +225,16 @@ func rawHeader(b []byte) *waveFormatExtensible {
 	}
 	f := new(waveFormatExtensible)
 	copy(unsafe.Slice((*byte)(unsafe.Pointer(f)), unsafe.Sizeof(*f)), b)
+	return f
+}
+
+// passableHeader returns the header in b like rawHeader, or nil as well when its
+// cbSize would make the driver read past the struct.
+func passableHeader(b []byte) *waveFormatExtensible {
+	f := rawHeader(b)
+	if f == nil || waveFormatExSize+uintptr(f.cbSize) > unsafe.Sizeof(*f) {
+		return nil
+	}
 	return f
 }
 

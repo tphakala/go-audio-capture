@@ -8,6 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/tphakala/go-audio-capture/internal/alsa"
+	"github.com/tphakala/go-audio-capture/internal/samplerate"
 )
 
 // ratePCM is the capability-query seam that SupportedRates drives; *alsa.PCM
@@ -29,14 +30,6 @@ var openRatePCM = func(card, device int) (ratePCM, error) {
 		return nil, err
 	}
 	return p, nil
-}
-
-// standardRates is the candidate set SupportedRates probes: the common CD/DAT,
-// telephony, and professional/ultrasonic rates. HW_REFINE decides which of
-// these a given device actually accepts.
-var standardRates = []int{
-	8000, 11025, 16000, 22050, 32000, 44100, 48000,
-	64000, 88200, 96000, 176400, 192000, 250000, 256000, 352800, 384000,
 }
 
 // SupportedRates reports which standard sample rates the capture device accepts
@@ -119,7 +112,7 @@ func queryRates(p ratePCM, channels int, format Format) (RateSupport, error) {
 	if err != nil {
 		return RateSupport{}, err
 	}
-	rates, lo, hi, err := p.SupportedRates(channels, af, standardRates)
+	rates, lo, hi, err := p.SupportedRates(channels, af, samplerate.Standard)
 	if err != nil {
 		// The backend rejects this channel/format combo outright (not merely a
 		// rate): report it as a typed BadFormatError, with the channel range it

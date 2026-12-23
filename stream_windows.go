@@ -40,11 +40,9 @@ type Stream struct {
 // Open configures and opens an exclusive-mode capture stream. Config.Device is a
 // WASAPI endpoint-id string, or "" / "default" for the default capture endpoint.
 // The exact requested rate, channel count, and format are negotiated or Open
-// fails with a typed error (*BadRateError, *BadFormatError, ErrExclusiveNotAllowed,
-// ErrAccessDenied, ErrDeviceInUse or ErrDeviceGone). A rate or channel count the
-// format header cannot hold, and FormatS24LE, which WASAPI does not have, are a
-// *ConfigError. The returned stream is prepared but not started; call Start before
-// Read.
+// fails with a typed error (*ConfigError, *BadRateError, *BadFormatError,
+// ErrExclusiveNotAllowed, ErrAccessDenied, ErrDeviceInUse or ErrDeviceGone). The
+// returned stream is prepared but not started; call Start before Read.
 func Open(cfg Config) (*Stream, error) {
 	sf, err := validateStreamConfig(cfg)
 	if err != nil {
@@ -114,12 +112,12 @@ func validateLayout(channels int, format Format) (wasapi.SampleFormat, error) {
 func openOn(cfg Config, sf wasapi.SampleFormat) (*Stream, error) {
 	dev, err := openEndpoint(cfg.Device)
 	if err != nil {
-		return nil, translateWASAPIError(err, cfg)
+		return nil, translateWASAPIError(err, cfg.Format)
 	}
 	n, err := dev.Negotiate(cfg.Rate, cfg.Channels, sf)
 	if err != nil {
 		_ = dev.Close()
-		return nil, translateWASAPIError(err, cfg)
+		return nil, translateWASAPIError(err, cfg.Format)
 	}
 	return &Stream{
 		dev: dev,
@@ -155,7 +153,7 @@ func (s *Stream) Start() error {
 		if s.closed.Load() || errors.Is(err, wasapi.ErrClosed) {
 			return ErrClosed
 		}
-		return translateWASAPIError(err, s.cfg)
+		return translateWASAPIError(err, s.cfg.Format)
 	}
 	return nil
 }
@@ -181,7 +179,7 @@ func (s *Stream) Read(buf []byte) (int, error) {
 		if s.closed.Load() || errors.Is(err, wasapi.ErrClosed) {
 			return 0, ErrClosed
 		}
-		return 0, translateWASAPIError(err, s.cfg)
+		return 0, translateWASAPIError(err, s.cfg.Format)
 	}
 	if discontinuity {
 		s.xruns.Add(1)
@@ -231,15 +229,15 @@ func waFormat(f Format) (wasapi.SampleFormat, error) {
 }
 
 // translateWASAPIError converts internal/wasapi errors into the public error
-// types so callers never import internal/wasapi. cfg supplies the requested
-// channel count and format for BadFormatError. The sentinels and StallError wrap err,
-// so the text keeps the COM call and the HRESULT that err names.
-func translateWASAPIError(err error, cfg Config) error {
+// types so callers never import internal/wasapi. format is the requested one, for
+// BadFormatError. The sentinels and StallError wrap err, so the text keeps the COM
+// call and the HRESULT that err names.
+func translateWASAPIError(err error, format Format) error {
 	if bre, ok := errors.AsType[*wasapi.BadRateError](err); ok {
 		return &BadRateError{Requested: bre.Requested, Min: bre.Min, Max: bre.Max}
 	}
 	if bfe, ok := errors.AsType[*wasapi.BadFormatError](err); ok {
-		return &BadFormatError{Rate: bfe.Rate, Channels: bfe.Channels, Format: cfg.Format}
+		return &BadFormatError{Rate: bfe.Rate, Channels: bfe.Channels, Format: format}
 	}
 	if errors.Is(err, wasapi.ErrStalled) {
 		return &StallError{Err: err}

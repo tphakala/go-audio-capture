@@ -20,9 +20,7 @@ var openRateEndpoint = func(id string) (rateEndpoint, error) {
 
 // SupportedRates reports which standard sample rates the endpoint accepts in
 // exclusive mode for the given channel count and format. device is an endpoint id,
-// or "" / "default" for the default capture endpoint. Min and Max are the lowest
-// and highest rate in Rates: a rate between them that is not listed was refused, or
-// is not a standard rate and was not asked for.
+// or "" / "default" for the default capture endpoint.
 //
 // It asks the driver with IsFormatSupported and initializes nothing, so it also
 // answers while another application holds the endpoint, and does not disturb that
@@ -41,15 +39,14 @@ func SupportedRates(device string, channels int, format Format) (RateSupport, er
 	if err != nil {
 		return RateSupport{}, err
 	}
-	cfg := Config{Format: format} // what the error translation reads
 	ep, err := openRateEndpoint(device)
 	if err != nil {
-		return RateSupport{}, translateWASAPIError(err, cfg)
+		return RateSupport{}, translateWASAPIError(err, format)
 	}
 	defer func() { _ = ep.Close() }()
 	rates, err := ep.SupportedRates(channels, sf)
 	if err != nil {
-		return RateSupport{}, translateWASAPIError(err, cfg)
+		return RateSupport{}, translateWASAPIError(err, format)
 	}
 	return RateSupport{Rates: rates, Min: rates[0], Max: rates[len(rates)-1]}, nil
 }
