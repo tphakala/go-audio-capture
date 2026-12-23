@@ -23,12 +23,12 @@ type position struct{ at, unread int64 }
 // Linux only: on Windows it returns 0 even when Xruns shows that audio was lost.
 //
 // The number is an estimate from the sample rate and the kernel's timestamps,
-// not a count of samples. It can be too low, usually by at most one buffer for a
-// gap, when it is not known when capture stopped (a stall, a driver that does not
-// stamp the stop, a suspend that follows an overrun) or when the process is paused
-// while Read counts. After a suspend on a device that resumes in place, the frames
-// still in the buffer are delivered first, so there the loss sits up to one buffer
-// later than reported.
+// not a count of samples. When it is not known when capture stopped (a stall, a driver
+// that does not stamp the stop, a suspend that follows an overrun), it can be off by up
+// to two periods for that gap, and soon after Start also by the time the device took to
+// start. It can be too low when the process is paused while Read counts. After a suspend
+// on a device that resumes in place, the frames still in the buffer are delivered first,
+// so there the loss sits up to one buffer later than reported.
 func (s *Stream) LostFrames() uint64 { return s.lost.Load() }
 
 // originAt returns the position of a stream that starts at at with an empty ring,
@@ -44,40 +44,31 @@ func (s *Stream) originAt(at int64) position {
 // froze the unread count and stamped trigger_tstamp at the same moment.
 //
 // A stall has no stop (READI_FRAMES timed out on a stream that still runs), and
-// the stamp can be unusable, so the fallback is s.last. That is usually the entry
-// of the last successful ReadI: the frames it returned are all that is known to
-// have been captured since. Whatever already waited in the ring at that moment is
-// missing from the estimate. An unread count without a stop time still bounds that
-// from below: at most rate x (now - at) of it arrived since. stopped tells the stop
-// from the fallback.
+// the stamp can be unusable. Then every frame due since the last known position that was
+// not returned is lost, which is what s.last holds. It never lies after a silence that is
+// still to be counted, because no half window ends while the device is silent
+// (checkShortfall). stopped tells the stop from the fallback.
 func (s *Stream) breakPoint(stall bool) (brk position, stopped bool) {
-	last := s.last
 	// STATUS on a running stream moves its pointers and can raise the overrun
-	// itself, and a stalled stream has nothing to tell.
-	if stall || last.at == 0 {
-		return last, false
+	// itself, and a stalled stream has nothing to tell. When STATUS fails, Recover
+	// meets the same condition and reports it.
+	if !stall && s.last.at != 0 {
+		if st, err := s.pcm.Status(); err == nil && s.isStop(st, monoNow()) {
+			return position{at: st.Trigger, unread: st.Avail}, true
+		}
 	}
-	st, err := s.pcm.Status()
-	if err != nil {
-		return last, false // Recover meets the same condition and reports it
-	}
-	now := monoNow()
-	if s.isStop(st, now) {
-		return position{at: st.Trigger, unread: st.Avail}, true
-	}
-	last.unread = max(last.unread, st.Avail-framesIn(now-last.at, s.cfg.Rate))
-	return last, false
+	return s.last, false
 }
 
-// isStop reports whether st.Trigger is the time the stream stopped. The stream
-// had not stopped before s.last (READI_FRAMES succeeds only on a stream that was
-// running when it was entered; see originAt for the first one), so a new stop is
-// later than that. An earlier stamp is the START one (HDA latches it there on
-// v5.10 and v6.1), and one after now is on another clock. The return of that
-// ReadI would not do as the bound: a process paused inside it gets its frames
-// long after the stop.
+// isStop reports whether st.Trigger is the time the stream stopped. The stream had not
+// stopped before s.last, which can be that very stop when STATUS found it first
+// (positionNow). An earlier stamp is the START one (HDA latches it there on v5.10 and
+// v6.1), and one after now is on another clock. After a recovery the bound is the entry of
+// the ReadI that succeeded, not its return: a process paused inside it gets its frames
+// long after the next stop. The only stop before the bound is a suspend less than a buffer
+// after Start (see originAt), which then counts like one without a time.
 func (s *Stream) isStop(st alsa.Status, now int64) bool {
-	return !st.Running && st.Trigger > s.last.at && st.Trigger <= now
+	return !st.Running && st.Trigger >= s.last.at && st.Trigger <= now
 }
 
 // countLost adds the frames lost between brk and now, after the first successful
@@ -92,30 +83,19 @@ func (s *Stream) isStop(st alsa.Status, now int64) bool {
 // stored in s.last, and a stop before the next successful ReadI is counted from
 // there, not from the entry of this ReadI.
 //
-// It returns the frames STATUS found unread, or -1 when it asked nothing (a
-// stream never started) or STATUS failed.
-func (s *Stream) countLost(brk position, slept int64, n int) int64 {
-	unread := int64(-1)
+// here is the position STATUS gave after that ReadI; at is 0 when it failed.
+func (s *Stream) countLost(brk position, slept int64, n int, here position) {
 	if brk.at == 0 {
-		return unread // never started, so nothing was being captured
+		return // never started, so nothing was being captured
 	}
 	asleep := slept - s.slept
 	s.slept = slept
-	// The clock is read before STATUS, so a pause between the two makes the count too
-	// low by the frames captured meanwhile, at most one buffer. The other way around
-	// it would be too high, by the whole pause.
-	now := monoNow()
-	if st, err := s.pcm.Status(); err == nil {
-		if s.isStop(st, monoNow()) {
-			now = st.Trigger // stopped again already
-		}
-		s.last = position{at: now, unread: st.Avail}
-		unread = max(st.Avail, 0)
+	if here.at != 0 {
+		s.last = here
 	}
 	due := brk.unread + framesIn(s.last.at-brk.at+asleep, s.cfg.Rate) - int64(n)
-	s.last.unread = min(s.last.unread, due) // rounding, or such a pause
+	s.last.unread = min(s.last.unread, due) // rounding
 	s.lost.Add(uint64(due - s.last.unread))
-	return unread
 }
 
 // framesIn returns the frames a device at rate captures in ns nanoseconds. Whole

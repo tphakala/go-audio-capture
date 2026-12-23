@@ -45,6 +45,9 @@ type PCM struct {
 	// never heap-allocates. ReadI is single-consumer (Stream.Read drives it),
 	// and Recover never touches this field, so reuse is race-free.
 	xferi Xferi
+	// status is reused across Status calls for the same reason, and only the goroutine
+	// that reads calls Status.
+	status pcmStatus
 
 	mu       sync.Mutex // guards closed and inflight; never held across a syscall
 	cond     sync.Cond  // L == &mu; Close waits on it until inflight drains to 0
@@ -107,8 +110,8 @@ func (e *BadFormatError) Error() string {
 // attempted with; when no nearby value could be pinned they are the requested
 // ones, except PeriodFrames, which keeps a period size already chosen when only
 // the period count failed; Periods is then the count asked for at that period
-// size, raised for a minimum buffer. Err is the driver's error: HW_PARAMS for a
-// refused commit (EINVAL, or ENOMEM when the buffer could not be allocated),
+// size, raised for a minimum buffer. Err is the driver's error: HW_PARAMS or PREPARE
+// for a refused commit (EINVAL, or ENOMEM when the buffer could not be allocated),
 // HW_REFINE when no nearby value could be pinned.
 type GeometryError struct {
 	Rate         int
@@ -124,8 +127,9 @@ func (e *GeometryError) Error() string {
 func (e *GeometryError) Unwrap() error { return e.Err }
 
 // errRateRefused is returned by refineGeometry when the rate-pinned refine
-// rejects the exact rate (a discrete gap inside the supported window). Negotiate
-// maps it to *BadRateError; VerifyRate maps it to "not supported".
+// rejects the exact rate (a discrete gap inside the supported window), and by commit
+// when the driver substituted another one. Negotiate maps it to *BadRateError;
+// VerifyRate maps it to "not supported".
 var errRateRefused = errors.New("alsa: rate refused at HW_REFINE")
 
 // noNearError reports that refineNear could not pin any value near its target.
@@ -255,8 +259,9 @@ func (p *PCM) guardedIoctl(req uintptr, arg unsafe.Pointer) error {
 }
 
 // Negotiate configures the hardware for the requested format via HW_REFINE then
-// HW_PARAMS, then sets the software params. periodFrames and periods must be
-// concrete positive values (the public layer computes defaults before calling).
+// HW_PARAMS, sets the software params and prepares the stream. periodFrames and
+// periods must be concrete positive values (the public layer computes defaults before
+// calling).
 // No int may exceed math.MaxInt32, which the public layer rejects: the kernel
 // fields are 32-bit, and a larger value would wrap.
 // The requested rate, channel count and format are honored exactly or the call
@@ -265,8 +270,9 @@ func (p *PCM) guardedIoctl(req uintptr, arg unsafe.Pointer) error {
 // driver accepts (see refineGeometry) and the result is reported in Negotiated.
 // minBufferFrames is the smallest buffer wanted (0 means none): it raises the
 // period count to what the granted period size needs to reach it, as far as the
-// device allows. A commit refused with EINVAL or ENOMEM after every refine passed
-// is a *GeometryError.
+// device allows, and gives way down to periods when HW_PARAMS or PREPARE refuses the
+// buffer. A refusal even then, with EINVAL or ENOMEM after every refine passed, is a
+// *GeometryError.
 func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods, minBufferFrames int) (Negotiated, error) {
 	var hw HwParams
 	hw.FillAny()
@@ -297,55 +303,67 @@ func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods
 	}
 
 	// Pin the exact rate, then the period size and count nearest the request that
-	// the driver accepts. A rate refused at the pin is a discrete gap inside the
-	// window. VerifyRate shares refineGeometry so the rate probe and the real open
-	// settle on identical geometry.
-	if err := p.refineGeometry(&hw, rate, periodFrames, periods, minBufferFrames); err != nil {
-		if errors.Is(err, errRateRefused) {
-			return Negotiated{}, &BadRateError{Requested: rate, Min: int(rlo), Max: int(rhi)}
-		}
+	// the driver accepts, and commit them. A rate refused at the pin is a discrete
+	// gap inside the window.
+	n, err := p.commitGeometry(&hw, rate, periodFrames, periods, minBufferFrames)
+	if errors.Is(err, errRateRefused) {
+		return Negotiated{}, &BadRateError{Requested: rate, Min: int(rlo), Max: int(rhi)}
+	}
+	if err != nil {
 		return Negotiated{}, err
 	}
-	// Every refine passed with the geometry fully pinned, so an EINVAL at commit
-	// is not a format or a window problem. On some USB devices it is the rate
-	// itself, which only the commit resolves; GeometryError's doc says so. ENOMEM
-	// mostly means the ring cannot be allocated, so a smaller buffer may work. The
-	// other errnos (EBUSY, ENOSPC for USB bandwidth, ENODEV, EBADFD, EIO) say
-	// nothing about the geometry and stay unclassified.
-	chosenPeriod, _ := hw.Interval(ParamPeriodSize)
-	chosenPeriods, _ := hw.Interval(ParamPeriods)
-	if err := p.hwParams(&hw); err != nil {
-		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOMEM) {
-			return Negotiated{}, &GeometryError{Rate: rate, PeriodFrames: int(chosenPeriod), Periods: int(chosenPeriods), Err: err}
-		}
-		return Negotiated{}, err
-	}
+	n.Channels, n.Format = channels, format
+	return n, nil
+}
 
+// commitGeometry commits the geometry refineGeometry picks and prepares the stream. A
+// driver can refuse the buffer even then: the ring cannot be allocated (ENOMEM), or HD
+// Audio has too few descriptors for it, which it says in PREPARE (EINVAL) up to v6.8. It
+// is then asked for at least half as many periods, down to periods. HW_PARAMS is accepted
+// after both refusals, in OPEN and in SETUP. The last refusal is a *GeometryError. On some USB
+// devices its EINVAL is about the rate, which only the commit resolves; GeometryError's
+// doc says so. The other errnos (EBUSY, ENOSPC for USB bandwidth, ENODEV, EBADFD, EIO)
+// say nothing about the geometry and are returned as they are.
+func (p *PCM) commitGeometry(hw *HwParams, rate, periodFrames, periods, minBufferFrames int) (Negotiated, error) {
+	base, count := *hw, math.MaxInt
+	for ask := periods; ; ask, minBufferFrames = count, 1 { // 1 frame: at least ask, not the nearest
+		*hw = base
+		if err := p.refineGeometry(hw, rate, periodFrames, ask, minBufferFrames); err != nil {
+			return Negotiated{}, err
+		}
+		size, _ := hw.Interval(ParamPeriodSize)
+		chosen, _ := hw.Interval(ParamPeriods)
+		n, err := p.commit(hw, rate)
+		if err == nil || !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOMEM) {
+			return n, err
+		}
+		if count = min(count, int(chosen)); count <= periods {
+			return Negotiated{}, &GeometryError{Rate: rate, PeriodFrames: int(size), Periods: int(chosen), Err: err}
+		}
+		count = max(count/2, periods)
+	}
+}
+
+// commit issues HW_PARAMS for hw, sets the software params, and moves the stream from
+// SETUP to PREPARED so that a later Start is valid (SETUP -> START is EBADFD): Open
+// leaves the device prepared but not running.
+func (p *PCM) commit(hw *HwParams, rate int) (Negotiated, error) {
+	if err := p.hwParams(hw); err != nil {
+		return Negotiated{}, err
+	}
 	// After HW_PARAMS every interval is resolved to a single value. A driver may
 	// commit yet substitute another rate; that is never accepted (no conversion).
 	gotRate, _ := hw.Interval(ParamRate)
 	if gotRate != uint32(rate) {
-		return Negotiated{}, &BadRateError{Requested: rate, Min: int(rlo), Max: int(rhi)}
+		return Negotiated{}, errRateRefused
 	}
 	gotPeriod, _ := hw.Interval(ParamPeriodSize)
 	gotPeriods, _ := hw.Interval(ParamPeriods)
 	gotBuffer, _ := hw.Interval(ParamBufferSize)
-	n := Negotiated{
-		Rate:         int(gotRate),
-		Channels:     channels,
-		Format:       format,
-		PeriodFrames: int(gotPeriod),
-		Periods:      int(gotPeriods),
-		BufferFrames: int(gotBuffer),
-	}
-
-	// Software params: wake once per period, and set the start threshold above
-	// the buffer so that only START starts capture, or a read of more than the buffer.
+	n := Negotiated{Rate: rate, PeriodFrames: int(gotPeriod), Periods: int(gotPeriods), BufferFrames: int(gotBuffer)}
 	if err := p.setSwParams(n); err != nil {
 		return Negotiated{}, err
 	}
-	// Move the stream from SETUP to PREPARED so a later Start (SETUP -> START
-	// is EBADFD) is valid: Open leaves the device prepared but not running.
 	if err := p.Prepare(); err != nil {
 		return Negotiated{}, err
 	}
@@ -544,9 +562,10 @@ func (p *PCM) hwParams(hw *HwParams) error {
 	return nil
 }
 
-// DefaultPeriods is the streaming open's default periods-per-buffer count when a
-// caller does not specify one. VerifyRate uses it too, so the rate probe commits
-// with the same geometry the real open will (a target, like DefaultPeriodFrames).
+// DefaultPeriods is the smallest period count the streaming open asks for when a
+// caller does not specify one: commitGeometry shortens the buffer down to it while the
+// driver refuses it. VerifyRate commits with this count, so a rate it accepts is one a
+// default open can deliver (a target, like DefaultPeriodFrames).
 const DefaultPeriods = 4
 
 // DefaultPeriodFrames returns the streaming open's default period length in frames
@@ -582,8 +601,8 @@ func (p *PCM) refineAll(hw *HwParams) error {
 // *GeometryError when no value near the period size or count can be pinned; that
 // error carries the period size already chosen when only the period count fails.
 // Negotiate and VerifyRate share it, so the probe and the open agree for the
-// default geometry. It assumes hw has been refined for the target
-// access/format/channels.
+// geometry at which a default open ends its search. It assumes hw has been refined
+// for the target access/format/channels.
 func (p *PCM) refineGeometry(hw *HwParams, rate, periodFrames, periods, minBufferFrames int) error {
 	hw.SetIntervalExact(ParamRate, uint32(rate))
 	if err := p.refineAll(hw); err != nil {

@@ -3,6 +3,7 @@
 package capture
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -81,14 +82,14 @@ var clockNow = func(id int32) int64 {
 // Shortfall check parameters. The hardware pointer of some drivers advances
 // slower than real time for a small period geometry, so ReadI keeps succeeding on
 // a pointer that is already short and no errno ever reports it. Read therefore
-// compares the frames the device captured with the time it ran. The
-// window is at least minShortfallWindow and 20 buffers long: the buffer's worth
-// of frames that may sit unread is the fixed part of the slack, and at 20 buffers
-// it is 5% of the window, half the 10% tolerance, so a large buffer cannot hide a loss.
+// compares the frames the device captured with the time it ran. The window does not
+// depend on the buffer, because the frames that sit unread are counted
+// (checkShortfall). It is judged every half window, and at least 20 periods long, so
+// that the period of slack the pointer needs stays at half the 10% tolerance.
 const (
-	minShortfallWindow  = 2 * int64(time.Second)
-	shortfallWindowBufs = 20
-	shortfallTolPercent = 10
+	minShortfallWindow     = 2 * int64(time.Second)
+	shortfallWindowPeriods = 20
+	shortfallTolPercent    = 10
 )
 
 // Stream is an open capture stream. Read is single-consumer; Close may be
@@ -102,44 +103,40 @@ type Stream struct {
 	queued     atomic.Int64
 	closed     atomic.Bool
 
-	// Shortfall window, touched only by Read (single-consumer). See checkShortfall.
-	window    int64 // window length in ns of run time: max(2 s, 20 x buffer duration)
-	winOn     bool  // a run is open (lazily, at a successful read)
-	winStart  int64 // entry of the ReadI that opened the run
-	winFrames int64 // frames returned by that ReadI and the ones after it
-	ranNs     int64 // length of the runs this window already holds, each ended at a known stop
-	ranFrames int64 // frames captured in them
-	ranStops  int64 // how many they are
+	// Shortfall check, touched only by Read (single-consumer). See checkShortfall.
+	window int64    // the run time judged at once in ns: max(2 s, 20 periods)
+	run    position // where the open run began, less the frames returned since; at is 0 when none is open
+	ran    span     // the runs of this half window that ended at a known stop
+	before span     // the half window before this one
+	short  shortage // where the open run was found more than a period short; at is 0 when it was not
 
 	// Loss accounting, set by Start before the first Read and touched only by Read
 	// after that. See countLost.
-	last  position // the entry of the last successful ReadI, or the end of the last counted gap when that is later; at is 0 before Start
+	last  position // the last position known, less the frames returned since: from Start, after a recovery, or at the end of a half window; at is 0 before Start
 	slept int64    // sleepTime already accounted for
 
 	// Queue estimate, touched only by Read. See noteQueue.
-	qAt    int64 // CLOCK_MONOTONIC_RAW of the last estimate; 0 before the first successful ReadI
-	qNs    int64 // the estimated queue then, in ns of audio at the nominal rate
-	qSince int64 // when the current run of non-zero estimates began
+	qAt int64 // CLOCK_MONOTONIC_RAW of the last estimate; 0 before the first successful ReadI
+	qNs int64 // the estimated queue then, in ns of audio at the nominal rate
 }
 
 // shortfallWindow returns the shortfall window length in nanoseconds for a
-// stream that negotiated rate (always positive: validateStreamConfig) and
-// bufferFrames, in int64 so 32-bit builds do not overflow. int64 holds the window
-// of any int32 buffer at 5 Hz or more.
-func shortfallWindow(rate, bufferFrames int) int64 {
-	bufferNs := int64(bufferFrames) * int64(time.Second) / int64(rate)
-	return max(minShortfallWindow, shortfallWindowBufs*bufferNs)
+// stream that negotiated rate and periodFrames.
+func shortfallWindow(rate, periodFrames int) int64 {
+	return max(minShortfallWindow, shortfallWindowPeriods*nsIn(int64(periodFrames), rate))
 }
 
 // Open configures and opens a capture stream. It negotiates the exact requested
-// rate (failing with *BadRateError otherwise), applies the 20 ms / 4-period
-// defaults, and returns a stream that is prepared but not yet started; call
+// rate (failing with *BadRateError otherwise), applies the defaults (a 20 ms period
+// and a 2 s buffer), and returns a stream that is prepared but not yet started; call
 // Start before Read. The period size and count are buffering parameters: they
 // are raised to the floor in applyGeometryFloor, the device may then move them
 // to the nearest values it accepts, and Negotiated reports the result.
 // BufferFrames, when set, raises the count further until the buffer holds that
 // many frames at the period size the device granted, or is as large as the
-// device allows. A negative PeriodFrames, Periods or BufferFrames, or any
+// device allows. A buffer the device cannot commit is halved, down to Periods (4
+// when that is 0), before Open fails. A negative PeriodFrames, Periods or
+// BufferFrames, or any
 // numeric field above 2147483647, fails with *ConfigError. On failure Open
 // returns a typed error: *BadDeviceError for a malformed device id,
 // *DeviceNotFoundError (which unwraps to ErrDeviceGone) when a well-formed
@@ -221,28 +218,14 @@ func validateStreamConfig(cfg Config) (uint32, error) {
 	if err := checkChannels(cfg.Channels); err != nil {
 		return 0, err
 	}
-	for _, f := range []struct {
-		name string
-		v    int
-	}{
-		{"rate", cfg.Rate},
-		{"periodFrames", cfg.PeriodFrames},
-		{"periods", cfg.Periods},
-		{"bufferFrames", cfg.BufferFrames},
-	} {
-		// Zero means default; negative is rejected, not coerced.
-		if f.v < 0 {
-			return 0, &ConfigError{Field: f.name, Reason: "must not be negative"}
-		}
-		if err := checkMax(f.name, f.v, math.MaxInt32); err != nil {
-			return 0, err
-		}
+	if err := checkMax("rate", cfg.Rate, math.MaxInt32); err != nil {
+		return 0, err
+	}
+	if err := cfg.checkGeometry(); err != nil {
+		return 0, err
 	}
 	return alsaFormat(cfg.Format)
 }
-
-// minPeriods is the period count floor (see applyGeometryFloor).
-const minPeriods = 2
 
 // applyGeometryFloor raises a requested geometry to at least a 1 ms period, 2
 // periods and a 20 ms buffer; it never lowers any value. The capture stop
@@ -268,9 +251,6 @@ func applyGeometryFloor(rate, periodFrames, periods int) (frames, count int) {
 	return frames, max(periods, bufferPeriods, minPeriods)
 }
 
-// bufferFloor returns the 20 ms buffer floor in frames: ceil(rate/50).
-func bufferFloor(rate int) int { return 1 + (rate-1)/50 }
-
 // checkChannels validates a channel count for Open and the capability queries.
 func checkChannels(channels int) error {
 	if channels < 1 {
@@ -283,21 +263,9 @@ func checkChannels(channels int) error {
 // resolved from, and negotiates cfg on it. cfg.Device is only recorded in the
 // stream's Negotiated config.
 func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
-	periodFrames := cfg.PeriodFrames
-	if periodFrames == 0 {
-		periodFrames = alsa.DefaultPeriodFrames(cfg.Rate) // ~20 ms
-	}
-	periods := cfg.Periods
-	if periods == 0 {
-		periods = alsa.DefaultPeriods
-	}
-	periodFrames, periods = applyGeometryFloor(cfg.Rate, periodFrames, periods)
-	// The floor above counts periods of the requested size. Folding the 20 ms floor
-	// into the minimum buffer makes it hold for the size the driver grants as well.
-	minBuffer := 0
-	if cfg.BufferFrames > 0 {
-		minBuffer = max(cfg.BufferFrames, bufferFloor(cfg.Rate))
-	}
+	periodFrames, periods := applyGeometryFloor(cfg.Rate,
+		cmp.Or(cfg.PeriodFrames, alsa.DefaultPeriodFrames(cfg.Rate)), // ~20 ms
+		cmp.Or(cfg.Periods, alsa.DefaultPeriods))
 
 	p, err := openPCM(r.card, r.device)
 	if err != nil {
@@ -323,7 +291,9 @@ func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
 		_ = p.Close()
 		return nil, err
 	}
-	n, err := p.Negotiate(cfg.Rate, cfg.Channels, format, periodFrames, periods, minBuffer)
+	// The floor above counts periods of the requested size. The minimum buffer holds
+	// for the size the driver grants as well.
+	n, err := p.Negotiate(cfg.Rate, cfg.Channels, format, periodFrames, periods, cfg.minBuffer())
 	if err != nil {
 		// Probe before closing to tell a device that vanished mid-open from any
 		// other cause.
@@ -345,7 +315,7 @@ func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
 			BufferFrames: n.BufferFrames,
 		},
 		frameBytes: cfg.Channels * cfg.Format.BytesPerSample(),
-		window:     shortfallWindow(n.Rate, n.BufferFrames),
+		window:     shortfallWindow(n.Rate, n.PeriodFrames),
 	}, nil
 }
 
@@ -377,9 +347,11 @@ func (s *Stream) Start() error {
 }
 
 // Read fills buf with whole interleaved frames and returns the number of frames
-// read. It blocks until at least one period is available. Recoverable failures
-// are handled internally and counted (see Xruns): an overrun is restarted, a
-// system suspend is resumed, and a stalled stream (EIO, the kernel's read
+// read. It blocks until buf is full, so a buf of one period (Negotiated reports its
+// size) keeps the delay short, however long the driver's buffer is.
+//
+// Recoverable failures are handled internally and counted (see Xruns): an overrun is
+// restarted, a system suspend is resumed, and a stalled stream (EIO, the kernel's read
 // timeout) gets one restart. A process that was paused for longer than the
 // buffer (SIGSTOP, the freezer) comes back to an overrun. LostFrames (Linux
 // only) estimates the frames lost to each of these, and QueuedFrames (Linux
@@ -387,17 +359,19 @@ func (s *Stream) Start() error {
 // is bounded per call: a second stall, or more than a handful of recoveries
 // without any frames being delivered, returns a *StallError (which unwraps to
 // ErrDeviceStalled and to the last errno); if one PVERSION probe at that point
-// finds the device gone, it returns ErrDeviceGone instead. Read also compares
-// the frames the device captures with the time it runs: over a window of at least
-// 2 s (and 20 buffers) it returns a *ShortfallError, which also unwraps to
-// ErrDeviceStalled, when the device captured more than 10% plus one buffer
+// finds the device gone, it returns ErrDeviceGone instead.
+//
+// Read also compares the frames the device captures with the time it runs: over a
+// window of at least 2 s (and 20 periods) it returns a *ShortfallError, which also
+// unwraps to ErrDeviceStalled, when the device captured more than 10% plus one period
 // fewer frames than the rate implies (a period geometry the driver accepts can
 // make its hardware pointer run slower than real time without any overrun, and
 // delivery can stop for longer than that and go on with no error). The window
 // starts at the first successful Read and goes on across overruns and suspends,
 // without the time they took; ShortfallError has the exact limit and what the
-// check cannot judge. Read
-// returns ErrClosed when the stream is closed and ErrDeviceGone when the device
+// check cannot judge.
+//
+// Read returns ErrClosed when the stream is closed and ErrDeviceGone when the device
 // disappears (e.g. a USB capture device unplugged mid-stream, including while
 // Read is parked in the driver or while it restarts the stream); an error a
 // removal can produce is first probed for up to 100 ms, so it can take that
@@ -426,29 +400,35 @@ func (s *Stream) Read(buf []byte) (int, error) {
 		n, err := s.pcm.ReadI(buf, frames)
 		if err == nil {
 			returned := rawNow()
-			s.last = position{at: entered}
-			if unstarted {
+			switch {
+			case unstarted:
 				// A read of more than the buffer starts a prepared stream by itself.
 				s.last, s.slept = s.originAt(entered), slept
+			case recoveries > 0:
+				s.last = position{at: entered} // brk holds the one before
 			}
 			s.last.unread -= int64(n)
-			unread := int64(-1)
-			switch {
-			case recoveries > 0:
-				if unread = s.countLost(brk, slept, n); unread < 0 {
-					unread = s.askUnread() // countLost asked nothing (a recovery before Start) or STATUS failed
+			if recoveries > 0 || s.qAt == 0 {
+				// The first read of an epoch, which also waited for the device to start
+				// capturing: STATUS gives the point where the estimates begin. In the first
+				// Read of a stream s.last stays what Start left, because the device can have
+				// gone silent since, and only a half window shows that it goes on.
+				here, ran := s.positionNow()
+				s.setQueue(here.unread)
+				if ran {
+					s.run = here
+					err = s.judge(here)
 				}
-			case s.qAt == 0:
-				unread = s.askUnread()
-			}
-			// The first ReadI after a recovery also waited for the device to start
-			// capturing again, so the next one opens the run.
-			if recoveries == 0 {
-				if serr := s.checkShortfall(entered, n); serr != nil {
-					return 0, serr
+				if recoveries > 0 && err == nil {
+					s.countLost(brk, slept, n, here)
 				}
+			} else {
+				s.noteQueue(returned, n)
+				err = s.checkShortfall(entered, n)
 			}
-			s.noteQueue(returned, n, unread)
+			if err != nil {
+				return 0, err
+			}
 			return n, nil
 		}
 		// Only errnos Recover can act on count against the budget; anything
@@ -458,7 +438,7 @@ func (s *Stream) Read(buf []byte) (int, error) {
 		}
 		stall := errors.Is(err, unix.EIO)
 		if recoveries == maxRecoveriesWithoutData || (stall && stalls == maxStallRestarts) {
-			return 0, s.stallError(recoveries, err)
+			return 0, s.verdict(deviceDisconnected(s.pcm), &StallError{Recoveries: recoveries, Err: err})
 		}
 		if stall {
 			stalls++
@@ -481,93 +461,149 @@ func (s *Stream) Read(buf []byte) (int, error) {
 
 // endRun ends the current run of the shortfall check at brk, where delivery broke
 // (see breakPoint). At a known stop the device had captured the frames returned
-// until then plus the ones unread there, and the run counts towards the window.
-// Without a known stop (a stall, a stamp that is not the stop,
-// a failed STATUS, a suspend that follows an overrun) nothing says how long the
-// device ran, so this run is dropped and the ones before it stay.
+// until then plus the ones unread there, and the run counts towards the half window.
+// Without a known stop (a stall, a stamp that is not the stop, a failed STATUS, a
+// suspend that follows an overrun) nothing says how long the device ran, so this run is
+// dropped and the ones before it stay.
 func (s *Stream) endRun(brk position, stopped bool) {
-	if s.winOn && stopped {
-		s.ranNs += brk.at - s.winStart
-		s.ranFrames += s.winFrames + brk.unread
-		s.ranStops++
+	if s.run.at != 0 && stopped {
+		s.ran = s.ranUntil(brk)
+		s.ran.stops++
 	}
-	s.winOn = false
+	s.run, s.short = position{}, shortage{}
+}
+
+// span is a stretch of run time: how long the device ran, what it captured meanwhile,
+// and how many stops are in it.
+type span struct{ ns, frames, stops int64 }
+
+// shortage is a point in the open run and the frames the device had captured in it by then.
+type shortage struct{ at, captured int64 }
+
+// ranUntil returns what this half window holds until p, a position in the open run.
+func (s *Stream) ranUntil(p position) span {
+	return span{s.ran.ns + p.at - s.run.at, s.ran.frames + p.unread - s.run.unread, s.ran.stops}
 }
 
 // checkShortfall accounts n frames returned by a successful ReadI that was entered
-// at entered and, once the device has run for a window, returns a *ShortfallError
-// when it fell short of its rate by more than the tolerance plus the slack. A run
-// goes from the entry of one ReadI to the entry of another, or to the stop that
-// ends it (endRun), and the window adds runs up, so overruns that come more often
-// than the window do not restart the check. The time between runs is not judged:
-// the caller was away or the system asleep. The window restarts after every
-// evaluation.
+// at entered and, once a half window is full, has judge look for a device that
+// captures fewer frames than its rate. A run goes from one position of the stream to
+// another, or to the stop that ends it (endRun), and a half window adds runs up, so
+// overruns that come more often than the window do not restart the check. The time
+// between runs is not judged: the caller was away or the system asleep.
 //
 // A run opens at the first successful read, not at Open or Start: a stream read
 // without Start, or one that sat idle before its first Read, would otherwise look
-// like a long stretch with nothing delivered. After a recovery it opens at the
-// second one (see Read), so a stream that stops after every read is never judged.
-// Frames that arrive while the caller is away from Read stay in the ring and the
-// next Read returns them, so a slow consumer does not trip it; the ones that
-// already wait when a run opens count in the device's favor, a buffer at most.
+// like a long stretch with nothing delivered. It starts at the position STATUS gives
+// after that read, and so does a run after a recovery (see Read).
 //
-// The frames of the ReadI just entered belong to the next window. The return time
-// would not do, because a process paused inside ReadI (SIGSTOP, the freezer) gets
-// its frames only after the pause. The ring overran meanwhile, and the next ReadI
-// fails with EPIPE, so the run ends at the stop and not after the pause. The price
-// is that a gap is seen by the read after the one that waited.
+// The frames a slow consumer has not read yet are not missing, so STATUS also gives the
+// position at the end of every half window. Neither the frames returned nor the time
+// tell how many wait: a consumer that reads by its own clock falls behind a device that
+// is a little faster without a sign of it. When STATUS gives no position, nothing says
+// how long the device ran, and the run is dropped. The next one opens at the entry of a
+// read, as if nothing waited there, which can only make the device look faster.
 //
-// The slack is the buffer, whose frames may not have been read yet, plus one period
-// for every stop: the unread count at a stop can be up to a period old, because a
-// suspend does not update the hardware pointer, and an overrun is stamped only when
-// the driver reports it. The price is that every run can hide that period plus the
-// frames that waited when it opened. A device at 0.65 of its rate goes unseen when
-// every run is shorter than about five times the two together. When the ring is empty
-// as the run opens that is about five periods, which takes a buffer of 2 or 3
-// periods. Reads of less than a period can leave part of one waiting, which reaches
-// somewhat larger buffers, and a consumer that is still behind reaches any buffer.
-//
-// Everything is int64 integer arithmetic, with no clock read of its own and no
-// allocation on the passing path.
+// A device that is silent right now may have stalled. The read timeout finds that, up to
+// three ReadI after the ring is empty, and one restart may cure it. So when the open run
+// lacks more than a period, the half window ends there only once the device is seen to go
+// on, which STATUS tells in every Read until then.
 func (s *Stream) checkShortfall(entered int64, n int) error {
-	if !s.winOn {
-		s.winOn, s.winStart, s.winFrames = true, entered, 0
-	}
-	elapsed := s.ranNs + entered - s.winStart
-	if elapsed < s.window {
-		s.winFrames += int64(n)
+	if s.run.at == 0 {
+		s.run = position{at: entered, unread: -int64(n)}
 		return nil
 	}
-	expected := framesIn(elapsed, s.cfg.Rate)
-	delivered := s.ranFrames + s.winFrames
-	slack := int64(s.cfg.BufferFrames) + s.ranStops*int64(s.cfg.PeriodFrames)
-	s.ranNs, s.ranFrames, s.ranStops = 0, 0, 0
-	s.winStart, s.winFrames = entered, int64(n)
-	if delivered+slack >= expected-expected*shortfallTolPercent/100 {
+	s.run.unread -= int64(n)
+	if s.ran.ns+monoNow()-s.run.at < s.window/2 {
 		return nil
 	}
-	// Same classification as a recovery that keeps failing: one probe separates a
-	// vanished device from a slow one, and a Close racing it wins.
-	gone := deviceDisconnected(s.pcm)
-	if s.closed.Load() {
-		return ErrClosed
+	here, ran := s.positionNow()
+	s.setQueue(here.unread)
+	if !ran {
+		s.run, s.short = position{}, shortage{}
+		return nil
 	}
-	if gone {
-		return ErrDeviceGone
+	captured := here.unread - s.run.unread
+	switch {
+	case s.short.at != 0 && captured == s.short.captured:
+		return nil
+	case s.short.at != 0:
+		here = position{at: s.short.at, unread: s.run.unread + s.short.captured}
+	case framesIn(here.at-s.run.at, s.cfg.Rate)-captured > int64(s.cfg.PeriodFrames):
+		s.short = shortage{at: here.at, captured: captured}
+		return nil
 	}
-	return &ShortfallError{
-		Rate: s.cfg.Rate, Window: time.Duration(elapsed), Expected: expected, Delivered: delivered,
+	return s.judge(here)
+}
+
+// judge ends the half window at end, a position of the open run, once it is long
+// enough. It returns a *ShortfallError when the device fell short of its rate by more
+// than the tolerance plus the slack in this half window and the one before: two at a
+// time, so that a gap in delivery cannot hide on both sides of a verdict.
+//
+// The slack is one period for the count at the end and for every stop, because it
+// can be up to a period old: a driver may move its pointer once a period, a suspend
+// does not update it, and an overrun is stamped only when the driver reports it. The
+// price is that every run can hide a period, so a device at 0.65 of its rate goes
+// unseen when every run is shorter than about four periods, which takes a buffer of 2
+// or 3 periods.
+//
+// Everything is int64 integer arithmetic, with no allocation on the passing path.
+func (s *Stream) judge(end position) error {
+	half := s.ranUntil(end)
+	if half.ns < s.window/2 {
+		return nil
+	}
+	both := span{s.before.ns + half.ns, s.before.frames + half.frames, s.before.stops + half.stops}
+	s.before, s.ran, s.short = half, span{}, shortage{}
+	s.run, s.last = end, end
+	expected := framesIn(both.ns, s.cfg.Rate)
+	slack := (both.stops + 1) * int64(s.cfg.PeriodFrames)
+	if both.ns < s.window || both.frames+slack >= expected-expected*shortfallTolPercent/100 {
+		return nil
+	}
+	return s.verdict(deviceDisconnected(s.pcm), &ShortfallError{
+		Rate: s.cfg.Rate, Window: time.Duration(both.ns), Expected: expected, Delivered: both.frames,
 		PeriodFrames: s.cfg.PeriodFrames, Periods: s.cfg.Periods, BufferFrames: s.cfg.BufferFrames,
+	})
+}
+
+// positionNow asks STATUS for the capture position right after a successful ReadI. at
+// is 0 when STATUS fails. ran reports whether the device ran until then: not when it
+// has stopped at a time the driver does not give. A process that is paused between the
+// clock and STATUS asks again, so that the two belong together to within a period.
+//
+// It runs only at the first read of an epoch and at the end of a half window of the
+// shortfall check. READI_FRAMES' own pointer update would already have raised an overrun
+// due at its entry, and the read just took some frames, so this STATUS can raise one only
+// if the ring refilled to the buffer since (a pause, or a first read of a few frames
+// landing almost exactly a buffer late), at most a period before the next interrupt
+// would.
+func (s *Stream) positionNow() (here position, ran bool) {
+	for range 3 {
+		now := monoNow()
+		st, err := s.pcm.Status()
+		if err != nil {
+			return position{}, false
+		}
+		after := monoNow()
+		if s.isStop(st, after) {
+			return position{at: st.Trigger, unread: st.Avail}, true
+		}
+		here = position{at: now, unread: st.Avail}
+		if !st.Running || after-now <= nsIn(int64(s.cfg.PeriodFrames), s.cfg.Rate) {
+			return here, st.Running
+		}
 	}
+	return here, false
 }
 
 // terminalError maps an error that ends Start or Read onto the public errors.
 // A Close always wins: Close sets s.closed before pcm.Close, which covers the
 // EBADFD that Close's DROP gives a parked read, and EBADF is a closed PCM
 // refusing the ioctl. Device-gone errnos become ErrDeviceGone. An errno a
-// removal in progress can produce goes to removalConfirmed; s.closed is checked
-// again after it because a Close during the wait fails the next probe with
-// EBADF. Anything else is returned unchanged.
+// removal in progress can produce goes to removalConfirmed. Anything else is
+// returned unchanged.
 func (s *Stream) terminalError(err error) error {
 	if s.closed.Load() || errors.Is(err, unix.EBADF) {
 		return ErrClosed
@@ -575,31 +611,24 @@ func (s *Stream) terminalError(err error) error {
 	if alsa.IsDeviceGone(err) {
 		return ErrDeviceGone
 	}
-	gone := removalConfirmed(s.pcm, err)
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	if gone {
-		return ErrDeviceGone
-	}
-	return err
+	return s.verdict(removalConfirmed(s.pcm, err), err)
 }
 
-// stallError builds the error for a Read that exhausted its recovery budget.
-// A USB device can die during a burst of overruns or stalls without
-// READI_FRAMES ever returning ENODEV or EBADFD, so one PVERSION probe tells a
-// vanished device (ErrDeviceGone, retire it) from one the probe did not find
-// gone (*StallError, reopen it). s.closed is checked after the probe:
-// a Close racing it fails the probe with EBADF, and a Close always wins.
-func (s *Stream) stallError(recoveries int, err error) error {
-	gone := deviceDisconnected(s.pcm)
-	if s.closed.Load() {
+// verdict returns the error that ends Start or Read after a probe of the device: err,
+// unless the probe showed the device gone (ErrDeviceGone, retire it). s.closed is
+// checked after the probe, because a Close racing it fails the probe with EBADF, and a
+// Close always wins. A stalled or a short device is probed too: a USB device can die
+// during a burst of overruns or stalls without READI_FRAMES ever returning ENODEV or
+// EBADFD.
+func (s *Stream) verdict(gone bool, err error) error {
+	switch {
+	case s.closed.Load():
 		return ErrClosed
-	}
-	if gone {
+	case gone:
 		return ErrDeviceGone
+	default:
+		return err
 	}
-	return &StallError{Recoveries: recoveries, Err: err}
 }
 
 // The removal windows settleProbe waits out: snd-usb-audio's disconnect
@@ -661,7 +690,7 @@ func settleProbe(p prober, maxWaits int) error {
 type prober interface{ Probe() error }
 
 // deviceDisconnected reports whether one PVERSION probe shows the device gone.
-// It is called on a Stream's pcm by stallError and checkShortfall.
+// It is called on a Stream's pcm for a stall and for a shortfall.
 func deviceDisconnected(p prober) bool {
 	return probeShowsGone(p.Probe())
 }

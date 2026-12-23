@@ -42,10 +42,11 @@ type Status struct {
 	Trigger int64 // CLOCK_MONOTONIC ns of the last start, stop, suspend or resume; 0 when a suspend overwrote the stop
 }
 
-// Status reads the stream's pointers and its last trigger time.
+// Status reads the stream's pointers and its last trigger time. Like ReadI it is for the
+// one goroutine that reads, because it reuses a struct, which the kernel fills completely.
 func (p *PCM) Status() (Status, error) {
-	var st pcmStatus
-	if err := p.guardedIoctl(iocStatus, unsafe.Pointer(&st)); err != nil {
+	st := &p.status
+	if err := p.guardedIoctl(iocStatus, unsafe.Pointer(st)); err != nil {
 		return Status{}, &ioctlError{Op: "STATUS", Err: err}
 	}
 	out := Status{

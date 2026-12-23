@@ -137,9 +137,9 @@ func queryRates(p ratePCM, channels int, format Format) (RateSupport, error) {
 // the driver advertises a continuous rate window (e.g. [48000, 384000]) yet only
 // a single firmware-fixed rate actually commits. A refine-only probe would offer
 // rates the device silently rejects at open; the HW_PARAMS pass drops them. A
-// rate is verified at the default period geometry (Rate/50 frames x 4 periods,
-// moved to the nearest values the device accepts), the same one Open uses when
-// Config leaves PeriodFrames, Periods and BufferFrames zero.
+// rate is verified at Rate/50 frames x 4 periods, moved to the nearest values the
+// device accepts: the smallest geometry Open falls back to when Config leaves
+// PeriodFrames, Periods and BufferFrames zero, so a listed rate opens with them.
 //
 // It is more expensive than SupportedRates (one commit per advertised rate) so it
 // is meant for occasional capability discovery, not a hot path. The open is

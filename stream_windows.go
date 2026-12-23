@@ -16,7 +16,7 @@ import (
 // it, and tests inject a fake. openEndpoint is a package var so tests can
 // substitute a hardware-free implementation. It mirrors the Linux pcm seam.
 type wasapiDevice interface {
-	Negotiate(rate, channels int, sf wasapi.SampleFormat) (wasapi.Negotiated, error)
+	Negotiate(rate, channels int, sf wasapi.SampleFormat, g wasapi.Geometry) (wasapi.Negotiated, error)
 	Start() error
 	Read(buf []byte) (frames int, discontinuity bool, err error)
 	Close() error
@@ -41,9 +41,14 @@ type Stream struct {
 // WASAPI endpoint-id string, or "" / "default" for the default capture endpoint.
 // The exact requested rate, channel count, and format are negotiated or Open
 // fails with a typed error (*ConfigError, *BadDeviceError, *BadRateError,
-// *BadFormatError, ErrExclusiveNotAllowed, ErrAccessDenied, ErrDeviceInUse or
-// ErrDeviceGone). Any other failure is returned as it is. The returned stream is
-// prepared but not started; call Start before Read.
+// *BadFormatError, *GeometryError, ErrExclusiveNotAllowed, ErrAccessDenied,
+// ErrDeviceInUse or ErrDeviceGone). Any other failure is returned as it is. The period
+// and the buffer are targets, as on Linux: by default the endpoint's own period and a
+// 2 s buffer, the longest that WASAPI allows. A period that the endpoint refuses is
+// doubled, up to 1 s. When it refuses the buffer, a longer period is tried, unless
+// PeriodFrames is set, because some drivers limit the number of periods (USB Audio 1.0:
+// 40 ms for 2 s), and then a shorter buffer. Negotiated reports the result. The returned
+// stream is prepared but not started; call Start before Read.
 func Open(cfg Config) (*Stream, error) {
 	sf, err := validateStreamConfig(cfg)
 	if err != nil {
@@ -76,9 +81,9 @@ func OpenDevice(d DeviceInfo, cfg Config) (*Stream, error) {
 }
 
 // validateStreamConfig runs the endpoint-independent checks shared by Open and
-// OpenDevice, in the same order as on Linux: rate, channels, then format. The
-// upper bounds come last because they depend on the format: a second of audio has
-// to fit the 32-bit nAvgBytesPerSec of the format header.
+// OpenDevice: rate, channels, format, then the period and buffer fields. The upper
+// bound of the rate depends on the format: a second of audio has to fit the 32-bit
+// nAvgBytesPerSec of the format header.
 func validateStreamConfig(cfg Config) (wasapi.SampleFormat, error) {
 	if cfg.Rate <= 0 {
 		return 0, &ConfigError{Field: "rate", Reason: "must be positive"}
@@ -90,7 +95,7 @@ func validateStreamConfig(cfg Config) (wasapi.SampleFormat, error) {
 	if err := checkMax("rate", cfg.Rate, math.MaxUint32/(cfg.Channels*cfg.Format.BytesPerSample())); err != nil {
 		return 0, err
 	}
-	return sf, nil
+	return sf, cfg.checkGeometry()
 }
 
 // validateLayout runs the checks that need no rate, which the rate queries share
@@ -115,7 +120,11 @@ func openOn(cfg Config, sf wasapi.SampleFormat) (*Stream, error) {
 	if err != nil {
 		return nil, translateWASAPIError(err, cfg.Format)
 	}
-	n, err := dev.Negotiate(cfg.Rate, cfg.Channels, sf)
+	n, err := dev.Negotiate(cfg.Rate, cfg.Channels, sf, wasapi.Geometry{
+		PeriodFrames: cfg.PeriodFrames,
+		Periods:      max(cfg.Periods, minPeriods),
+		BufferFrames: cfg.minBuffer(),
+	})
 	if err != nil {
 		_ = dev.Close()
 		return nil, translateWASAPIError(err, cfg.Format)
@@ -166,8 +175,7 @@ func (s *Stream) Start() error {
 // returns ErrClosed when the stream is closed, ErrDeviceGone when the endpoint is
 // invalidated, or when no frame arrives and it is no longer active, and a
 // *StallError after about 5 s without a frame, which includes a Read on a stream
-// that was never started (on some drivers its first Read returns one buffer of
-// silence). Any other device error is returned as-is.
+// that was never started. Any other device error is returned as-is.
 func (s *Stream) Read(buf []byte) (int, error) {
 	if s.closed.Load() {
 		return 0, ErrClosed
@@ -239,6 +247,9 @@ func translateWASAPIError(err error, format Format) error {
 	}
 	if bfe, ok := errors.AsType[*wasapi.BadFormatError](err); ok {
 		return &BadFormatError{Rate: bfe.Rate, Channels: bfe.Channels, Format: format}
+	}
+	if ge, ok := errors.AsType[*wasapi.GeometryError](err); ok {
+		return &GeometryError{Rate: ge.Rate, PeriodFrames: ge.PeriodFrames, Periods: ge.Periods, Err: ge.Err}
 	}
 	if be, ok := errors.AsType[*wasapi.BadIDError](err); ok {
 		return &BadDeviceError{Value: be.ID, Err: be.Err}

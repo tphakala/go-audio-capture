@@ -34,7 +34,7 @@ type ringPCM struct {
 	lateBy     int64                  // the next successful ReadI returns this much later than its copy
 	sleepBy    int64                  // the system suspends for this long during the next successful ReadI
 	restartFor int64                  // the next Recover returns this long after START
-	silentIn   int64                  // the device goes silent this long after the next restart
+	silentIn   int64                  // the device goes silent this long after the next restart, or start by a Read
 	statusIn   int                    // which of the next Status calls is late; 0 is none
 	statusLate int64                  // it returns this much later than its snapshot
 	resumes    bool                   // Recover resumes a suspend in place: the ring survives
@@ -43,20 +43,34 @@ type ringPCM struct {
 	rateOffset int64 // the device captures this many frames per second more than the nominal rate
 	startLag   int64 // the device captures its first frame this long after a restart
 	stepped    bool  // a suspend leaves the pointer at the last whole period, as a real driver does
+	gapAt      int64 // the device captures nothing from here
+	gapFor     int64 // for this long, and goes on without an error
+}
+
+// missed is how much of the gap is over at t.
+func (r *ringPCM) missed(t int64) int64 { return min(max(t-max(r.gapAt, r.started), 0), r.gapFor) }
+
+// ready is when the device has captured frames since START.
+func (r *ringPCM) ready(frames int64) int64 {
+	t := r.started + (frames*nsPerSec+r.rate()-1)/r.rate()
+	if r.gapFor != 0 && t > r.gapAt {
+		t += r.gapFor - max(r.started-r.gapAt, 0)
+	}
+	return t
 }
 
 // rate is the rate the device really captures at.
 func (r *ringPCM) rate() int64 { return shortfallRate + r.rateOffset }
 
 // ring is the buffer Negotiate granted, in frames.
-func (r *ringPCM) ring() int64 { return int64(r.gotPeriodFrames) * int64(r.gotPeriods) }
+func (r *ringPCM) ring() int64 { return int64(r.gotBuffer) }
 
-// ringFrames is the ring of the default geometry (960 x 4 at 48 kHz).
+// ringFrames is the ring of newRingStream (960 x 4 at 48 kHz).
 const ringFrames = 4 * shortfallPeriod
 
 // readTimeout is what READI_FRAMES waits for a silent device: 1.1 buffers, at
 // least 100 ms.
-const readTimeout = 100 * ms
+func (r *ringPCM) readTimeout() int64 { return max(nsIn(r.ring(), shortfallRate)*11/10, 100*ms) }
 
 // end is the time up to which the device has captured.
 func (r *ringPCM) end() int64 {
@@ -78,14 +92,14 @@ func (r *ringPCM) slept() int64 {
 }
 
 func (r *ringPCM) avail() int64 {
-	return framesIn(r.end()-r.started, int(r.rate())) - r.read
+	return framesIn(r.end()-r.started-r.missed(r.end()), int(r.rate())) - r.read
 }
 
 // update stops the stream at the moment the ring filled, as a period interrupt
 // would have.
 func (r *ringPCM) update() {
 	if r.stopped == 0 && r.avail() >= r.ring() {
-		r.stopped = r.started + nsIn(r.read+r.ring(), int(r.rate()))
+		r.stopped = min(r.ready(r.read+r.ring()), r.c.now)
 		r.stopErr = unix.EPIPE
 	}
 }
@@ -121,10 +135,13 @@ func (r *ringPCM) ReadI(_ []byte, frames int) (int, error) {
 		if int64(frames) <= r.ring() {
 			// Below start_threshold the read waits for a START that never comes, and
 			// wait_for_avail times out with EIO (pcm_lib.c).
-			r.c.now += readTimeout
+			r.c.now += r.readTimeout()
 			return 0, unix.EIO
 		}
 		r.restart() // a read past start_threshold starts a prepared stream
+		if r.silentIn != 0 {
+			r.stalled, r.silentIn = r.c.now+r.silentIn, 0
+		}
 		if r.inStart != nil {
 			r.c.now += 2 * ms
 			r.inStart() // the freezer's signal ends the wait
@@ -137,17 +154,23 @@ func (r *ringPCM) ReadI(_ []byte, frames int) (int, error) {
 	if r.stopped != 0 {
 		return 0, r.stopErr
 	}
-	n := int64(frames)
-	if short := n - r.avail(); short > 0 {
-		full := r.c.now + (short*nsPerSec+r.rate()-1)/r.rate()
-		if r.stalled != 0 && full > r.stalled {
-			r.c.now = max(r.c.now, r.stalled) + readTimeout
-			if n = r.avail(); n == 0 {
-				return 0, unix.EIO
-			}
-		} else {
-			r.c.now = full
+	// As __snd_pcm_lib_xfer does it: copy what is there, sleep until a period more is, or
+	// the rest that is needed, and go on. The device wakes the reader at the end of a period.
+	// What came after the last copy stays in the ring when the wait times out, and frames
+	// that were copied are a short success.
+	n, period := min(r.avail(), int64(frames)), int64(r.gotPeriodFrames)
+	for n < int64(frames) {
+		need := min(int64(frames)-n, period)
+		wake := max(r.ready((r.read+n+need+period-1)/period*period), r.c.now)
+		if r.stalled != 0 && wake > r.stalled || wake-r.c.now > r.readTimeout() {
+			r.c.now += r.readTimeout()
+			break
 		}
+		r.c.now = wake
+		n = min(r.avail(), int64(frames))
+	}
+	if n == 0 {
+		return 0, unix.EIO
 	}
 	if r.lateBy != 0 || r.sleepBy != 0 { // the signal that stops the process also ends the wait
 		n = (n + 1) / 2
@@ -175,12 +198,13 @@ func (r *ringPCM) Recover(error) error {
 	if r.silentIn != 0 {
 		r.stalled = r.c.now + r.silentIn
 	}
-	r.c.now += r.restartFor
+	r.c.now += 1000 + r.restartFor // START returns after it has stamped the time
 	r.restartFor, r.silentIn = 0, 0
 	return nil
 }
 
 func (r *ringPCM) Status() (alsa.Status, error) {
+	r.statuses++
 	if r.statusErr != nil {
 		return alsa.Status{}, r.statusErr
 	}
@@ -206,11 +230,11 @@ func (r *ringPCM) Status() (alsa.Status, error) {
 	return st, nil
 }
 
-// newRingStream opens and starts a stream on a fresh ringPCM with the default
-// geometry (960 x 4 at 48 kHz) and a fake clock.
+// newRingStream opens and starts a stream of 960 x 4 at 48 kHz on a fresh ringPCM and a
+// fake clock.
 func newRingStream(t *testing.T) (*Stream, *ringPCM) {
 	t.Helper()
-	s, r, _ := newShortfallRing(t, 0, 0, 0)
+	s, r, _ := newShortfallRing(t, shortfallPeriod, 4, 0)
 	return s, r
 }
 
@@ -226,8 +250,8 @@ func mustRead(t *testing.T, s *Stream, buf []byte) int64 {
 // TestLostFramesKeepsTheTimeline is the contract a consumer builds on: whatever
 // happens between reads, delivered + lost + still unread equals the time since
 // Start at the nominal rate. Where the kernel does not say when capture stopped,
-// or the process is paused while the loss is being taken, the count may fall short
-// by a buffer for that gap, but it never counts a moment twice.
+// or the process is paused while the loss is being taken, the count may be off by a
+// period for that gap.
 func TestLostFramesKeepsTheTimeline(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	for stream := range 8000 {
@@ -242,7 +266,7 @@ func TestLostFramesKeepsTheTimeline(t *testing.T) {
 				r.stamp = func(stop int64) int64 { return stop + 1<<60 }
 			}
 		}
-		var delivered, recoveries, short, allowed int64
+		var delivered, recoveries, short, over, allowed int64
 		for range 60 {
 			if rng.IntN(4) == 0 { // a second overrun before the first one's data arrives
 				r.restartFor = 100 * ms
@@ -274,18 +298,15 @@ func TestLostFramesKeepsTheTimeline(t *testing.T) {
 			case 5: // the device goes silent, until a restart or again soon after it
 				r.update()
 				if !exact && r.stopped == 0 {
-					r.stalled, r.silentIn = r.c.now, rng.Int64N(2)*(ms+rng.Int64N(60*ms))
-					// The consumer keeps reading meanwhile: silence that passes between two
-					// reads that still find frames is not counted.
-					r.lateBy, r.sleepBy, r.statusIn, r.c.pauseIn = 0, 0, 0, 0
+					r.stalled, r.silentIn = r.c.now, rng.Int64N(2)*(21*ms+rng.Int64N(40*ms)) // a period comes first, or it is a second stall
 				}
 			}
 			before := s.Xruns()
 			delivered += mustRead(t, s, make([]byte, 2*(1+rng.IntN(1920))))
 			events := int64(s.Xruns() - before)
 			recoveries += events
-			if !exact && events > 0 {
-				allowed += 2 * ringFrames // one at each end of the gap
+			if !exact {
+				allowed += events * shortfallPeriod // STATUS and the clock may be that far apart
 			}
 			r.update()
 			if r.stalled != 0 || !exact && r.stopped != 0 {
@@ -295,42 +316,41 @@ func TestLostFramesKeepsTheTimeline(t *testing.T) {
 			diff := delivered + int64(s.LostFrames()) + r.avail() - want
 			// Each recovery rounds its times to whole frames.
 			rounding := 3*recoveries + 1
-			if diff > rounding || diff < short-rounding-allowed {
+			if diff > over+rounding+allowed || diff < short-rounding-allowed {
 				t.Fatalf("stream %d after %d recoveries: delivered %d + lost %d + unread %d is %+d off, was %+d", stream, recoveries, delivered, s.LostFrames(), r.avail(), diff, short)
 			}
-			short, allowed = min(diff, 0), 0
+			if !exact {
+				short, over, allowed = min(diff, 0), max(diff, 0), 0
+			}
 		}
 	}
 }
 
 // TestLostFramesWithoutAStopTime covers the gaps where the kernel does not say
-// when delivery broke. The estimate then counts from the last read, which for a
-// reader that keeps up is the same number.
+// when delivery broke. The estimate then counts from the last position that is known, so
+// it does not matter how much waited in the ring.
 func TestLostFramesWithoutAStopTime(t *testing.T) {
 	overrun := func(r *ringPCM, _ func()) { r.c.now += 300 * ms }
 	latched := func(r *ringPCM) { r.stamp = func(int64) int64 { return r.started } }
 	for _, tt := range []struct {
-		name    string
-		setup   func(r *ringPCM)
-		gap     func(r *ringPCM, read func())
-		missing int64 // frames each gap may be short by
+		name  string
+		setup func(r *ringPCM)
+		gap   func(r *ringPCM, read func())
 	}{
-		{"stamp latched at START", latched, overrun, 0},
-		{"stamp on another clock", func(r *ringPCM) { r.stamp = func(stop int64) int64 { return stop + 1<<60 } }, overrun, 0},
-		{"STATUS fails", func(r *ringPCM) { r.statusErr = unix.EIO }, overrun, 0},
-		{"stall", func(*ringPCM) {}, func(r *ringPCM, _ func()) { r.stalled = r.c.now }, 0},
+		{"stamp latched at START", latched, overrun},
+		{"stamp on another clock", func(r *ringPCM) { r.stamp = func(stop int64) int64 { return stop + 1<<60 } }, overrun},
+		{"STATUS fails", func(r *ringPCM) { r.statusErr = unix.EIO }, overrun},
+		{"stall", func(*ringPCM) {}, func(r *ringPCM, _ func()) { r.stalled = r.c.now }},
 		{"stamp latched, short read", latched, func(r *ringPCM, read func()) {
 			r.lateBy = 1
 			read()
 			r.c.now += 300 * ms
-		}, 0},
-		// 40 ms of the ring is unread after the read, so it fills 40 ms later and the
-		// 5 ms until the next Read is all the estimate cannot see.
+		}},
 		{"stamp latched, reader behind", latched, func(r *ringPCM, read func()) {
 			r.c.now += 60 * ms
 			read()
 			r.c.now += 45 * ms
-		}, 6 * shortfallRate / 1000},
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s, r := newRingStream(t)
@@ -351,10 +371,95 @@ func TestLostFramesWithoutAStopTime(t *testing.T) {
 				t.Fatalf("Xruns = %d, want 2", s.Xruns())
 			}
 			want := framesIn(r.c.now-begin, shortfallRate)
-			if got := delivered + int64(s.LostFrames()); got < want-2*tt.missing-10 || got > want+10 {
+			if got := delivered + int64(s.LostFrames()); got < want-10 || got > want+10 {
 				t.Errorf("delivered %d + lost %d = %d, want %d", delivered, s.LostFrames(), got, want)
 			}
 		})
+	}
+}
+
+// TestLostFramesOfAStallAtTheStart has a device that goes silent before the first Read has
+// returned. A Read that this cuts short returns only after the read timeout, and one that
+// comes late finds enough frames all the same. Either way STATUS then gives a position after
+// a silence, which is lost as well.
+func TestLostFramesOfAStallAtTheStart(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		start  bool
+		frames int
+		away   int64 // until the first Read
+	}{
+		{"first Read cut short", true, ringFrames, 0},
+		{"first Read cut short, without Start", false, ringFrames + 1, 0}, // more than the buffer starts the stream
+		{"first Read late but full", true, shortfallPeriod, nsPerSec},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for silent := 25 * ms; silent < 79*ms; silent += 6 * ms {
+				r := &ringPCM{c: withFakeClock(t)}
+				s := openLifecycleStream(t, r)
+				if tt.start {
+					if err := s.Start(); err != nil {
+						t.Fatal(err)
+					}
+					r.stalled = r.c.now + silent
+				} else {
+					r.silentIn = silent
+				}
+				buf := make([]byte, tt.frames*s.frameBytes)
+				begin := r.c.now
+				r.c.now += tt.away
+				var delivered int64
+				for reads := 0; reads < 8 && s.Xruns() == 0; reads++ {
+					delivered += mustRead(t, s, buf)
+				}
+				lost := int64(s.LostFrames())
+				if diff := delivered + lost + r.avail() - framesIn(r.c.now-begin, shortfallRate); s.Xruns() != 1 || diff > 10 || diff < -10 {
+					t.Errorf("silent after %d ms: %d xruns, delivered %d + lost %d is %+d frames off", silent/ms, s.Xruns(), delivered, lost, diff)
+				}
+			}
+		})
+	}
+}
+
+// TestLostFramesWhenTheCheckFindsTheOverrun has the process pause in a ReadI at the end of
+// a half window, with 1 s of audio in the ring. STATUS then finds the stream stopped, at a
+// time the driver does not tell, before a ReadI returns EPIPE.
+func TestLostFramesWhenTheCheckFindsTheOverrun(t *testing.T) {
+	s, r, buf := newShortfallRing(t, shortfallPeriod, 100, 0)
+	begin := r.started
+	r.stamp = func(int64) int64 { return begin } // latched at START
+	var delivered int64
+	for next := r.c.now + nsPerSec; r.c.now < begin+10*nsPerSec; next += 20 * ms {
+		r.c.now = max(r.c.now, next)
+		delivered += mustRead(t, s, buf)
+	}
+	asked := r.statuses
+	for r.statuses == asked { // each of these Reads would end the half window
+		r.lateBy = 1500 * ms
+		delivered += mustRead(t, s, buf)
+	}
+	delivered += mustRead(t, s, buf)
+	lost := int64(s.LostFrames())
+	if diff := delivered + lost + r.avail() - framesIn(r.c.now-begin, shortfallRate); s.Xruns() != 1 || diff > 10 || diff < -shortfallPeriod-10 {
+		t.Errorf("%d xruns, delivered %d + lost %d is %+d frames off", s.Xruns(), delivered, lost, diff)
+	}
+}
+
+// TestLostFramesAfterALongRun has a device whose clock is 500 ppm off: 0.3 s in ten minutes,
+// which must not count when a stall follows.
+func TestLostFramesAfterALongRun(t *testing.T) {
+	for _, offset := range []int64{-24, 24} {
+		s, r, buf := newShortfallRing(t, shortfallPeriod, 100, offset)
+		if err := readFor(r.c, s, buf, 10*time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		r.stalled = r.c.now
+		silent := r.c.now
+		mustRead(t, s, buf)
+		want := framesIn(r.started-silent, shortfallRate)
+		if lost := int64(s.LostFrames()); s.Xruns() != 1 || lost < want-shortfallPeriod || lost > want+shortfallPeriod {
+			t.Errorf("%+d frames/s: %d xruns, %d frames lost, want one of %d", offset, s.Xruns(), lost, want)
+		}
 	}
 }
 

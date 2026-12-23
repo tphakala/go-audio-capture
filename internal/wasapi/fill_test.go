@@ -123,18 +123,18 @@ func TestFillWholePacketOverlapDeliversNothing(t *testing.T) {
 	}
 }
 
-// TestFillDevPosAlwaysZeroDeliversAll covers Agent 6's HIGH: a driver that never
-// advances devicePosition (constant 0) must NOT have its packets dropped as false
-// overlaps; every packet is delivered, as the pre-devicePosition loop did.
+// TestFillDevPosAlwaysZeroDeliversAll covers a driver that never advances
+// devicePosition (constant 0): its packets must not be dropped as false overlaps, not
+// even after one that is longer, as a late reader gets.
 func TestFillDevPosAlwaysZeroDeliversAll(t *testing.T) {
 	c, _ := fillClient(1, 16, []capturePacket{
-		{data: pcm16(4, 0x01), frames: 4, devPos: 0},
-		{data: pcm16(4, 0x02), frames: 4, devPos: 0},
-		{data: pcm16(4, 0x03), frames: 4, devPos: 0},
+		{data: pcm16(3, 0x01), frames: 3, devPos: 0},
+		{data: pcm16(6, 0x02), frames: 6, devPos: 0},
+		{data: pcm16(3, 0x03), frames: 3, devPos: 0},
 	})
 	total := 0
 	for range 3 {
-		n, disc, err := c.fill(make([]byte, 4*2))
+		n, disc, err := c.fill(make([]byte, 6*2))
 		if err != nil || disc {
 			t.Fatalf("fill = (_, %v, %v), want no disc/err", disc, err)
 		}
@@ -145,9 +145,9 @@ func TestFillDevPosAlwaysZeroDeliversAll(t *testing.T) {
 	}
 }
 
-// TestFillFragmentedRepresentationNoDuplicate covers Agent 2's Medium: a
-// fragmented re-presentation of already-delivered frames must not rewind the
-// high-water mark and re-admit those frames.
+// TestFillFragmentedRepresentationNoDuplicate: frames that were delivered already and
+// are handed out again in pieces must not rewind the high-water mark, which would
+// admit them a second time.
 func TestFillFragmentedRepresentationNoDuplicate(t *testing.T) {
 	c, _ := fillClient(1, 16, []capturePacket{
 		{data: pcm16seq(4, 0x10), frames: 4, devPos: 0}, // 0..4

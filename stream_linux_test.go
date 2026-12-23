@@ -3,6 +3,7 @@
 package capture
 
 import (
+	"cmp"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -84,6 +85,7 @@ func TestResolveDeviceNumeric(t *testing.T) {
 // hardware.
 type fakePCM struct {
 	negErr     error // when set, Negotiate returns it
+	grants     int   // the period Negotiate grants; 0 is the one asked for
 	startErr   error // when set, Start returns it
 	readFn     func() (int, error)
 	recoverFn  func(error) error // overrides Recover when set
@@ -96,6 +98,7 @@ type fakePCM struct {
 	avail      int64 // the unread count Status reports
 
 	gotPeriodFrames, gotPeriods, gotMinBuffer int // the geometry Negotiate was asked for
+	gotBuffer                                 int // and the buffer it granted, in frames
 }
 
 func (f *fakePCM) Negotiate(rate, channels int, format uint32, periodFrames, periods, minBufferFrames int) (alsa.Negotiated, error) {
@@ -103,9 +106,12 @@ func (f *fakePCM) Negotiate(rate, channels int, format uint32, periodFrames, per
 	if f.negErr != nil {
 		return alsa.Negotiated{}, f.negErr
 	}
+	periodFrames = cmp.Or(f.grants, periodFrames)
+	periods = max(periods, (minBufferFrames+periodFrames-1)/periodFrames)
+	f.gotBuffer = periodFrames * periods
 	return alsa.Negotiated{
 		Rate: rate, Channels: channels, Format: format,
-		PeriodFrames: periodFrames, Periods: periods, BufferFrames: periodFrames * periods,
+		PeriodFrames: periodFrames, Periods: periods, BufferFrames: f.gotBuffer,
 	}, nil
 }
 func (f *fakePCM) Start() error                       { return f.startErr }
@@ -177,9 +183,9 @@ func TestOpenReportsNegotiated(t *testing.T) {
 		}
 	}()
 	got := s.Negotiated()
-	// Defaults: PeriodFrames = Rate/50 (20 ms) = 960; Periods = 4.
-	if got.Rate != 48000 || got.Channels != 2 || got.PeriodFrames != 960 || got.Periods != 4 {
-		t.Errorf("Negotiated = %+v, want rate 48000, ch 2, period 960, periods 4", got)
+	// The defaults: 20 ms periods and 2 s of them.
+	if got.Rate != 48000 || got.Channels != 2 || got.PeriodFrames != 960 || got.Periods != 100 || got.BufferFrames != 96000 {
+		t.Errorf("Negotiated = %+v, want rate 48000, ch 2, period 960, periods 100, buffer 96000", got)
 	}
 	if got.Format != FormatS16LE {
 		t.Errorf("Negotiated.Format = %v, want s16", got.Format)

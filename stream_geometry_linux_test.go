@@ -58,10 +58,28 @@ func TestOpenRaisesGeometryBelowFloor(t *testing.T) {
 			if gf != tt.wantFrames || gn != tt.wantN {
 				t.Errorf("Negotiate got %d x %d, want %d x %d", gf, gn, tt.wantFrames, tt.wantN)
 			}
-			if neg.PeriodFrames != tt.wantFrames || neg.Periods != tt.wantN {
-				t.Errorf("Negotiated %d x %d, want %d x %d", neg.PeriodFrames, neg.Periods, tt.wantFrames, tt.wantN)
+			granted := tt.wantN
+			if tt.periods == 0 { // as many as 2 s need
+				granted = 2 * tt.rate / tt.wantFrames
+			}
+			if neg.PeriodFrames != tt.wantFrames || neg.Periods != granted {
+				t.Errorf("Negotiated %d x %d, want %d x %d", neg.PeriodFrames, neg.Periods, tt.wantFrames, granted)
 			}
 		})
+	}
+}
+
+func TestOpenReportsTheGrantedPeriod(t *testing.T) {
+	// HD Audio takes periods in multiples of 128 bytes, so it grants 896 frames for the
+	// 882 that 20 ms are at 44.1 kHz.
+	defer swapOpenPCM(&fakePCM{grants: 896})()
+	s, err := Open(Config{Device: hwAddrCard1, Rate: 44100, Channels: 2, Format: FormatS16LE})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if n := s.Negotiated(); n.PeriodFrames != 896 || n.Periods != 99 || n.BufferFrames != 88704 {
+		t.Errorf("Negotiated = %d x %d, buffer %d, want 896 x 99, 88704", n.PeriodFrames, n.Periods, n.BufferFrames)
 	}
 }
 
@@ -192,19 +210,22 @@ func TestReopenWithNegotiatedKeepsGeometry(t *testing.T) {
 }
 
 func TestOpenMinBufferRequest(t *testing.T) {
-	// The 20 ms floor reaches Negotiate as part of the minimum buffer, so it holds
-	// on the period size the driver grants; without BufferFrames no minimum is sent.
-	for _, tt := range []struct{ rate, buffer, want int }{
-		{48000, 0, 0},
-		{48000, 1, 960},
-		{44100, 1, 882},
-		{48000, math.MaxInt32, math.MaxInt32},
+	// The default is a time, whatever the period is. The 20 ms floor reaches Negotiate
+	// as part of the minimum buffer, so it holds on the period size the driver grants.
+	for _, tt := range []struct{ rate, period, periods, buffer, want int }{
+		{48000, 0, 0, 0, 96000},
+		{48000, 2880, 0, 0, 96000},
+		{math.MaxInt32, 0, 0, 0, math.MaxInt32 - 1}, // twice the rate does not fit an int32
+		{48000, 0, 3, 0, 960},
+		{48000, 0, 0, 1, 960},
+		{44100, 0, 3, 1, 882},
+		{48000, 0, 0, math.MaxInt32, math.MaxInt32},
 	} {
-		cfg := geometryConfig(tt.rate, 0, 0)
+		cfg := geometryConfig(tt.rate, tt.period, tt.periods)
 		cfg.BufferFrames = tt.buffer
 		f, _ := openGeometry(t, cfg)
 		if f.gotMinBuffer != tt.want {
-			t.Errorf("%d Hz, BufferFrames %d: Negotiate got minimum %d, want %d", tt.rate, tt.buffer, f.gotMinBuffer, tt.want)
+			t.Errorf("%+v: Negotiate got minimum %d", tt, f.gotMinBuffer)
 		}
 	}
 }

@@ -5,8 +5,7 @@ package wasapi
 import (
 	"runtime"
 	"testing"
-
-	"golang.org/x/sys/windows"
+	"testing/synctest"
 )
 
 // benchClient wires a Client to a getPacketFn that re-serves one aliased,
@@ -17,7 +16,8 @@ func benchClient(frames uint32, bufFrames int) (c *Client, buf []byte) {
 	const blk = 2 // mono S16
 	pkt := capturePacket{data: make([]byte, int(frames)*blk), frames: frames}
 	var pos uint64
-	c = &Client{neg: Negotiated{Channels: 1, Bits: 16}}
+	c = &Client{}
+	c.granted(Negotiated{Rate: 48000, Channels: 1, Bits: 16}, 100_000, 96000)
 	c.getPacketFn = func() (capturePacket, hresult) {
 		pkt.devPos = pos
 		pos += uint64(frames)
@@ -33,7 +33,8 @@ func benchClient(frames uint32, bufFrames int) (c *Client, buf []byte) {
 func benchClientSilent(frames uint32, bufFrames int) (c *Client, buf []byte) {
 	const blk = 2 // mono S16
 	var pos uint64
-	c = &Client{neg: Negotiated{Channels: 1, Bits: 16}}
+	c = &Client{}
+	c.granted(Negotiated{Rate: 48000, Channels: 1, Bits: 16}, 100_000, 96000)
 	c.getPacketFn = func() (capturePacket, hresult) {
 		p := capturePacket{frames: frames, flags: bufferFlagsSilent, devPos: pos}
 		pos += uint64(frames)
@@ -54,7 +55,7 @@ func benchClientSilent(frames uint32, bufFrames int) (c *Client, buf []byte) {
 const (
 	allocWindows     = 8       // measurement windows; the MINIMUM across them is the verdict
 	allocWindowIters = 128_000 // reads per window
-	allocWaitIters   = 10_000  // the same when every read makes a real wait; a regression there allocates once per read
+	allocWaitIters   = 10_000  // the same when every read has to wait; a regression there allocates once per read
 	allocSlack       = 1000    // pass ceiling for the minimum window
 )
 
@@ -129,26 +130,24 @@ func TestFillZeroAllocSilentOverflow(t *testing.T) {
 }
 
 // TestReadZeroAllocWait pins that a Read which finds the buffer not ready and has
-// to wait allocates nothing. It uses real events, so the real wait is measured,
-// and BUFFER_ERROR, which some drivers return on every such Read.
+// to wait allocates nothing. It uses BUFFER_ERROR, which some drivers return on every
+// such Read, and a bubble, so that the waits take no time.
 func TestReadZeroAllocWait(t *testing.T) {
-	c, buf := benchClient(480, 480)
-	next := c.getPacketFn
-	ready := true
-	c.getPacketFn = func() (capturePacket, hresult) {
-		ready = !ready
-		if !ready {
-			return capturePacket{}, hrBufferError
+	synctest.Test(t, func(t *testing.T) {
+		c, buf := benchClient(480, 480)
+		next := c.getPacketFn
+		ready := true
+		c.getPacketFn = func() (capturePacket, hresult) {
+			ready = !ready
+			if !ready {
+				return capturePacket{}, hrBufferError
+			}
+			return next()
 		}
-		return next()
-	}
-	c.events = testEvents(t)
-	if err := windows.SetEvent(c.events[eventAudio]); err != nil { // manual-reset here: every wait returns at once
-		t.Fatal(err)
-	}
-	if got := minMallocsPerWindow(t, allocWaitIters, c.Read, buf); got > allocSlack {
-		t.Errorf("Read with a wait allocated %d times in its cleanest window (ceiling %d), want ~0", got, allocSlack)
-	}
+		if got := minMallocsPerWindow(t, allocWaitIters, c.Read, buf); got > allocSlack {
+			t.Errorf("Read with a wait allocated %d times in its cleanest window (ceiling %d), want ~0", got, allocSlack)
+		}
+	})
 }
 
 // warmCarry drives the carry backing to its steady capacity so the subsequent

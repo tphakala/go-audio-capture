@@ -348,16 +348,20 @@ type fakeOpener struct {
 	fakeInitializer
 }
 
-// Initialize gets the header the search found, the first one the endpoint takes.
+// Initialize gets the header the search found, the first one the endpoint takes, and the
+// geometry asked for.
 func TestOpenFormat(t *testing.T) {
 	want := layout{validBits: 24, mask: 0x3}
 	c := &fakeOpener{
 		fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{want}, rates: []int{48000}},
 		fakeInitializer{defPer: 100_000, hrs: []hresult{sOK}},
 	}
-	f, err := openFormat(c, 48000, 2, SampleS32)
+	f, period, err := openFormat(c, 48000, 2, SampleS32, Geometry{PeriodFrames: 960, Periods: 5, BufferFrames: 48000})
 	if err != nil {
 		t.Fatalf("openFormat: %v", err)
+	}
+	if size := [2]int64{10_000_000, 200_000}; len(c.sizes) != 1 || c.sizes[0] != size || period != size[1] {
+		t.Errorf("Initialize got %v and openFormat returned period %d, want %v", c.sizes, period, size)
 	}
 	if len(c.headers) != 1 || spelling(&c.headers[0]) != want || *f != c.headers[0] {
 		t.Errorf("headers of Initialize = %+v, returned %+v, want one with %+v", c.headers, *f, want)
@@ -390,7 +394,7 @@ func TestOpenFormatConfirmsInitializeFailure(t *testing.T) {
 					removedAt: tt.removedAt, inactiveAt: tt.inactiveAt, refusesFor: tt.refusesFor},
 				fakeInitializer{defPer: 100_000, hrs: []hresult{tt.hr}},
 			}
-			_, err := openFormat(c, 48000, 2, SampleS16)
+			_, _, err := openFormat(c, 48000, 2, SampleS16, Geometry{Periods: 2, BufferFrames: 96000})
 			if tt.want != nil {
 				if !errors.Is(err, tt.want) {
 					t.Errorf("err = %v, want %v", err, tt.want)
@@ -516,21 +520,21 @@ func TestSupportedRates(t *testing.T) {
 
 // A closed Client has released the COM objects that a query and Negotiate need.
 func TestSupportedRatesAfterClose(t *testing.T) {
-	c := new(Client)
+	c := &Client{closing: make(chan struct{})}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if rates, err := c.SupportedRates(2, SampleS16); rates != nil || !errors.Is(err, ErrClosed) {
 		t.Errorf("SupportedRates = %v, %v, want ErrClosed", rates, err)
 	}
-	if _, err := c.Negotiate(48000, 2, SampleS16); !errors.Is(err, ErrClosed) {
+	if _, err := c.Negotiate(48000, 2, SampleS16, Geometry{}); !errors.Is(err, ErrClosed) {
 		t.Errorf("Negotiate = %v, want ErrClosed", err)
 	}
 }
 
 // queryRates and negotiate are the calls that search for a format.
 func queryRates(c *Client) error { _, err := c.SupportedRates(2, SampleS16); return err }
-func negotiate(c *Client) error  { _, err := c.Negotiate(48000, 2, SampleS16); return err }
+func negotiate(c *Client) error  { _, err := c.Negotiate(48000, 2, SampleS16, Geometry{}); return err }
 
 // parkSearch starts call on the default endpoint and holds it where it asks for the
 // endpoint state, until resume is called. The call reads the default format first, which
@@ -589,24 +593,4 @@ func TestCloseWaitsForFormatSearch(t *testing.T) {
 			<-closed
 		})
 	}
-}
-
-// A Read needs c.mu, so a rate query leaves it free, and a Close that gets it decides
-// the result of the query.
-func TestSupportedRatesYieldsToReadAndClose(t *testing.T) {
-	c, resume, result := parkSearch(t, queryRates)
-	if !c.mu.TryLock() {
-		resume()
-		t.Fatal("the query holds c.mu")
-	}
-	c.mu.Unlock()
-	closed := closeAsync(c)
-	for !c.closed.Load() {
-		time.Sleep(time.Millisecond)
-	}
-	resume()
-	if err := <-result; !errors.Is(err, ErrClosed) {
-		t.Errorf("SupportedRates = %v, want ErrClosed", err)
-	}
-	<-closed
 }

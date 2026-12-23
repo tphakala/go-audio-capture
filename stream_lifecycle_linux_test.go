@@ -24,7 +24,7 @@ const loopGuardReads = 1000
 func openLifecycleStream(t *testing.T, p pcm) *Stream {
 	t.Helper()
 	withOpenPCM(t, func(_, _ int) (pcm, error) { return p, nil })
-	s, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE})
+	s, err := Open(Config{Device: hwAddrCard1, Rate: 48000, Channels: 1, Format: FormatS16LE, Periods: 4})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

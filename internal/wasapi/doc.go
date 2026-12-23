@@ -25,10 +25,11 @@
 //     "unspecified error".
 //
 // COM is initialized multithreaded (MTA) once per process; a host that already
-// initialized STA is tolerated (RPC_E_CHANGED_MODE). Capture is event-driven:
-// Read waits on the audio-ready event and a close event, so Close unblocks a
-// parked Read. One wait lasts at most a second; after a timeout Read asks GetBuffer
-// and then the endpoint state, so a lost or silent endpoint ends it too. The whole
-// COM surface is seven interfaces: IMMDeviceEnumerator, IMMDeviceCollection,
-// IMMDevice, IMMEndpoint, IPropertyStore, IAudioClient, and IAudioCaptureClient.
+// initialized STA is tolerated (RPC_E_CHANGED_MODE). Capture is timer-driven, because
+// only then can the buffer be longer than two periods: Read polls GetBuffer on a Go
+// timer, about when the next packet is due, and Close ends the wait at once. While
+// nothing comes it polls less often and also asks for the endpoint state, so a lost or
+// silent endpoint ends it too. The whole COM surface is seven interfaces:
+// IMMDeviceEnumerator, IMMDeviceCollection, IMMDevice, IMMEndpoint, IPropertyStore,
+// IAudioClient, and IAudioCaptureClient.
 package wasapi

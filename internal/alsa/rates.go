@@ -112,15 +112,15 @@ func (p *PCM) refineProbe(hw *HwParams) error {
 //
 // It refines once to learn the rate window, checks the rate falls inside it, then
 // runs the SAME geometry selection the streaming open uses (refineGeometry: the
-// exact rate, then the accepted period size and count nearest a ~20 ms period and
-// 4 periods) and commits HW_PARAMS. Verifying with the streaming geometry, rather
+// exact rate, then the accepted period size nearest ~20 ms and at least 4 periods)
+// and commits HW_PARAMS. Verifying with the streaming geometry, rather
 // than the interval's degenerate minimum, is essential: some USB Audio Class
 // devices advertise a period-size interval whose lower bound (e.g. 8 frames)
 // yields a buffer the hardware refuses at high rates. Sharing refineGeometry with
-// Negotiate makes the probe a faithful predictor of the real open at its DEFAULT
-// geometry: a rate commits here iff the streaming open can deliver it with the
-// default period/periods. A caller that opens with a non-zero custom
-// period/periods is not modeled by this probe.
+// Negotiate makes the probe a faithful predictor of an open with the DEFAULT
+// geometry: that asks for a 2 s buffer first and, while the device refuses it,
+// shortens it down to exactly this one, so a rate that commits here opens. A caller
+// that opens with a non-zero custom period/periods is not modeled by this probe.
 //
 // A committed rate equal to the request means supported (true, nil). An EINVAL at
 // refine (the channel/format combo is unsupported) or at commit (a discrete-rate
@@ -159,7 +159,7 @@ func (p *PCM) VerifyRate(channels int, format uint32, rate int) (bool, error) {
 		return false, nil // outside the reported window
 	}
 
-	if err := p.refineGeometry(&hw, rate, DefaultPeriodFrames(rate), DefaultPeriods, 0); err != nil {
+	if err := p.refineGeometry(&hw, rate, DefaultPeriodFrames(rate), DefaultPeriods, 1); err != nil {
 		if _, ok := errors.AsType[*GeometryError](err); ok || errors.Is(err, errRateRefused) {
 			return false, nil
 		}
