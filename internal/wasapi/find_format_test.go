@@ -53,8 +53,8 @@ func (e *fakeEndpoint) isFormatSupported(f *waveFormatExtensible) hresult {
 	}
 	block := e.channels * bytes
 	// The default format may differ from the request.
-	header := unsafe.Slice((*byte)(unsafe.Pointer(f)), unsafe.Sizeof(*f))
-	isDefault := len(e.blob) > 0 && slices.Equal(header[:len(e.blob)], e.blob)
+	def := rawHeader(e.blob)
+	isDefault := def != nil && *f == *def
 	deviates := int(f.nChannels) != e.channels || int(f.wBitsPerSample) != 8*bytes || f.subFormat != subtype ||
 		int(f.nBlockAlign) != block || int(f.nAvgBytesPerSec) != block*int(f.nSamplesPerSec)
 	if deviates && !isDefault {
@@ -159,7 +159,7 @@ func TestFindFormatReadsLongDefaultFormat(t *testing.T) {
 func TestFindFormatTakesInvalidArgAsRefusal(t *testing.T) {
 	want := layout{validBits: 24, mask: 0x3}
 	e := &fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{want}, rates: []int{48000},
-		failAt: 1, hr: 0x80070057}
+		failAt: 1, hr: hrInvalidArg}
 	f, err := findFormat(e, 48000, 2, SampleS32)
 	if err != nil {
 		t.Fatalf("findFormat: %v", err)
@@ -270,7 +270,7 @@ func TestFindFormatConfirmsRefusal(t *testing.T) {
 		{"no default format", nil, 1, 0, 0, badFormat, 45, 0, 0},
 		{"default format longer than the struct", tooLong, 0, 0, 0, badRate, 42, 0, 0},
 		{"unplugged before the search", def, 1, 3, 0, ErrDeviceGone, 48, 3, 20 * ms},
-		{"unplugged in the rate sweep", def, 21, 1, 0, ErrDeviceGone, 0, 1, 0},
+		{"unplugged in the rate sweep", def, 21, 1, 0, ErrDeviceGone, 45, 1, 0},
 		{"query fails once the endpoint is gone", def, 1, 0, 47, ErrDeviceGone, 47, 1, 10 * ms},
 		{"refuses its default format but stays active", def, 1, 0, 0, badFormat, 66, 21, 200 * ms},
 	}
@@ -282,7 +282,7 @@ func TestFindFormatConfirmsRefusal(t *testing.T) {
 			if !errors.Is(err, tt.want) && !reflect.DeepEqual(err, tt.want) {
 				t.Errorf("err = %v, want %v", err, tt.want)
 			}
-			if tt.queries != 0 && e.queries != tt.queries {
+			if e.queries != tt.queries {
 				t.Errorf("%d queries, want %d", e.queries, tt.queries)
 			}
 			if e.checks != tt.checks || e.slept != tt.slept {
