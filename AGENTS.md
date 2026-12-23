@@ -24,7 +24,7 @@ Non-goals: playback, mobile, parity with general-purpose audio libraries, pro-au
 
 The target is any USB Audio Class capture device, from low-cost USB sound cards and USB microphones to studio audio interfaces, plus special hardware such as ultrasonic recorders. Devices differ a lot in what they accept: some offer one rate and one format only (the AudioMoth is S16 mono at 384 kHz only; the Scarlett Solo 4th Gen captures S32_LE 4-channel only), some reject period sizes that are not aligned the way the driver wants, some enumerate with no USB serial. Code must handle the narrow devices as well as the flexible ones, and must report an unsupported combination as a typed error rather than adapting to it. The library should support every type of capture device properly: a device whose native layouts it cannot open is a gap to fix, not a limit to accept.
 
-Validated on real hardware so far: 384 kHz AudioMoth (ultrasonic), ZOOM AMS-24, Focusrite Scarlett Solo 4th Gen, and the `snd-aloop` loopback on Linux (amd64, arm64 on a Raspberry Pi 4, and 32-bit builds); Sound Blaster ZxR and Solid State Logic SSL 2 MkII on Windows.
+Validated on real hardware so far: 384 kHz AudioMoth (ultrasonic), ZOOM AMS-24, Focusrite Scarlett Solo 4th Gen, and the `snd-aloop` loopback on Linux (amd64, arm64 on a Raspberry Pi 4, and 32-bit builds); Sound Blaster ZxR, Solid State Logic SSL 2 MkII, ZOOM AMS-24 and the AudioMoth on Windows.
 
 ### API stability
 

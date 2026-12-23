@@ -73,3 +73,5 @@ Capture is event-driven: `Read` waits on the audio-ready event and an internal c
 ### Validation
 
 Tested on a Sound Blaster ZxR (48 kHz) and a Solid State Logic SSL 2 MkII (48 and 192 kHz). Captured duration matches wall-clock time with zero xruns and no gaps, including at 192 kHz. `*BadRateError` and `*BadFormatError` were confirmed on unsupported rates and channel layouts.
+
+On the USB audio drivers that come with Windows 11 it was tested on a ZOOM AMS-24 (24 valid bits in 32, 44.1 to 96 kHz) and a 384 kHz AudioMoth, and on emulated USB Audio 1.0 and 2.0 devices with 2 to 10 channels, with packed 24-bit samples, and with 18, 20, 24 and 32 valid bits in 32. The emulated devices send a frame counter, and it arrives bit for bit and in channel order. A device unplugged while `Open` runs is reported as `ErrDeviceGone`.
