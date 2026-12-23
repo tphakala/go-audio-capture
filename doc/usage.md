@@ -104,29 +104,33 @@ All are little-endian. The requested format is negotiated with the hardware exac
 - Many USB Audio Class microphones expose only `FormatS243LE`. Some PCI interfaces deliver `FormatS24LE`; its padding byte is passed through as the device wrote it.
 - WASAPI has no layout with 24 bits in the low bytes, so the Windows backend rejects `FormatS24LE` with a `*ConfigError`. Open an endpoint that takes only 24 bits in a 32-bit container as `FormatS32LE`: the 24 bits are the high ones, `Negotiated().ValidBits` is 24, and the low byte is passed through as delivered.
 
-## Supported rates (Linux)
+## Supported rates
 
 `SupportedRates` lists the rates a device accepts for a channel count and format, for example to offer the user a menu:
 
 ```go
 rs, err := capture.SupportedRates(devs[0].ID, 1, capture.FormatS16LE)
 // rs.Rates == []int{192000, 256000, 384000}       // discrete, ascending
-// rs.Min, rs.Max == 192000, 384000                // raw HW_REFINE window
+// rs.Min, rs.Max == 192000, 384000
 ```
 
-It opens the device once, non-blocking, and issues only `HW_REFINE` ioctls, one per candidate rate. It never runs `HW_PARAMS`, `PREPARE` or `START`, so it does not change the device state or disturb a stream another process holds.
+On Linux it opens the device once, non-blocking, and issues only `HW_REFINE` ioctls, one per candidate rate. It never runs `HW_PARAMS`, `PREPARE` or `START`, so it does not change the device state or disturb a stream another process holds.
 
-Some USB devices advertise a continuous rate window but commit only one rate. `SupportedRatesVerified` runs the same query and then commits each advertised rate with `HW_PARAMS` at the default period size, dropping the ones the device refuses. It costs one commit per rate, so use it for occasional discovery.
+`Min` and `Max` are the raw `HW_REFINE` window, so a rate between them can work although it is not listed. Some USB devices advertise a continuous rate window but commit only one rate. `SupportedRatesVerified` runs the same query and then commits each advertised rate with `HW_PARAMS` at the default period size, dropping the ones the device refuses. It costs one commit per rate, so use it for occasional discovery.
+
+On Windows it asks the driver with `IsFormatSupported` and initializes nothing. It therefore also answers while another process holds the endpoint, without disturbing that capture, and `SupportedRatesVerified` is the same query. `Min` and `Max` are the lowest and highest listed rate; a rate between them that is not listed was refused, or is not a standard rate. A list does not prove that `Open` succeeds: with the microphone privacy setting off the query still answers, and only `Open` returns `ErrAccessDenied`.
 
 Both return:
 
-- `ErrDeviceInUse` when another process holds the device (`ErrDeviceGone` if the busy card is no longer the unit a stable id resolved to);
-- `*BadFormatError` when the hardware cannot do the channel and format combination at any rate. `MinChannels` and `MaxChannels` carry the accepted range as bounds only: a device taking 1, 2 or 8 channels reports 1..8;
-- `ErrDeviceGone` when the device is missing or was removed during the query ([unplug during a call](errors.md#unplug-during-a-call-linux) covers a removal still in progress);
-- from `SupportedRatesVerified` only, the driver's `ENOMEM` unchanged when the buffer for a rate cannot be allocated, which can be temporary;
-- `ErrCapabilitiesUnsupported` on platforms other than Linux.
+- on Linux, `ErrDeviceInUse` when another process holds the device (`ErrDeviceGone` if the busy card is no longer the unit a stable id resolved to);
+- `*BadFormatError` when the hardware cannot do the channel and format combination at any rate. On Linux `MinChannels` and `MaxChannels` carry the accepted range as bounds only: a device taking 1, 2 or 8 channels reports 1..8;
+- `*ConfigError` for a channel count out of range, and on Windows for `FormatS24LE`;
+- `ErrDeviceGone` when the device is missing or was removed during the query, or the Windows audio service is not running (on Linux, [unplug during a call](errors.md#unplug-during-a-call-linux) covers a removal still in progress);
+- on Windows, `ErrExclusiveNotAllowed` when exclusive access is disabled for the endpoint;
+- on Linux, from `SupportedRatesVerified` only, the driver's `ENOMEM` unchanged when the buffer for a rate cannot be allocated, which can be temporary;
+- `ErrCapabilitiesUnsupported` on platforms other than Linux and Windows.
 
-In each case the caller should fall back to a static rate list.
+When the query cannot answer (every case but `*BadFormatError` and `*ConfigError`), fall back to a static rate list.
 
 ## gac-rec
 

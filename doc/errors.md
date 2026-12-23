@@ -4,18 +4,18 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()` 
 
 | Condition | Error | What to do |
 |---|---|---|
-| Rate not supported | `*BadRateError` (carries the supported range) | pick a supported rate; `SupportedRates` lists them on Linux |
+| Rate not supported | `*BadRateError` (carries the supported range) | pick a supported rate; `SupportedRates` lists them |
 | Channel count or sample format not supported | `*BadFormatError` (Linux: carries the accepted channel range) | pick another layout |
-| `FormatS24LE` requested (Windows, which has no such layout) | `*ConfigError` | use `FormatS32LE` (24 bits in 32) or `FormatS243LE` (packed) |
+| `FormatS24LE` requested (Windows, which has no such layout) | `*ConfigError` from `Open` and `SupportedRates` | use `FormatS32LE` (24 bits in 32) or `FormatS243LE` (packed) |
 | Period geometry refused (Linux) | `*GeometryError` from `Open` (wraps the driver's errno; `ENOMEM` when the buffer cannot be allocated); `SupportedRatesVerified` returns that `ENOMEM` unchanged | pass other `PeriodFrames`/`Periods`/`BufferFrames` (the count asked for is the larger of `Periods` and what `BufferFrames` needs, so lower both for a smaller buffer), or another rate or format; on `ENOMEM` a smaller buffer, or retry later; `SupportedRatesVerified` lists the rates that commit at the default geometry |
 | Non-negative period below 1 ms, fewer than 2 periods, or buffer below 20 ms requested (Linux) | none: raised before negotiation; the device may still grant less, and `Negotiated` reports the result | read `Negotiated` |
 | Negative `PeriodFrames`, `Periods` or `BufferFrames`, or one of these, `Rate` or `Channels` above 2147483647 (Linux; `Channels` also in `SupportedRates` and `SupportedRatesVerified`) | `*ConfigError` | fix the configuration |
 | `Rate` or `Channels` too large for the WASAPI format header (Windows; at most 65535 bytes per frame and 4294967295 bytes per second) | `*ConfigError` | fix the configuration |
 | `BufferFrames` larger than the device allows (Linux) | none: `Open` uses the largest period count the device takes, and `Negotiated` reports the result; `*GeometryError` when that buffer cannot be allocated | read `Negotiated` |
-| Device held by another application | `ErrDeviceInUse`, returned at once (on Linux, a busy card that is no longer the unit a stable id resolved to is `ErrDeviceGone`) | retry later with a backoff |
-| Exclusive access disabled for the endpoint (Windows) | `ErrExclusiveNotAllowed` | the user changes the endpoint setting |
-| Microphone access turned off in the privacy settings (Windows) | `ErrAccessDenied` | the user changes the setting |
-| Audio service not running (Windows) | `ErrDeviceGone` from `Open`, `Start` and `Read` | wait for the service, then reopen |
+| Device held by another application | `ErrDeviceInUse`, returned at once (on Linux, a busy card that is no longer the unit a stable id resolved to is `ErrDeviceGone`); on Windows `SupportedRates` answers all the same | retry later with a backoff |
+| Exclusive access disabled for the endpoint (Windows) | `ErrExclusiveNotAllowed` from `Open` and `SupportedRates` | the user changes the endpoint setting |
+| Microphone access turned off in the privacy settings (Windows) | `ErrAccessDenied` from `Open`; `SupportedRates` still lists the rates | the user changes the setting |
+| Audio service not running (Windows) | `ErrDeviceGone` from `Open`, `Start`, `Read` and `SupportedRates` | wait for the service, then reopen |
 | No ALSA on the host, or a container with neither sound devices nor `/proc/asound` (Linux) | none: `Devices` returns an empty list | nothing, or poll again later |
 | Capture nodes in `/dev/snd` but `/proc/asound` hidden or missing, as in a Docker container given `/dev/snd` (Linux) | the read error from `Devices`; `ErrDeviceGone` wrapping it from `Resolve`, and from `Open` with a stable id | expose `/proc/asound`, or open by `hw:card,device` ([containers](platforms.md#containers)) |
 | Configured device not attached, or the `DeviceInfo` passed to `OpenDevice` no longer names the card it was resolved to (Linux) | `ErrDeviceGone` (`*DeviceNotFoundError`, which unwraps to it, for a stable id on Linux and from `Resolve` on both platforms) | wait for it to reappear (`Resolve` again), then open |

@@ -1,11 +1,10 @@
-//go:build !linux
+//go:build !linux && !(windows && (amd64 || arm64))
 
 package capture
 
-// SupportedRates is implemented only on Linux (ALSA). On every other platform it
-// returns ErrCapabilitiesUnsupported so callers can fall back to a static rate
-// list. The Windows WASAPI backend negotiates format at Open time and has no
-// equivalent standalone rate-enumeration path yet.
+// SupportedRates is implemented on Linux and on Windows. On every other platform
+// it returns ErrCapabilitiesUnsupported so callers can fall back to a static rate
+// list.
 func SupportedRates(device string, channels int, format Format) (RateSupport, error) {
 	_ = device
 	_ = channels
@@ -13,7 +12,7 @@ func SupportedRates(device string, channels int, format Format) (RateSupport, er
 	return RateSupport{}, ErrCapabilitiesUnsupported
 }
 
-// SupportedRatesVerified is implemented only on Linux (ALSA). On every other
+// SupportedRatesVerified is implemented on Linux and on Windows. On every other
 // platform it returns ErrCapabilitiesUnsupported so callers can fall back to a
 // static rate list, matching SupportedRates.
 func SupportedRatesVerified(device string, channels int, format Format) (RateSupport, error) {

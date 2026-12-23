@@ -16,25 +16,28 @@ var ErrClosed = errors.New("capture: closed")
 
 // ErrExclusiveNotAllowed reports that the device cannot be opened for exclusive
 // capture because exclusive access is disabled for it (Windows: "Allow
-// applications to take exclusive control of this device" is unchecked).
+// applications to take exclusive control of this device" is unchecked). Open and
+// the rate queries return it.
 var ErrExclusiveNotAllowed = errors.New("capture: exclusive access disabled for this device")
 
 // ErrAccessDenied reports that Windows refuses the application access to the
 // device: the microphone privacy setting (Settings, Privacy & security,
 // Microphone, which has a separate switch for desktop apps) is off. Open returns
-// it. On Linux a device node the process may not open fails with an error that
-// wraps EACCES instead.
+// it; SupportedRates does not notice the setting and still lists the rates. On
+// Linux a device node the process may not open fails with an error that wraps
+// EACCES instead.
 var ErrAccessDenied = errors.New("capture: access to the device denied (check the microphone privacy settings in Windows)")
 
 // ErrDeviceInUse reports that the device is held exclusively by another
-// application. On Linux, a busy card that is no longer the unit a stable id
+// application. On Windows only Open returns it: the rate queries answer for a held
+// device too. On Linux, a busy card that is no longer the unit a stable id
 // resolved to is reported as ErrDeviceGone instead.
 var ErrDeviceInUse = errors.New("capture: device is in use by another application")
 
 // ErrDeviceGone reports that the device disappeared (unplugged, disabled, or
 // otherwise invalidated). Open, Start, and Read all return it when the device is
 // missing or removed. On Linux, Read also returns it at the recovery cap when
-// one PVERSION probe finds the device gone, and SupportedRates and
+// one PVERSION probe finds the device gone. SupportedRates and
 // SupportedRatesVerified return it for a query against a device that is gone or
 // was removed mid-query. Resolve returns it wrapped in a *DeviceNotFoundError
 // (which unwraps to it) when an id matches nothing present. A caller can
@@ -50,9 +53,9 @@ var ErrDeviceInUse = errors.New("capture: device is in use by another applicatio
 // fails with any errno but those of a missing element or a denied access is
 // probed the same way for up to 400 ms and otherwise keeps its error (from Set
 // this can be a *ControlValueError), and an open of the device node that fails
-// with EIO during a removal is returned at once. On Windows Open, Start and Read
-// also return it when the audio service is not running. Windows can take a few
-// seconds to report an unplug, and a parked Read returns then.
+// with EIO during a removal is returned at once. On Windows Open, Start, Read and
+// the rate queries also return it when the audio service is not running. Windows
+// can take a few seconds to report an unplug, and a parked Read returns then.
 var ErrDeviceGone = errors.New("capture: device is gone")
 
 // ErrDeviceStalled reports that the device stopped delivering audio while a check
@@ -69,10 +72,10 @@ var ErrDeviceGone = errors.New("capture: device is gone")
 var ErrDeviceStalled = errors.New("capture: device stopped delivering audio")
 
 // ErrCapabilitiesUnsupported reports that a device capability feature is not
-// implemented on this platform (currently Linux/ALSA only): capability queries
-// such as SupportedRates, and hardware controls (OpenControls and the Controls
-// methods). Callers should fall back to a static rate list, or to leaving the
-// gain alone. It is about the platform: on Linux a device that merely lacks a
+// implemented on this platform: hardware controls (OpenControls and the Controls
+// methods) exist on Linux only, and capability queries such as SupportedRates on
+// Linux and Windows. Callers should fall back to a static rate list, or to leaving
+// the gain alone. It is about the platform: on Linux a device that merely lacks a
 // control reports ErrControlNotFound instead.
 var ErrCapabilitiesUnsupported = errors.New("capture: not supported on this platform")
 

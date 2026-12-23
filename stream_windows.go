@@ -76,25 +76,33 @@ func OpenDevice(d DeviceInfo, cfg Config) (*Stream, error) {
 
 // validateStreamConfig runs the endpoint-independent checks shared by Open and
 // OpenDevice, in the same order as on Linux: rate, channels, then format. The
-// upper bounds come last because they depend on the format: a frame has to fit the
-// 16-bit nBlockAlign of the format header, and a second of audio its 32-bit
-// nAvgBytesPerSec.
+// upper bounds come last because they depend on the format: a second of audio has
+// to fit the 32-bit nAvgBytesPerSec of the format header.
 func validateStreamConfig(cfg Config) (wasapi.SampleFormat, error) {
 	if cfg.Rate <= 0 {
 		return 0, &ConfigError{Field: "rate", Reason: "must be positive"}
 	}
-	if cfg.Channels < 1 {
-		return 0, &ConfigError{Field: "channels", Reason: "must be at least 1"}
-	}
-	sf, err := waFormat(cfg.Format)
+	sf, err := validateLayout(cfg.Channels, cfg.Format)
 	if err != nil {
 		return 0, err
 	}
-	bytesPerSample := cfg.Format.BytesPerSample()
-	if err := checkMax("channels", cfg.Channels, math.MaxUint16/bytesPerSample); err != nil {
+	if err := checkMax("rate", cfg.Rate, math.MaxUint32/(cfg.Channels*cfg.Format.BytesPerSample())); err != nil {
 		return 0, err
 	}
-	if err := checkMax("rate", cfg.Rate, math.MaxUint32/(cfg.Channels*bytesPerSample)); err != nil {
+	return sf, nil
+}
+
+// validateLayout runs the checks that need no rate, which the rate queries share
+// with Open: a frame has to fit the 16-bit nBlockAlign of the format header.
+func validateLayout(channels int, format Format) (wasapi.SampleFormat, error) {
+	if channels < 1 {
+		return 0, &ConfigError{Field: "channels", Reason: "must be at least 1"}
+	}
+	sf, err := waFormat(format)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkMax("channels", channels, math.MaxUint16/format.BytesPerSample()); err != nil {
 		return 0, err
 	}
 	return sf, nil

@@ -58,11 +58,11 @@ var (
 	clockNow   = time.Now
 )
 
-// standardRates is the ladder, in ascending order, probed to classify an
-// unsupported format as a rate problem versus a channel/format problem, and to
-// bound a *BadRateError. It spans the usual PCM rates plus the ultrasonic rates
-// used for bat audio.
-var standardRates = []int{8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000, 250000, 256000, 384000}
+// standardRates is the ladder, in ascending order, that SupportedRates lists from
+// and Negotiate probes to classify an unsupported format as a rate problem versus
+// a channel/format problem, and to bound a *BadRateError. It spans the usual PCM
+// rates plus the ultrasonic rates used for bat audio.
+var standardRates = []int{8000, 11025, 16000, 22050, 32000, 44100, 48000, 64000, 88200, 96000, 176400, 192000, 250000, 256000, 352800, 384000}
 
 // Client is an exclusive-mode WASAPI capture client over one endpoint. Read is
 // single-consumer; Close may be called from another goroutine to unblock a
@@ -383,6 +383,37 @@ func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layo
 			return nil, err
 		}
 		rates = append(rates, r)
+	}
+	return rates, nil
+}
+
+// SupportedRates returns the standard rates, in ascending order, at which the
+// endpoint takes the channel count and sample format in exclusive mode. There is
+// at least one when err is nil: an endpoint that takes none gives a
+// *BadFormatError with Rate 0. The channel count must fit the 16 bits it has in
+// the format header.
+func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
+	return supportedRates(c, channels, sf)
+}
+
+// supportedRates asks for every layout findFormat would try, at each standard
+// rate. The answer is confirmed like a refusal (confirmRefusal), because an
+// endpoint unplugged during the sweep refuses the remaining rates, which would
+// shorten the list.
+func supportedRates(p formatProber, channels int, sf SampleFormat) ([]int, error) {
+	layouts := usualLayouts(channels, sf)
+	raw := p.defaultFormat()
+	def := parseDeviceFormat(raw)
+	layouts = append(layouts, extraLayouts(channels, sf, layouts, &def)...)
+	rates, err := acceptedRates(p, channels, sf, layouts)
+	if err != nil {
+		return nil, err
+	}
+	if err := confirmRefusal(p, raw, nil); err != nil {
+		return nil, err
+	}
+	if len(rates) == 0 {
+		return nil, &BadFormatError{Channels: channels, Format: sf}
 	}
 	return rates, nil
 }

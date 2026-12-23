@@ -45,9 +45,10 @@
 //     Linux-only so far: on Windows a stall ends the Read with ErrDeviceStalled.
 //
 // SupportedRates queries which sample rates a device accepts for a given
-// channel count and format, using the ALSA HW_REFINE ioctl only (no state
-// transition, so it does not disturb a device another process holds). It is
-// Linux-only and returns ErrCapabilitiesUnsupported on other platforms.
+// channel count and format, using only the ALSA HW_REFINE ioctl on Linux and
+// IsFormatSupported on Windows. Neither configures the device, so the query does
+// not disturb a capture in another process. SupportedRatesVerified also commits
+// each rate on Linux and is the same query on Windows.
 //
 // OpenControls opens a card's ALSA control device for reading and writing
 // mixer elements such as capture gain (List, Info, Get, Set, and the
