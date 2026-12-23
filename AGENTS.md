@@ -239,7 +239,7 @@ Flag these, they are real defects here:
 - A new error path that returns a raw errno, HRESULT or `fmt.Errorf` string where a sentinel or typed error from the table above applies, or an error mapped to the wrong sentinel (an unplug reported as a stall, a close reported as a device loss).
 - A control write that skips validation against `ELEM_INFO`, a caller-supplied numeric id sent to the kernel instead of the name tuple, or `alsa.IsDeviceGone` used on a control ioctl error.
 - An allocation on the steady-state `Read` path.
-- An ioctl added to the steady-state `Read` path, or a `STATUS`, `DELAY` or `HWSYNC` on a running stream outside the first read of an epoch, except the one at the end of a half window of the shortfall check, once a second.
+- An ioctl added to the steady-state `Read` path, or a `STATUS`, `DELAY` or `HWSYNC` on a running stream outside the first read of an epoch, except the one at the end of a half window of the shortfall check, once a second, and those after it until a device that was found short there has captured something more.
 - An ioctl struct or number change without a matching layout test update for both LP64 and ILP32.
 - A test that cannot fail on the behaviour it names, or a doc sentence that is false for some platform.
 
