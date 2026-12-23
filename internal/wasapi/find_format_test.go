@@ -308,6 +308,52 @@ func TestOpenFormat(t *testing.T) {
 	}
 }
 
+// An endpoint that is being unplugged can take a header and then fail Initialize
+// before its state changes.
+func TestOpenFormatConfirmsInitializeFailure(t *testing.T) {
+	const errorBusy hresult = 0x800700AA // HRESULT_FROM_WIN32(ERROR_BUSY)
+	tests := []struct {
+		name                  string
+		hr                    hresult
+		removedAt, inactiveAt int
+		want                  error // nil for the Initialize error itself
+		queries, checks       int
+	}{
+		{"unplugged, format refused", hrUnsupportedFormat, 2, 3, ErrDeviceGone, 4, 3},
+		{"unplugged, busy", errorBusy, 2, 3, ErrDeviceGone, 4, 3},
+		{"healthy", errorBusy, 0, 0, nil, 2, 0},
+		{"classified", hrDeviceInUse, 2, 1, nil, 1, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			usual := layout{validBits: 16, mask: 0x3}
+			c := &fakeOpener{
+				fakeEndpoint{t: t, channels: 2, sf: SampleS16, accepts: []layout{usual}, rates: []int{48000},
+					blob: formatBlob(2, SampleS16, usual), removedAt: tt.removedAt, inactiveAt: tt.inactiveAt},
+				fakeInitializer{defPer: 100_000, hrs: []hresult{tt.hr}},
+			}
+			_, err := openFormat(c, 48000, 2, SampleS16)
+			if tt.want != nil {
+				if !errors.Is(err, tt.want) {
+					t.Errorf("err = %v, want %v", err, tt.want)
+				}
+			} else if he, ok := errors.AsType[*hresultError](err); !ok || he.HR != tt.hr {
+				t.Errorf("err = %v, want the Initialize failure 0x%08X", err, uint32(tt.hr))
+			}
+			if c.queries != tt.queries || c.checks != tt.checks {
+				t.Errorf("%d queries and %d state checks, want %d and %d", c.queries, c.checks, tt.queries, tt.checks)
+			}
+		})
+	}
+}
+
+// A failed reactivation leaves no IAudioClient, so the endpoint cannot be asked.
+func TestIsFormatSupportedWithoutClient(t *testing.T) {
+	if hr := new(Client).isFormatSupported(new(waveFormatExtensible)); !hr.refusesFormat() {
+		t.Errorf("isFormatSupported = %s, want a refusal", hr.name())
+	}
+}
+
 // The default format is a user setting, so an endpoint that takes a usual layout
 // must open the same whatever it is set to.
 func TestDefaultFormatDoesNotDecide(t *testing.T) {

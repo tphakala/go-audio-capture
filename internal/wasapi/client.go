@@ -32,7 +32,8 @@ const (
 )
 
 // While an endpoint is being unplugged it refuses every format before its state
-// changes (measured for up to 59 ms on a USB device). confirmRefusal checks every
+// changes (measured for up to 59 ms on a USB device), and Initialize fails with
+// AUDCLNT_E_UNSUPPORTED_FORMAT or ERROR_BUSY. confirmRefusal checks every
 // settleStep until settleBound has passed.
 const (
 	settleStep  = 10 * time.Millisecond
@@ -198,13 +199,20 @@ type formatOpener interface {
 }
 
 // openFormat initializes the stream with the header findFormat picks for the
-// request, and returns that header.
+// request, and returns that header. An Initialize failure that fits no sentinel is
+// confirmed like a refusal, because an endpoint that is being unplugged can cause it.
 func openFormat(c formatOpener, rate, channels int, sf SampleFormat) (*waveFormatExtensible, error) {
 	f, err := findFormat(c, rate, channels, sf)
 	if err != nil {
 		return nil, err
 	}
-	if err := initializeStream(c, f); err != nil {
+	err = initializeStream(c, f)
+	if he, ok := errors.AsType[*hresultError](err); ok && he.Unwrap() == nil {
+		// The endpoint took this header a moment ago, so a failure that names no
+		// cause can be an unplug whose state change is still to come.
+		err = confirmRefusal(c, c.defaultFormat(), err)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return f, nil
@@ -317,9 +325,10 @@ func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveForma
 	return nil, confirmRefusal(p, raw, &BadRateError{Requested: rate, Min: rates[0], Max: rates[len(rates)-1]})
 }
 
-// confirmRefusal returns refusal, or an error that wraps ErrDeviceGone when the
-// endpoint is being unplugged. Until its state changes, such an endpoint refuses
-// every format, so refusal holds only if it takes raw, its own default format.
+// confirmRefusal returns refusal, the error of a refused format or a failed
+// Initialize, or an error that wraps ErrDeviceGone when the endpoint is being
+// unplugged. Until its state changes, such an endpoint refuses every format, so
+// refusal holds only if it takes raw, its own default format.
 // While it refuses that too, the state decides, checked every settleStep for up to
 // settleBound. Without a default format, or with one whose cbSize would make the
 // driver read past the header struct, there is nothing to ask for.
@@ -686,6 +695,11 @@ func (c *Client) Close() error {
 // ---- thin IAudioClient / IAudioCaptureClient wrappers -----------------------
 
 func (c *Client) isFormatSupported(f *waveFormatExtensible) hresult {
+	if c.client == nil {
+		// reactivate failed, so there is nothing to ask, and confirmRefusal goes by
+		// the endpoint state alone.
+		return hrUnsupportedFormat
+	}
 	var closest unsafe.Pointer
 	r, _, _ := syscall.SyscallN(methodAddr(c.client, mClientIsFormatSupported),
 		uintptr(c.client), uintptr(shareModeExclusive),
