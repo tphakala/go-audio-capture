@@ -1,6 +1,9 @@
 package capture
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // Format is a PCM sample format: signed 16-, 24-, or 32-bit little-endian
 // integer, or 32-bit IEEE-754 little-endian float. As everywhere else in this
@@ -195,32 +198,37 @@ type RateSupport struct {
 }
 
 // Config requests a capture configuration. Rate is honored exactly or Open fails
-// with *BadRateError: there is no silent resampling. PeriodFrames and Periods
-// default to a 20 ms period (Rate/50) and 4 periods when left zero on Linux; on
-// Windows (WASAPI exclusive mode) the endpoint dictates the buffer period, so
-// PeriodFrames, Periods and BufferFrames are ignored and Negotiated reports the
-// actual values. On Linux they are targets: the device may adjust the period
-// size and count to the nearest values it accepts (some drivers need the period
-// in whole multiples of a block size), Negotiated reports what it granted, and
-// Open fails with *GeometryError when nothing near them works. Before
-// negotiating, Linux raises a period below 1 ms to 1 ms, asks for at least 2
-// periods, and raises a buffer below 20 ms to 20 ms by adding periods: smaller
-// periods and buffers can capture fewer frames than real time without any
-// overrun, and with one period the buffer is full and the stream stopped every
-// time the reader wakes. The device may still grant less than the raised
-// values, and Negotiated reports what it granted.
+// with *BadRateError: there is no silent resampling.
+//
+// PeriodFrames, Periods and BufferFrames set the driver's buffer. It goes on filling
+// while the reader is held up, so it decides how long a CPU spike may last before audio
+// is lost, and how much memory the driver takes. It does not delay the audio: Read
+// returns about once a period. With Periods and BufferFrames both zero, Open asks for 2
+// s, or as much as the device takes. PeriodFrames zero is a 20 ms period (Rate/50) on
+// Linux and the endpoint's own on Windows, mostly 10 ms. A Windows driver that refuses
+// a long buffer at its own period (USB Audio 1.0) gets one of 40 ms.
+//
+// All three are targets: the device may adjust the period size and count to the
+// nearest values it accepts (some drivers need the period in whole multiples of a block
+// size), Negotiated reports what it granted, and Open fails with *GeometryError when
+// nothing near them works. Before negotiating, a period below 1 ms is raised to 1 ms,
+// and on Windows to the endpoint's minimum; at least 2 periods are asked for, and a
+// buffer below 20 ms is raised to 20 ms: smaller periods and buffers can capture fewer
+// frames than real time without any overrun, and with one period the buffer is full
+// every time the reader wakes. The device may still grant less than the raised values.
 //
 // BufferFrames asks for a buffer of at least that many frames. A driver that
 // grants a shorter period than requested shortens the buffer with it; with
 // BufferFrames set, Open uses as many periods as the granted period size needs to
-// reach it, and never asks for fewer than Periods. It is a target as well: when the
-// device allows no more, Open succeeds with the largest count it takes. The kernel
-// can still fail to allocate the buffer, which is a *GeometryError.
+// reach it, and never asks for fewer than Periods. When the device allows no more, Open
+// succeeds with the largest buffer it takes; on Windows Open asks for 2 s at most. On
+// Linux the kernel can still fail to allocate the buffer: a default one is then halved,
+// down to 4 periods, and one set here is a *GeometryError.
 //
-// On Linux a negative PeriodFrames, Periods or BufferFrames, and any numeric field
-// above 2147483647, is a *ConfigError. On Windows a Rate or Channels that does not
-// fit the WASAPI format header is a *ConfigError: at most 65535 bytes per frame and
-// 4294967295 bytes per second.
+// A negative PeriodFrames, Periods or BufferFrames, or one above 2147483647, is a
+// *ConfigError. So is a Rate or Channels above that on Linux, and on Windows one that
+// does not fit the WASAPI format header: at most 65535 bytes per frame and 4294967295
+// bytes per second.
 type Config struct {
 	// Device names the capture device. On Linux it accepts a DeviceInfo.ID in
 	// any of its stable forms ("usb:...", "hw:CARD=name,DEV=0"), which is what a
@@ -232,9 +240,9 @@ type Config struct {
 	Rate         int // requested sample rate in Hz
 	Channels     int // channel count the device captures; never up- or down-mixed
 	Format       Format
-	PeriodFrames int // frames per period; Linux: 0 => Rate/50 (20 ms), raised to at least 1 ms, negative rejected; ignored on Windows
-	Periods      int // periods per buffer; Linux: 0 => 4, at least 2, raised to reach a 20 ms buffer, negative rejected; ignored on Windows
-	BufferFrames int // smallest buffer wanted in frames; Linux: 0 => PeriodFrames x Periods, raised to at least 20 ms, negative rejected; ignored on Windows
+	PeriodFrames int // frames per period, at least 1 ms; 0 => Rate/50 (20 ms) on Linux, the endpoint's own on Windows
+	Periods      int // fewest periods in the buffer, at least 2; 0 => as many as BufferFrames or the 2 s default need (at least 4 on Linux)
+	BufferFrames int // smallest buffer wanted in frames, at least 20 ms; 0 => PeriodFrames x Periods, or 2 s when Periods is 0 too
 }
 
 // Negotiated is the configuration the hardware agreed to. Its Config can be passed
@@ -247,6 +255,49 @@ type Negotiated struct {
 	// delivered. 0 means not known: Linux always reports 0, because for USB and HDA
 	// devices the kernel gives the width of the format, not of the converter.
 	ValidBits int
+}
+
+// minPeriods is the smallest period count Open asks for.
+const minPeriods = 2
+
+// bufferFloor returns the 20 ms buffer floor in frames: ceil(rate/50).
+func bufferFloor(rate int) int { return 1 + (rate-1)/50 }
+
+// minBuffer returns the smallest buffer to ask the device for, in frames, and
+// whether that is the default. The default is 2 s, whatever the period is: the
+// driver's buffer is the only part of a capture that runs on while the reader waits
+// for a CPU or for the Go scheduler, which can take over a second on a busy
+// machine. 0 means that Periods alone sets the buffer.
+func (c *Config) minBuffer() (frames int, byDefault bool) {
+	switch {
+	case c.BufferFrames > 0:
+		return max(c.BufferFrames, bufferFloor(c.Rate)), false
+	case c.Periods > 0:
+		return 0, false
+	default:
+		return 2 * min(c.Rate, math.MaxInt32/2), true // no overflow in a 32-bit int
+	}
+}
+
+// checkGeometry rejects a negative period or buffer field, and one that does not fit
+// the 32-bit kernel fields. Zero means the default.
+func (c *Config) checkGeometry() error {
+	for _, f := range [...]struct {
+		name string
+		v    int
+	}{
+		{"periodFrames", c.PeriodFrames},
+		{"periods", c.Periods},
+		{"bufferFrames", c.BufferFrames},
+	} {
+		if f.v < 0 {
+			return &ConfigError{Field: f.name, Reason: "must not be negative"}
+		}
+		if err := checkMax(f.name, f.v, math.MaxInt32); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkMax rejects a stream parameter above limit, the largest value that fits

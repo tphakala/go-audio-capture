@@ -33,6 +33,8 @@
 //     exception is a Linux USB ID in the serial form with no PortID, which is
 //     resolved again as Open would, because nothing read after the open can
 //     tell two units with one serial apart.
+//   - Capture survives CPU spikes. The driver's buffer, 2 s by default or as much as
+//     the device takes, holds the audio while the reader waits for a CPU.
 //   - Robust failure handling for unattended capture. Overruns, system suspend
 //     and driver stalls are recovered inside Stream.Read and counted by
 //     Stream.Xruns, Stream.LostFrames estimates the audio they lost, and

@@ -164,25 +164,22 @@ func (e *StallError) Unwrap() []error { return []error{ErrDeviceStalled, e.Err} 
 // period geometries make a driver's hardware pointer itself advance slower than
 // real time, so the reader keeps up with a pointer that is already short and the
 // kernel reports nothing. Or delivery stops for longer than the tolerance plus one
-// buffer and goes on without an error. Overruns and suspends in between do not
+// period and goes on without an error. Overruns and suspends in between do not
 // restart the check: it adds up the time the device ran and leaves out the time it
 // was stopped, which includes a pause of the process (SIGSTOP, the freezer) that
 // outlasts the buffer. It leaves out a run whose end is not known as well: one that
 // ends in a read timeout, in an overrun the driver does not stamp, or in a suspend
-// that follows an overrun. A device is not reported when every run ends like that
-// or after one Read, or when every run is too short for it to fall behind by more
-// than 10 to 15% of the run (the tolerance and a share of the buffer) plus one period
-// plus the frames already waiting when the run began.
+// that follows an overrun. A device is not reported when every run ends like that,
+// or is too short for it to fall behind by more than 10% of the run plus one period.
 //
 // Rate, PeriodFrames, Periods and BufferFrames are the negotiated values. Window
 // is the run time that was judged, which can be spread over more wall-clock time:
-// at least 2 s, and 20 times the buffer, so 10.8 s for a 540 ms buffer. Expected is
-// the number of frames Window and Rate imply, and Delivered is the number of frames
-// counted for it: those Read returned, and those still unread at an overrun or a
-// suspend. Frames that already waited when a run began are among them, so it can be
-// more than the device captured in Window. The check allows for a 10% tolerance,
-// the frames that sit in the buffer, and one period for every overrun or suspend,
-// and flags a stream only when it fell short by more than that.
+// at least 2 s, and 20 periods. Expected is the number of frames Window and Rate
+// imply, and Delivered is the number of frames counted for it: those Read returned,
+// and those still unread at its end and at an overrun or a suspend. Frames that already
+// waited when the check began can be among them. The check allows for a 10% tolerance
+// and one period, plus one more for every overrun or suspend, and flags a stream only
+// when it fell short by more than that.
 //
 // It unwraps to ErrDeviceStalled, so a caller that closes and reopens on a stall
 // handles it unchanged. Reopening with a larger PeriodFrames or Periods than
@@ -297,7 +294,8 @@ func (e *BadFormatError) Error() string {
 // which keeps a period size already chosen when only the period count failed, and
 // Periods, which is then the count computed from BufferFrames when that was set
 // and needs more. Err is the driver's error (on Linux HW_PARAMS for a refused
-// commit, HW_REFINE when no nearby value could be pinned).
+// commit, HW_REFINE when no nearby value could be pinned; on Windows
+// IAudioClient::Initialize with its HRESULT, for the last geometry tried).
 //
 // When Err is ENOMEM the buffer could not be allocated: a smaller one may work, and
 // so may a retry, because other streams on the card can hold the memory.
@@ -305,9 +303,10 @@ func (e *BadFormatError) Error() string {
 // Some USB devices only reveal at the commit that they cannot deliver a rate they
 // advertised, and then fail here rather than with *BadRateError. If trying other
 // PeriodFrames, Periods and BufferFrames does not help, pick a rate from
-// SupportedRatesVerified, which lists the rates that commit at the default
-// geometry. The period count asked for is the larger of Periods and what
-// BufferFrames needs, so a smaller buffer takes lowering both.
+// SupportedRatesVerified, which lists the rates that commit at a 20 ms period and
+// 4 periods, where a default Open ends its search. The period count asked for is the
+// larger of Periods and what BufferFrames needs, so a smaller buffer takes lowering
+// both.
 type GeometryError struct {
 	Rate         int
 	PeriodFrames int

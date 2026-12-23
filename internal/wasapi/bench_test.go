@@ -5,8 +5,7 @@ package wasapi
 import (
 	"runtime"
 	"testing"
-
-	"golang.org/x/sys/windows"
+	"testing/synctest"
 )
 
 // benchClient wires a Client to a getPacketFn that re-serves one aliased,
@@ -129,26 +128,24 @@ func TestFillZeroAllocSilentOverflow(t *testing.T) {
 }
 
 // TestReadZeroAllocWait pins that a Read which finds the buffer not ready and has
-// to wait allocates nothing. It uses real events, so the real wait is measured,
-// and BUFFER_ERROR, which some drivers return on every such Read.
+// to wait allocates nothing. It uses BUFFER_ERROR, which some drivers return on every
+// such Read, and a bubble, so that the waits take no time.
 func TestReadZeroAllocWait(t *testing.T) {
-	c, buf := benchClient(480, 480)
-	next := c.getPacketFn
-	ready := true
-	c.getPacketFn = func() (capturePacket, hresult) {
-		ready = !ready
-		if !ready {
-			return capturePacket{}, hrBufferError
+	synctest.Test(t, func(t *testing.T) {
+		c, buf := benchClient(480, 480)
+		next := c.getPacketFn
+		ready := true
+		c.getPacketFn = func() (capturePacket, hresult) {
+			ready = !ready
+			if !ready {
+				return capturePacket{}, hrBufferError
+			}
+			return next()
 		}
-		return next()
-	}
-	c.events = testEvents(t)
-	if err := windows.SetEvent(c.events[eventAudio]); err != nil { // manual-reset here: every wait returns at once
-		t.Fatal(err)
-	}
-	if got := minMallocsPerWindow(t, allocWaitIters, c.Read, buf); got > allocSlack {
-		t.Errorf("Read with a wait allocated %d times in its cleanest window (ceiling %d), want ~0", got, allocSlack)
-	}
+		if got := minMallocsPerWindow(t, allocWaitIters, c.Read, buf); got > allocSlack {
+			t.Errorf("Read with a wait allocated %d times in its cleanest window (ceiling %d), want ~0", got, allocSlack)
+		}
+	})
 }
 
 // warmCarry drives the carry backing to its steady capacity so the subsequent

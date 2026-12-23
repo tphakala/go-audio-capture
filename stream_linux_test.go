@@ -83,8 +83,9 @@ func TestResolveDeviceNumeric(t *testing.T) {
 // fakePCM implements the pcm seam so Open/Read/Close are testable with no
 // hardware.
 type fakePCM struct {
-	negErr     error // when set, Negotiate returns it
-	startErr   error // when set, Start returns it
+	negErr     error        // when set, Negotiate returns it
+	negFn      func() error // when set, asked for the error of each Negotiate
+	startErr   error        // when set, Start returns it
 	readFn     func() (int, error)
 	recoverFn  func(error) error // overrides Recover when set
 	recovered  int
@@ -100,6 +101,11 @@ type fakePCM struct {
 
 func (f *fakePCM) Negotiate(rate, channels int, format uint32, periodFrames, periods, minBufferFrames int) (alsa.Negotiated, error) {
 	f.gotPeriodFrames, f.gotPeriods, f.gotMinBuffer = periodFrames, periods, minBufferFrames
+	if f.negFn != nil {
+		if err := f.negFn(); err != nil {
+			return alsa.Negotiated{}, err
+		}
+	}
 	if f.negErr != nil {
 		return alsa.Negotiated{}, f.negErr
 	}

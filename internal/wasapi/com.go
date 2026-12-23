@@ -35,7 +35,8 @@ const (
 	hrAccessDenied hresult = 0x80070005
 	// E_INVALIDARG. IsFormatSupported documents it for a bad share mode, which is
 	// constant here, so from a driver it can only be about the format.
-	hrInvalidArg hresult = 0x80070057
+	hrInvalidArg  hresult = 0x80070057
+	hrOutOfMemory hresult = 0x8007000E // E_OUTOFMEMORY
 
 	// AUDCLNT_E_* values are MAKE_HRESULT(SEVERITY_ERROR, FACILITY_AUDCLNT=0x889, n),
 	// so the low byte is the audioclient.h ordinal n.
@@ -47,6 +48,7 @@ const (
 	hrNotInitialized       hresult = 0x88890001 // AUDCLNT_E_NOT_INITIALIZED
 	hrEndpointCreateFailed hresult = 0x8889000F // AUDCLNT_E_ENDPOINT_CREATE_FAILED (n=0x0F)
 	hrServiceNotRunning    hresult = 0x88890010 // AUDCLNT_E_SERVICE_NOT_RUNNING (n=0x10)
+	hrBufferSizeError      hresult = 0x88890016 // AUDCLNT_E_BUFFER_SIZE_ERROR (n=0x16)
 	hrCPUUsageExceeded     hresult = 0x88890017 // AUDCLNT_E_CPUUSAGE_EXCEEDED (n=0x17)
 	hrBufferError          hresult = 0x88890018 // AUDCLNT_E_BUFFER_ERROR (n=0x18)
 	hrInvalidDevicePeriod  hresult = 0x88890020 // AUDCLNT_E_INVALID_DEVICE_PERIOD (n=0x20)
@@ -99,7 +101,6 @@ const (
 	mClientGetDevicePeriod   = 9
 	mClientStart             = 10
 	mClientStop              = 11
-	mClientSetEventHandle    = 13
 	mClientGetService        = 14
 
 	// IAudioCaptureClient
@@ -120,8 +121,6 @@ const (
 	deviceStateActive = 0x1
 
 	shareModeExclusive = 1
-
-	streamFlagsEventCallback = 0x00040000
 )
 
 // ---- system procs -----------------------------------------------------------

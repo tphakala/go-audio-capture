@@ -198,12 +198,14 @@ func TestHResultConstantValues(t *testing.T) {
 		{"AUDCLNT_E_NOT_INITIALIZED", hrNotInitialized, 0x88890001},
 		{"AUDCLNT_E_ENDPOINT_CREATE_FAILED", hrEndpointCreateFailed, 0x8889000F},
 		{"AUDCLNT_E_SERVICE_NOT_RUNNING", hrServiceNotRunning, 0x88890010},
+		{"AUDCLNT_E_BUFFER_SIZE_ERROR", hrBufferSizeError, 0x88890016},
 		{"AUDCLNT_E_CPUUSAGE_EXCEEDED", hrCPUUsageExceeded, 0x88890017},
 		{"AUDCLNT_E_BUFFER_ERROR", hrBufferError, 0x88890018},
 		{"AUDCLNT_E_INVALID_DEVICE_PERIOD", hrInvalidDevicePeriod, 0x88890020},
 		{"AUDCLNT_E_RESOURCES_INVALIDATED", hrResourcesInvalidated, 0x88890026},
 		{"E_ACCESSDENIED", hrAccessDenied, 0x80070005},
 		{"E_INVALIDARG", hrInvalidArg, 0x80070057},
+		{"E_OUTOFMEMORY", hrOutOfMemory, 0x8007000E},
 	}
 	for _, tt := range tests {
 		if uint32(tt.got) != tt.want {

@@ -355,7 +355,7 @@ func TestOpenFormat(t *testing.T) {
 		fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{want}, rates: []int{48000}},
 		fakeInitializer{defPer: 100_000, hrs: []hresult{sOK}},
 	}
-	f, err := openFormat(c, 48000, 2, SampleS32)
+	f, _, err := openFormat(c, 48000, 2, SampleS32, Geometry{Periods: 2, BufferFrames: 96000})
 	if err != nil {
 		t.Fatalf("openFormat: %v", err)
 	}
@@ -390,7 +390,7 @@ func TestOpenFormatConfirmsInitializeFailure(t *testing.T) {
 					removedAt: tt.removedAt, inactiveAt: tt.inactiveAt, refusesFor: tt.refusesFor},
 				fakeInitializer{defPer: 100_000, hrs: []hresult{tt.hr}},
 			}
-			_, err := openFormat(c, 48000, 2, SampleS16)
+			_, _, err := openFormat(c, 48000, 2, SampleS16, Geometry{Periods: 2, BufferFrames: 96000})
 			if tt.want != nil {
 				if !errors.Is(err, tt.want) {
 					t.Errorf("err = %v, want %v", err, tt.want)
@@ -516,21 +516,21 @@ func TestSupportedRates(t *testing.T) {
 
 // A closed Client has released the COM objects that a query and Negotiate need.
 func TestSupportedRatesAfterClose(t *testing.T) {
-	c := new(Client)
+	c := &Client{closing: make(chan struct{})}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if rates, err := c.SupportedRates(2, SampleS16); rates != nil || !errors.Is(err, ErrClosed) {
 		t.Errorf("SupportedRates = %v, %v, want ErrClosed", rates, err)
 	}
-	if _, err := c.Negotiate(48000, 2, SampleS16); !errors.Is(err, ErrClosed) {
+	if _, err := c.Negotiate(48000, 2, SampleS16, Geometry{}); !errors.Is(err, ErrClosed) {
 		t.Errorf("Negotiate = %v, want ErrClosed", err)
 	}
 }
 
 // queryRates and negotiate are the calls that search for a format.
 func queryRates(c *Client) error { _, err := c.SupportedRates(2, SampleS16); return err }
-func negotiate(c *Client) error  { _, err := c.Negotiate(48000, 2, SampleS16); return err }
+func negotiate(c *Client) error  { _, err := c.Negotiate(48000, 2, SampleS16, Geometry{}); return err }
 
 // parkSearch starts call on the default endpoint and holds it where it asks for the
 // endpoint state, until resume is called. The call reads the default format first, which

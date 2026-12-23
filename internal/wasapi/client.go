@@ -13,8 +13,6 @@ import (
 	"time"
 	"unsafe"
 
-	"golang.org/x/sys/windows"
-
 	"github.com/tphakala/go-audio-capture/internal/samplerate"
 )
 
@@ -25,9 +23,9 @@ import (
 var ErrClosed = errors.New("wasapi: stream closed")
 
 const (
-	// waitStep is the longest single wait for the audio event. It exceeds the
-	// longest period initializeStream asks for (maxPeriod).
-	waitStep = time.Second
+	// silenceStep is how long a Read goes without a frame before it also asks for the
+	// endpoint state, and the most that one wait counts towards stallBound.
+	silenceStep = time.Second
 	// stallBound is how long one Read may go without a frame. Windows can take
 	// over 2 s to report an unplug (measured on a USB device: the endpoint stays
 	// active and GetBuffer empty meanwhile), so a much shorter bound would report
@@ -44,22 +42,21 @@ const (
 	settleBound = 200 * time.Millisecond
 )
 
-// Stream periods in the 100 ns units of REFERENCE_TIME.
+// Limits of the period and the buffer in the 100 ns units of REFERENCE_TIME.
 const (
-	fallbackPeriod = 10 * 10_000  // 10 ms, when the endpoint reports no period
-	maxPeriod      = 500 * 10_000 // 500 ms, where the search for a longer period ends
+	hnsPerSecond   = 10_000_000
+	shortestPeriod = hnsPerSecond / 1000 // 1 ms, as on Linux
+	fallbackPeriod = 10 * shortestPeriod // when the endpoint reports no period
+	longerPeriod   = 40 * shortestPeriod // what a refused buffer may raise a period to that the caller left open
+	longestBuffer  = 2 * hnsPerSecond    // the documented maximum of a timer-driven stream
+	longestPeriod  = longestBuffer / 2   // a buffer has at least 2 periods
+	mostPeriods    = 63                  // usbaudio.sys refuses a buffer of 64 periods
 )
 
-// Indices into Client.events, and what waitEvents returns for them.
+// Bounds of the wait between two GetBuffer calls (pollWait).
 const (
-	eventAudio = 0 // auto-reset: signaled when a buffer is ready
-	eventClose = 1 // manual-reset: signaled by Close
-)
-
-// Test seams: the wait on the two events, and the clock of the no-frames bound.
-var (
-	waitEvents = windows.WaitForMultipleObjects
-	clockNow   = time.Now
+	minPoll = time.Millisecond
+	maxPoll = 250 * time.Millisecond
 )
 
 // Client is an exclusive-mode WASAPI capture client over one endpoint. Read is
@@ -70,11 +67,12 @@ type Client struct {
 	client  unsafe.Pointer // IAudioClient
 	capture unsafe.Pointer // IAudioCaptureClient (nil until Negotiate)
 
-	// events is an array here rather than a slice built per wait: passed through
-	// the waitEvents variable, that slice would be a heap allocation.
-	events [2]windows.Handle
+	closing chan struct{} // closed by Close, which wakes a waiting Read
+	timer   *time.Timer   // reused by Read, so that a wait does not allocate
 
-	neg Negotiated
+	neg        Negotiated
+	period     time.Duration // the granted period
+	lastPacket time.Time     // when GetBuffer last returned one, or Start
 	// carryBuf retains whole-frame overflow from a packet larger than the caller's
 	// buffer; the still-unread bytes are carryBuf[carryOff:]. It is reset with
 	// carryBuf[:0] (not resliced past carryOff) so a fresh overflow appends into
@@ -87,12 +85,7 @@ type Client struct {
 	nextPos uint64  // monotonic high-water mark of delivered device frames, for overlap/gap detection
 	havePos bool    // whether nextPos has been seeded by the first packet
 	posLive bool    // whether devicePosition has demonstrated a forward advance (arms overlap-skip)
-	unheard bool    // whether nextPos was seeded by a packet that fill did not deliver
 	lastHR  hresult // what the last GetBuffer returned, for stallError
-
-	// timedOut is whether the last wait of the current Read ended without an event,
-	// so that fill does not take what GetBuffer returns next for announced audio.
-	timedOut bool
 
 	// getPacketFn/releaseFn are the IAudioCaptureClient seam fill() drives, and
 	// stateFn is IMMDevice::GetState; production wires the real calls, tests
@@ -101,9 +94,9 @@ type Client struct {
 	releaseFn   func(frames uint32)
 	stateFn     func() (uint32, error)
 
-	mu       sync.Mutex // serializes buffer access against Close teardown
-	closed   atomic.Bool
-	readerWG sync.WaitGroup // tracks an in-flight Read or SupportedRates, so Close waits before it closes the event handles and releases the COM objects
+	mu      sync.Mutex // serializes buffer access against Close teardown
+	closed  atomic.Bool
+	queries sync.WaitGroup // SupportedRates calls in flight, so Close waits before it releases the COM objects
 
 	diag captureDiag // device-position evidence, dumped by Close under GAC_WASAPI_DIAG (updated under mu)
 }
@@ -136,7 +129,7 @@ func Open(id string) (*Client, error) {
 		release(dev)
 		return nil, err
 	}
-	c := &Client{device: dev, client: client}
+	c := &Client{device: dev, client: client, closing: make(chan struct{})}
 	c.getPacketFn = c.getPacket
 	c.releaseFn = c.releaseBuffer
 	c.stateFn = c.deviceState
@@ -148,8 +141,10 @@ func Open(id string) (*Client, error) {
 // rate, *BadFormatError for an unsupported channel/format combo, or a sentinel-
 // wrapped HRESULT for exclusive-disallowed / access-denied / device-in-use /
 // device-gone). findFormat picks the valid bits, channel mask and header form, and
-// ValidBits reports the width. On success the endpoint is initialized event-driven
-// and prepared; call Start. On error the Client may hold partially initialized
+// ValidBits reports the width. g is a target: initializeStream moves it to what the
+// endpoint takes, and Negotiated reports the result. A *GeometryError means that it
+// takes nothing near g. On success the endpoint is initialized timer-driven and
+// prepared; call Start. On error the Client may hold partially initialized
 // state or have lost its IAudioClient, so the caller must still call Close
 // (idempotent), and may call nothing else. The sole caller (the public Stream)
 // does this.
@@ -157,30 +152,15 @@ func Open(id string) (*Client, error) {
 // Call it once, before another goroutine uses the Client: it holds c.mu to the end,
 // so a Read, Start or Close would wait for the whole search, and it can replace the
 // IAudioClient that a SupportedRates in progress uses.
-func (c *Client) Negotiate(rate, channels int, sf SampleFormat) (Negotiated, error) {
+func (c *Client) Negotiate(rate, channels int, sf SampleFormat, g Geometry) (Negotiated, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed.Load() {
 		return Negotiated{}, ErrClosed
 	}
-	format, err := openFormat(c, rate, channels, sf)
+	format, period, err := openFormat(c, rate, channels, sf, g)
 	if err != nil {
 		return Negotiated{}, err
-	}
-
-	evt, err := windows.CreateEvent(nil, 0, 0, nil) // auto-reset
-	if err != nil {
-		return Negotiated{}, err
-	}
-	closeEvt, err := windows.CreateEvent(nil, 1, 0, nil) // manual-reset
-	if err != nil {
-		_ = windows.CloseHandle(evt)
-		return Negotiated{}, err
-	}
-	c.events = [2]windows.Handle{eventAudio: evt, eventClose: closeEvt}
-
-	if hr := c.setEventHandle(evt); hr.failed() {
-		return Negotiated{}, &hresultError{Op: "SetEventHandle", HR: hr}
 	}
 	capClient, hr := c.getCaptureClient()
 	if hr.failed() {
@@ -192,10 +172,13 @@ func (c *Client) Negotiate(rate, channels int, sf SampleFormat) (Negotiated, err
 	if err != nil {
 		return Negotiated{}, err
 	}
-	bufFrames := int(frames)
+	// No call reports the period. A packet holds the period rounded to frames on
+	// every driver measured.
+	periodFrames := framesIn(period, rate)
+	c.period = time.Duration(period) * 100
 	c.neg = Negotiated{
 		Rate: rate, Channels: channels, Bits: sf.Bits(), ValidBits: int(format.wValidBitsPerSample),
-		PeriodFrames: bufFrames, Periods: 1, BufferFrames: bufFrames,
+		PeriodFrames: periodFrames, Periods: max(int(frames)/periodFrames, 1), BufferFrames: int(frames),
 	}
 	return c.neg, nil
 }
@@ -207,14 +190,15 @@ type formatOpener interface {
 }
 
 // openFormat initializes the stream with the header findFormat picks for the
-// request, and returns that header. An Initialize failure that fits no sentinel is
-// confirmed like a refusal, because an endpoint that is being unplugged can cause it.
-func openFormat(c formatOpener, rate, channels int, sf SampleFormat) (*waveFormatExtensible, error) {
-	f, err := findFormat(c, rate, channels, sf)
+// request, and returns that header and the period initializeStream settled on. An
+// Initialize failure that fits no sentinel is confirmed like a refusal, because an
+// endpoint that is being unplugged can cause it.
+func openFormat(c formatOpener, rate, channels int, sf SampleFormat, g Geometry) (f *waveFormatExtensible, period int64, err error) {
+	f, err = findFormat(c, rate, channels, sf)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	err = initializeStream(c, f)
+	period, err = initializeStream(c, f, g)
 	if he, ok := errors.AsType[*hresultError](err); ok && he.Unwrap() == nil {
 		// The endpoint took this header a moment ago, so a failure that names no
 		// cause can be an unplug whose state change is still to come.
@@ -223,64 +207,107 @@ func openFormat(c formatOpener, rate, channels int, sf SampleFormat) (*waveForma
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return f, nil
+	return f, period, nil
 }
 
 // streamInitializer is the part of Client that initializeStream drives, so its
 // retries can be tested without an endpoint.
 type streamInitializer interface {
 	devicePeriods() (defPer, minPer int64, err error)
-	initialize(f *waveFormatExtensible, dur int64) hresult
+	initialize(f *waveFormatExtensible, buffer, period int64) hresult
 	bufferFrames() (uint32, error)
 	reactivate() error
 }
 
-// initializeStream initializes c for f at the endpoint's DEFAULT device period,
-// or its minimum if that is longer. The minimum alone (e.g. 3 ms) is too tight
-// for the single-GetBuffer-per-event capture loop at high sample rates: the loop
-// cannot service each buffer before the next arrives, so the device overruns and
-// drops frames (seen as ~60% loss at 192 kHz). The default (~10 ms) trades a few
-// ms of latency for gap-free capture.
+// Geometry is the period and buffer to ask the endpoint for. PeriodFrames 0 leaves the
+// period to the endpoint. The buffer is to hold BufferFrames and Periods periods,
+// whichever is longer, up to longestBuffer.
+type Geometry struct{ PeriodFrames, Periods, BufferFrames int }
+
+// hnsIn returns how long frames take at rate in 100 ns units, rounded.
+func hnsIn(frames, rate int) int64 {
+	return (int64(frames)*hnsPerSecond + int64(rate)/2) / int64(rate)
+}
+
+// framesIn returns the frames at rate in hns, rounded, and at least 1.
+func framesIn(hns int64, rate int) int {
+	return max(int((hns*int64(rate)+hnsPerSecond/2)/hnsPerSecond), 1)
+}
+
+// initializeStream initializes c for f with the geometry nearest g that the endpoint
+// takes, and returns its period. A refused geometry is changed step by step, always
+// towards a shorter buffer or a longer period, so the search ends:
 //
-// A period below what the endpoint takes at this format is refused with
-// AUDCLNT_E_INVALID_DEVICE_PERIOD and doubled, up to maxPeriod; one that is not
-// aligned is replaced once by the aligned size the failed client reports. Every
-// retry needs a fresh IAudioClient, because one that failed Initialize cannot be
-// initialized again.
-func initializeStream(c streamInitializer, f *waveFormatExtensible) error {
+//   - A period the endpoint does not take at this format is doubled.
+//   - A buffer size error means too many periods or too long a buffer. If the caller
+//     left the period open it is raised to longerPeriod first. Then the buffer goes
+//     down to mostPeriods periods, and is halved until 2 are left.
+//   - Without the memory for the buffer it is shortened the same way.
+//   - A size that is not aligned is replaced by the aligned one the failed client
+//     reports. The documentation ties this to event-driven streams.
+//
+// Every retry needs a fresh IAudioClient, because one that failed Initialize cannot be
+// initialized again. The last refusal is a *GeometryError.
+func initializeStream(c streamInitializer, f *waveFormatExtensible, g Geometry) (period int64, err error) {
 	defPer, minPer, err := c.devicePeriods()
 	if err != nil {
+		return 0, err
+	}
+	rate := int(f.nSamplesPerSec)
+	period, openTo := max(defPer, minPer), int64(longerPeriod)
+	if period <= 0 {
+		period = fallbackPeriod
+	}
+	if g.PeriodFrames > 0 {
+		period = min(max(hnsIn(g.PeriodFrames, rate), minPer, shortestPeriod), longestPeriod)
+		openTo = 0
+	}
+	fit := func() int64 { // whole periods, so that a driver has nothing to round down
+		periods := max(int64(g.Periods), (hnsIn(g.BufferFrames, rate)+period-1)/period)
+		return min(periods*period, longestBuffer)
+	}
+	buffer, aligned := fit(), false
+	for {
+		hr := c.initialize(f, buffer, period)
+		switch {
+		case !hr.failed():
+			return period, nil
+		case hr == hrInvalidDevicePeriod && period < longestPeriod:
+			period = min(2*period, longestPeriod)
+			buffer = fit()
+		case hr == hrBufferSizeError && period < openTo:
+			period = openTo
+			buffer = fit()
+		case (hr == hrBufferSizeError || hr == hrOutOfMemory) && buffer > mostPeriods*period:
+			buffer = mostPeriods * period
+		case (hr == hrBufferSizeError || hr == hrOutOfMemory) && buffer > 2*period:
+			buffer = max(buffer/2, 2*period)
+		case hr == hrBufferSizeNotAligned && !aligned:
+			frames, err := c.bufferFrames()
+			if err != nil {
+				return 0, err
+			}
+			buffer, aligned = hnsIn(int(frames), rate), true
+		default:
+			return 0, initializeError(hr, rate, buffer, period)
+		}
+		if err := c.reactivate(); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// initializeError is the error for the last HRESULT of initializeStream.
+func initializeError(hr hresult, rate int, buffer, period int64) error {
+	err := &hresultError{Op: "IAudioClient::Initialize", HR: hr}
+	switch hr {
+	case hrInvalidDevicePeriod, hrBufferSizeError, hrBufferSizeNotAligned, hrOutOfMemory:
+		return &GeometryError{Rate: rate, PeriodFrames: framesIn(period, rate), Periods: int(buffer / period), Err: err}
+	default:
 		return err
 	}
-	dur := max(defPer, minPer)
-	if dur <= 0 {
-		dur = fallbackPeriod // doubling zero would never end
-	}
-	hr := c.initialize(f, dur)
-	for hr == hrInvalidDevicePeriod && dur < maxPeriod {
-		dur = min(2*dur, maxPeriod)
-		if err := c.reactivate(); err != nil {
-			return err
-		}
-		hr = c.initialize(f, dur)
-	}
-	if hr == hrBufferSizeNotAligned {
-		aligned, err := c.bufferFrames()
-		if err != nil {
-			return err
-		}
-		dur = int64(10000.0*1000.0/float64(f.nSamplesPerSec)*float64(aligned) + 0.5)
-		if err := c.reactivate(); err != nil {
-			return err
-		}
-		hr = c.initialize(f, dur)
-	}
-	if hr.failed() {
-		return &hresultError{Op: "IAudioClient::Initialize", HR: hr}
-	}
-	return nil
 }
 
 // formatProber is the part of Client that the format search drives, so it can be
@@ -448,9 +475,9 @@ func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
 		c.mu.Unlock()
 		return nil, ErrClosed
 	}
-	c.readerWG.Add(1) // under c.mu, as in Read
+	c.queries.Add(1) // under c.mu, so that it happens before the Wait in Close
 	c.mu.Unlock()
-	defer c.readerWG.Done()
+	defer c.queries.Done()
 	rates, err := supportedRates(c, channels, sf)
 	if c.closed.Load() {
 		return nil, ErrClosed
@@ -487,6 +514,7 @@ func (c *Client) Start() error {
 	if h := hresult(uint32(r)); h.failed() {
 		return &hresultError{Op: "IAudioClient::Start", HR: h}
 	}
+	c.lastPacket = time.Now()
 	return nil
 }
 
@@ -502,23 +530,9 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 	if frameBytes == 0 || len(buf) < frameBytes {
 		return 0, false, nil
 	}
-	// Register as the active reader under c.mu so Close waits for this Read to
-	// exit before it closes the event handles passed to WaitForMultipleObjects.
-	// Setting c.closed under c.mu in Close makes every Add happen-before Close's
-	// Wait, so there is no Add-after-Wait race.
-	c.mu.Lock()
-	if c.closed.Load() {
-		c.mu.Unlock()
-		return 0, false, ErrClosed
-	}
-	c.readerWG.Add(1)
-	c.mu.Unlock()
-	defer c.readerWG.Done()
-
 	// Read returns with the first frame, so the time without one starts here.
 	var idle time.Duration
-	last := clockNow()
-	c.timedOut = false
+	last := time.Now()
 	for {
 		c.mu.Lock()
 		if c.closed.Load() {
@@ -526,9 +540,10 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 			return 0, false, ErrClosed
 		}
 		n, disc, err := c.fill(buf)
-		if n == 0 && err == nil && (c.timedOut || idle >= stallBound) {
+		if n == 0 && err == nil && idle >= silenceStep {
 			err = c.checkActive()
 		}
+		wait := pollWait(c.period, last.Sub(c.lastPacket))
 		c.mu.Unlock()
 		switch {
 		case err != nil:
@@ -539,28 +554,38 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 			return 0, false, c.stallError()
 		}
 
-		// Nothing available yet: wait for the next buffer or for Close.
-		w, err := waitEvents(c.events[:], false, uint32(waitStep.Milliseconds()))
-		if c.closed.Load() {
+		if c.timer == nil {
+			c.timer = time.NewTimer(wait)
+		} else {
+			c.timer.Reset(wait)
+		}
+		select {
+		case <-c.timer.C:
+		case <-c.closing:
 			return 0, false, ErrClosed
 		}
-		if err != nil {
-			return 0, false, err
-		}
-		c.timedOut = w == uint32(windows.WAIT_TIMEOUT)
-		// A round that took longer than one wait was a system suspend or a paused
-		// process, not a silent device, so it counts as one wait.
-		now := clockNow()
-		idle += min(now.Sub(last), waitStep)
+		// A round that took longer than silenceStep was a system suspend or a paused
+		// process, not a silent device, so it counts as one step.
+		now := time.Now()
+		idle += min(now.Sub(last), silenceStep)
 		last = now
 	}
+}
+
+// pollWait returns how long to wait before the next GetBuffer when the last packet
+// came since ago: until an eighth of a period before the next one is due, then in
+// short steps, which grow while nothing comes. A late poll loses nothing, because the
+// driver's buffer goes on filling. maxPoll bounds the wait after a suspend or a long
+// time between two Reads, which since includes.
+func pollWait(period, since time.Duration) time.Duration {
+	return min(max(period*7/8-since, since/8, minPoll), maxPoll)
 }
 
 // checkActive returns an error that wraps ErrDeviceGone when the endpoint is no
 // longer active. On a running stream call it only once GetBuffer has yielded no
 // frames: a stream on an endpoint the user disabled can go on delivering. Any other
 // failure of GetState says nothing either way, so the caller's bound decides. The
-// caller holds c.mu or is counted in readerWG, so that Close does not release the
+// caller holds c.mu or is counted in queries, so that Close does not release the
 // endpoint meanwhile.
 func (c *Client) checkActive() error {
 	state, err := c.stateFn()
@@ -586,15 +611,14 @@ func (c *Client) stallError() error {
 // fill serves any carry-over, then reads exactly ONE GetBuffer packet into buf.
 // It does not block and the caller holds c.mu.
 //
-// Exclusive event-driven capture presents at most one buffer per audio-ready
-// event, so fill reads a single packet rather than looping until
-// AUDCLNT_S_BUFFER_EMPTY: that shared-mode drain idiom makes some drivers
-// (notably Creative's) re-present an already-delivered buffer, which the loop
-// then delivered twice (a backward devicePosition jump). fill instead uses the
-// packet's devicePosition as ground truth: a packet behind the expected position
-// is an overlap whose already-delivered prefix is skipped, and a packet ahead is
-// a gap (the device dropped frames on an overrun) reported as a discontinuity.
-// This keeps delivered frames equal to the device's own advance on every driver.
+// A packet holds one period, or on usbaudio.sys, and after an overflow on other
+// drivers too, everything the driver has, up to the whole buffer. fill uses the
+// packet's devicePosition as ground truth, because some drivers (notably Creative's,
+// seen in event-driven mode) hand out a buffer again that was already delivered: a
+// packet behind the expected position is an overlap whose already-delivered prefix
+// is skipped, and a packet ahead is a gap (the device dropped frames on an overrun)
+// reported as a discontinuity. This keeps delivered frames equal to the device's own
+// advance on every driver.
 func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 	frameBytes := c.neg.blockAlign()
 	whole := (len(buf) / frameBytes) * frameBytes
@@ -628,6 +652,7 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 		c.releaseFn(0)
 		return n / frameBytes, false, nil
 	}
+	c.lastPacket = time.Now()
 	c.diag.record(pkt.devPos, pkt.frames, pkt.flags)
 
 	end := pkt.devPos + uint64(pkt.frames)
@@ -636,8 +661,8 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 	// evaluated BEFORE the skip so a packet that both advances and overlaps still
 	// gets its overlapping prefix skipped. Some drivers report a constant position
 	// (e.g. always 0): they never advance, posLive never arms, and every packet is
-	// delivered unless the wait before it timed out, rather than being dropped as
-	// a false overlap (which would silence the stream).
+	// delivered rather than being dropped as a false overlap (which would silence
+	// the stream).
 	if c.havePos && end > c.nextPos {
 		c.posLive = true
 	}
@@ -646,20 +671,9 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 	// first packet after Start.
 	disc, skip := false, uint32(0)
 	switch {
-	case c.timedOut && !c.posLive:
-		// Some drivers hand out the buffer again without an event. On an HDA
-		// endpoint with a stream that was never started, GetBuffer calls alternate
-		// between BUFFER_EMPTY and a full buffer of silence with an unmoved
-		// position, however long the caller waits (measured). Delivered, it would
-		// be made-up audio and would keep Read from ever reaching stallBound. Only
-		// an advance of the position tells it from audio, so a first packet found
-		// this way is not delivered either: it seeds nextPos, and a device that
-		// runs is past it with the next one.
-		skip = pkt.frames
-		c.unheard = c.unheard || !c.havePos
 	case !c.havePos: // first packet: nothing to compare it with
 	case !c.posLive:
-		disc = pkt.flags&bufferFlagsDataDiscontinuity != 0 && !c.unheard
+		disc = pkt.flags&bufferFlagsDataDiscontinuity != 0
 	case pkt.devPos < c.nextPos: // overlap: skip frames already delivered
 		if over := c.nextPos - pkt.devPos; over >= uint64(pkt.frames) {
 			skip = pkt.frames // whole packet already delivered
@@ -668,9 +682,6 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 		}
 	case pkt.devPos > c.nextPos: // gap: device dropped frames (overrun)
 		disc = true
-	}
-	if c.unheard && c.posLive {
-		disc = true // the device has moved past the packet not delivered, so that was audio
 	}
 	// nextPos is a monotonic high-water mark; never let a re-presented earlier
 	// packet rewind it, which would re-admit already-delivered frames as a fresh
@@ -705,7 +716,6 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 			}
 		}
 		n += copied
-		c.unheard = false
 	}
 	c.releaseFn(pkt.frames)
 	return n / frameBytes, disc, nil
@@ -740,27 +750,19 @@ func (c *Client) getPacket() (capturePacket, hresult) {
 // Negotiated returns the accepted configuration.
 func (c *Client) Negotiated() Negotiated { return c.neg }
 
-// Close stops and releases the stream. It is idempotent and unblocks a Read
-// parked in WaitForMultipleObjects by signaling the close event, then tears down
-// the COM objects under c.mu so it cannot race a concurrent fill.
+// Close stops and releases the stream. It is idempotent, wakes a waiting Read at once,
+// and waits for a SupportedRates in progress. It does not wait for that Read to return,
+// which makes no COM call after c.closed is set.
 func (c *Client) Close() error {
-	// Set closed under c.mu and wake a parked Read. Doing the Swap under the lock
-	// orders it against Read's mu-guarded readerWG.Add, so Wait below cannot race
-	// an Add.
 	c.mu.Lock()
 	if c.closed.Swap(true) {
 		c.mu.Unlock()
 		return nil
 	}
-	if h := c.events[eventClose]; h != 0 {
-		_ = windows.SetEvent(h) // wake a parked Read
-	}
+	close(c.closing)
 	c.mu.Unlock()
 
-	// Wait for an in-flight Read to observe closed and return before we destroy
-	// the event handles it may still be waiting on (closing a handle another
-	// thread waits on is Win32 UB, and the integer could be recycled).
-	c.readerWG.Wait()
+	c.queries.Wait()
 
 	c.mu.Lock()
 	if c.client != nil {
@@ -772,11 +774,6 @@ func (c *Client) Close() error {
 	c.capture, c.client, c.device = nil, nil, nil
 	c.mu.Unlock()
 
-	for _, h := range c.events {
-		if h != 0 {
-			_ = windows.CloseHandle(h)
-		}
-	}
 	c.diag.dump(c.neg.Rate)
 	return nil
 }
@@ -826,10 +823,12 @@ func (c *Client) settleSleep(d time.Duration) { time.Sleep(d) }
 // defaultFormat returns the raw header of the endpoint's default format, or nil.
 func (c *Client) defaultFormat() []byte { return deviceFormat(c.device) }
 
-func (c *Client) initialize(f *waveFormatExtensible, dur int64) hresult {
+// initialize makes the stream timer-driven (no stream flags): only then can the buffer
+// be longer than the period. An event-driven one has two buffers of one period.
+func (c *Client) initialize(f *waveFormatExtensible, buffer, period int64) hresult {
 	r, _, _ := syscall.SyscallN(methodAddr(c.client, mClientInitialize),
-		uintptr(c.client), uintptr(shareModeExclusive), uintptr(streamFlagsEventCallback),
-		uintptr(uint64(dur)), uintptr(uint64(dur)), uintptr(unsafe.Pointer(f)), 0)
+		uintptr(c.client), uintptr(shareModeExclusive), 0,
+		uintptr(uint64(buffer)), uintptr(uint64(period)), uintptr(unsafe.Pointer(f)), 0)
 	return hresult(uint32(r))
 }
 
@@ -841,12 +840,6 @@ func (c *Client) bufferFrames() (uint32, error) {
 		return 0, &hresultError{Op: "IAudioClient::GetBufferSize", HR: h}
 	}
 	return frames, nil
-}
-
-func (c *Client) setEventHandle(evt windows.Handle) hresult {
-	r, _, _ := syscall.SyscallN(methodAddr(c.client, mClientSetEventHandle),
-		uintptr(c.client), uintptr(evt))
-	return hresult(uint32(r))
 }
 
 func (c *Client) getCaptureClient() (unsafe.Pointer, hresult) {

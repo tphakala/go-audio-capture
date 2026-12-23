@@ -21,6 +21,7 @@ var errUnclassifiedProbe = errors.New("wasapi: unclassified probe error")
 // with no audio hardware, mirroring fakePCM on the Linux side.
 type fakeDevice struct {
 	neg      wasapi.Negotiated
+	asked    wasapi.Geometry // what Negotiate was asked for
 	negErr   error
 	readFn   func() (int, bool, error)
 	block    chan struct{} // closed by Close to unblock a parked Read
@@ -29,13 +30,14 @@ type fakeDevice struct {
 	startErr error // when set, Start returns it
 }
 
-func (f *fakeDevice) Negotiate(rate, channels int, sf wasapi.SampleFormat) (wasapi.Negotiated, error) {
+func (f *fakeDevice) Negotiate(rate, channels int, sf wasapi.SampleFormat, g wasapi.Geometry) (wasapi.Negotiated, error) {
+	f.asked = g
 	if f.negErr != nil {
 		return wasapi.Negotiated{}, f.negErr
 	}
 	n := f.neg
 	if n.Rate == 0 {
-		n = wasapi.Negotiated{Rate: rate, Channels: channels, Bits: sf.Bits(), PeriodFrames: 480, Periods: 1, BufferFrames: 480}
+		n = wasapi.Negotiated{Rate: rate, Channels: channels, Bits: sf.Bits(), PeriodFrames: 480, Periods: 200, BufferFrames: 96256}
 	}
 	return n, nil
 }
@@ -58,7 +60,7 @@ func swapOpenEndpoint(d wasapiDevice) func() {
 
 func TestOpenReportsNegotiated(t *testing.T) {
 	defer swapOpenEndpoint(&fakeDevice{neg: wasapi.Negotiated{
-		Rate: 48000, Channels: 2, Bits: 32, ValidBits: 24, PeriodFrames: 480, Periods: 1, BufferFrames: 480,
+		Rate: 48000, Channels: 2, Bits: 32, ValidBits: 24, PeriodFrames: 480, Periods: 200, BufferFrames: 96256,
 	}})()
 	s, err := Open(Config{Device: "default", Rate: 48000, Channels: 2, Format: FormatS32LE})
 	if err != nil {
@@ -70,8 +72,8 @@ func TestOpenReportsNegotiated(t *testing.T) {
 		}
 	}()
 	got := s.Negotiated()
-	if got.Rate != 48000 || got.Channels != 2 || got.PeriodFrames != 480 || got.Periods != 1 || got.BufferFrames != 480 {
-		t.Errorf("Negotiated = %+v, want rate 48000, ch 2, period 480, periods 1, buffer 480", got)
+	if got.Rate != 48000 || got.Channels != 2 || got.PeriodFrames != 480 || got.Periods != 200 || got.BufferFrames != 96256 {
+		t.Errorf("Negotiated = %+v, want rate 48000, ch 2, period 480, periods 200, buffer 96256", got)
 	}
 	if got.Format != FormatS32LE || got.ValidBits != 24 {
 		t.Errorf("Negotiated = %v with %d valid bits, want s32 with 24", got.Format, got.ValidBits)
@@ -280,6 +282,14 @@ func TestOpenTranslatesNegotiateErrors(t *testing.T) {
 			},
 		},
 		{
+			"geometry refused",
+			&wasapi.GeometryError{Rate: 48000, PeriodFrames: 480, Periods: 2, Err: errUnclassifiedProbe},
+			func(e error) bool {
+				g, ok := errors.AsType[*GeometryError](e)
+				return ok && *g == GeometryError{Rate: 48000, PeriodFrames: 480, Periods: 2, Err: errUnclassifiedProbe}
+			},
+		},
+		{
 			"exclusive not allowed",
 			wasapi.ErrExclusiveNotAllowed,
 			func(e error) bool { return errors.Is(e, ErrExclusiveNotAllowed) },
@@ -366,6 +376,33 @@ func TestOpenAcceptsLargestFormatHeader(t *testing.T) {
 	_ = s.Close()
 }
 
+func TestOpenAsksForGeometry(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		cfg  Config
+		want wasapi.Geometry
+	}{
+		{"default", Config{}, wasapi.Geometry{Periods: 2, BufferFrames: 96000}},
+		{"own values", Config{PeriodFrames: 960, Periods: 5, BufferFrames: 24000}, wasapi.Geometry{PeriodFrames: 960, Periods: 5, BufferFrames: 24000}},
+		{"period count alone", Config{Periods: 5}, wasapi.Geometry{Periods: 5, BufferFrames: 960}},
+		{"below the floor", Config{Periods: 1, BufferFrames: 1}, wasapi.Geometry{Periods: 2, BufferFrames: 960}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeDevice{}
+			defer swapOpenEndpoint(f)()
+			tt.cfg.Rate, tt.cfg.Channels, tt.cfg.Format = 48000, 2, FormatS16LE
+			s, err := Open(tt.cfg)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = s.Close() }()
+			if f.asked != tt.want {
+				t.Errorf("Negotiate got %+v, want %+v", f.asked, tt.want)
+			}
+		})
+	}
+}
+
 func TestOpenDevicePassesEndpointID(t *testing.T) {
 	prev := openEndpoint
 	t.Cleanup(func() { openEndpoint = prev })
@@ -415,6 +452,7 @@ func TestOpenDeviceChecksConfigBeforeDevice(t *testing.T) {
 		{"s16 frame above 65535 bytes", Config{Rate: 48000, Channels: 32768, Format: FormatS16LE}, channels},
 		{"s32 frame above 65535 bytes", Config{Rate: 48000, Channels: 16384, Format: FormatS32LE}, channels},
 		{"above 4294967295 bytes per second", Config{Rate: 65539, Channels: 32767, Format: FormatS16LE}, rate},
+		{"negative period", Config{Rate: 48000, Channels: 1, Format: FormatS16LE, PeriodFrames: -1}, "periodFrames"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := OpenDevice(DeviceInfo{}, tt.cfg)

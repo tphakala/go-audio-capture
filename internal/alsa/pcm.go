@@ -544,9 +544,10 @@ func (p *PCM) hwParams(hw *HwParams) error {
 	return nil
 }
 
-// DefaultPeriods is the streaming open's default periods-per-buffer count when a
-// caller does not specify one. VerifyRate uses it too, so the rate probe commits
-// with the same geometry the real open will (a target, like DefaultPeriodFrames).
+// DefaultPeriods is the smallest period count the streaming open asks for when a
+// caller does not specify one. A default open wants a 2 s buffer and shortens it down
+// to this count while the device refuses it. VerifyRate commits with this count, so a
+// rate it accepts is one that open can deliver (a target, like DefaultPeriodFrames).
 const DefaultPeriods = 4
 
 // DefaultPeriodFrames returns the streaming open's default period length in frames
@@ -582,8 +583,8 @@ func (p *PCM) refineAll(hw *HwParams) error {
 // *GeometryError when no value near the period size or count can be pinned; that
 // error carries the period size already chosen when only the period count fails.
 // Negotiate and VerifyRate share it, so the probe and the open agree for the
-// default geometry. It assumes hw has been refined for the target
-// access/format/channels.
+// geometry at which a default open ends its search. It assumes hw has been refined
+// for the target access/format/channels.
 func (p *PCM) refineGeometry(hw *HwParams, rate, periodFrames, periods, minBufferFrames int) error {
 	hw.SetIntervalExact(ParamRate, uint32(rate))
 	if err := p.refineAll(hw); err != nil {

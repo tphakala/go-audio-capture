@@ -33,7 +33,7 @@ const (
 // about 1 ms per second for 30 s and then let go at 50 ms per second. A pause
 // longer than the buffer reads as the buffer. When the device stops delivering
 // without an error yet, that time reads as queued until the stream recovers or for
-// up to about 30 s plus 20 times the buffer (about 50 s for a 1 s buffer). Time
+// up to about 30 s plus 20 times the buffer (about 70 s for the default 2 s). Time
 // the system spends suspended is not counted, so the frames of a Read that a
 // suspend interrupted, and on a device that resumes in place the audio still in
 // the buffer, were captured before the suspend and their dates come out late by

@@ -4,6 +4,7 @@ package capture
 
 import (
 	"errors"
+	"math/rand/v2"
 	"testing"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 
 const (
 	shortfallRate   = 48000
-	shortfallPeriod = 960 // 20 ms at 48 kHz; the default geometry is 4 of these (80 ms)
+	shortfallPeriod = 960 // 20 ms at 48 kHz; the fakes grant 4 of these when a test leaves the geometry open
 	nsPerSec        = int64(time.Second)
 )
 
@@ -97,6 +98,9 @@ func TestShortfallHealthyStreamAtRealTimeNeverFlags(t *testing.T) {
 	if err := readFor(c, s, buf, 200*time.Second); err != nil {
 		t.Fatalf("Read at exactly real time: %v", err)
 	}
+	if fp.statuses != 1 {
+		t.Errorf("STATUS issued %d times, want only the one of the first Read", fp.statuses)
+	}
 }
 
 func TestShortfallSlowDeviceFlagsWithTypedError(t *testing.T) {
@@ -117,8 +121,8 @@ func TestShortfallSlowDeviceFlagsWithTypedError(t *testing.T) {
 	if !errors.Is(err, ErrDeviceStalled) {
 		t.Errorf("errors.Is(err, ErrDeviceStalled) = false for %v", err)
 	}
-	if se.Rate != shortfallRate || se.Window != 2*time.Second {
-		t.Errorf("Rate, Window = %d, %v, want %d, 2s", se.Rate, se.Window, shortfallRate)
+	if se.Rate != shortfallRate || se.Window < 2*time.Second || se.Window > 2070*time.Millisecond { // a read takes 31 ms
+		t.Errorf("Rate, Window = %d, %v, want %d, 2s and at most two reads more", se.Rate, se.Window, shortfallRate)
 	}
 	if se.PeriodFrames != 960 || se.Periods != 4 || se.BufferFrames != 3840 {
 		t.Errorf("geometry = %d x %d, buffer %d, want the negotiated 960 x 4, 3840", se.PeriodFrames, se.Periods, se.BufferFrames)
@@ -194,12 +198,9 @@ func TestShortfallIsFoundAcrossOverruns(t *testing.T) {
 		every    int64 // how long after the start or the last overrun
 		within   int64
 	}{
-		{"1.02 s buffer, no overrun", 51, 0, 0, 20_600 * ms},
-		{"2.04 s buffer, no overrun", 102, 0, 0, 41_000 * ms},
-		{"2.04 s buffer, one overrun", 102, 1, 25 * sec, 41_200 * ms},
-		{"1.02 s buffer, every 5 s", 51, -1, 5 * sec, 21_000 * ms},
-		{"1.02 s buffer, every 15 s", 51, -1, 15 * sec, 20_800 * ms},
-		{"2.04 s buffer, every 30 s", 102, -1, 30 * sec, 41_200 * ms},
+		{"2 s buffer, no overrun", 100, 0, 0, 2100 * ms},
+		{"2 s buffer, one overrun", 100, 1, sec, 4300 * ms},
+		{"2 s buffer, two reads between overruns", 100, -1, 1, 3500 * ms},
 		{"80 ms buffer, every 0.5 s", 4, -1, 500 * ms, 3000 * ms},
 		{"80 ms buffer, two reads between overruns", 4, -1, 1, 4200 * ms},
 	} {
@@ -302,8 +303,8 @@ func TestShortfallCountsRunTimeOnly(t *testing.T) {
 			if s.Xruns() != 1 {
 				t.Errorf("Xruns = %d, want 1", s.Xruns())
 			}
-			if se.Window < 2*time.Second || se.Window > 2040*time.Millisecond { // a read takes 31 ms
-				t.Errorf("Window = %v, want 2s of run time and at most one read more", se.Window)
+			if se.Window < 2*time.Second || se.Window > 2070*time.Millisecond { // a read takes 31 ms
+				t.Errorf("Window = %v, want 2s of run time and at most two reads more", se.Window)
 			}
 			captured := framesIn(int64(se.Window), int(r.rate()))
 			var twice int64 // frames counted on both sides of the stop
@@ -412,23 +413,85 @@ func TestShortfallHalfPercentSlowDeviceOverAnHourDoesNotFlag(t *testing.T) {
 	}
 }
 
-func TestShortfallWindowScalesWithBuffer(t *testing.T) {
-	// A 500 ms buffer (4800 x 5, window 10 s) on a device 20% short. With a fixed
-	// 2 s window the buffer alone would credit 25% of the window and hide it.
-	c := withFakeClock(t)
-	fp := &fakePCM{}
-	fp.readFn = paced(c, 80, 100)
-	s, _ := newShortfallStream(t, fp, 4800, 5)
-	// paced delivers shortfallPeriod frames per call, so a period-sized buffer
-	// is plenty.
-	buf := make([]byte, shortfallPeriod*s.frameBytes)
-	err := readFor(c, s, buf, 60*time.Second)
-	se, ok := errors.AsType[*ShortfallError](err)
-	if !ok {
-		t.Fatalf("err = %v, want *ShortfallError for a 20%% slow device behind a 500 ms buffer", err)
+// TestShortfallTellsTheReaderFromTheDevice lets the consumer of a 2 s buffer fall
+// behind again and again, for random times. The frames that wait in the ring must
+// neither hide a device that is 20 to 60% short nor flag a healthy one, whose consumer
+// also overruns, is paused inside ReadI, and may not learn when the stream stopped.
+func TestShortfallTellsTheReaderFromTheDevice(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	for i := range 600 {
+		short := i%2 == 0
+		var offset int64
+		if short {
+			offset = -shortfallRate * (20 + rng.Int64N(41)) / 100
+		}
+		s, r, buf := newShortfallRing(t, shortfallPeriod, 100, offset)
+		r.startLag = 10 * ms
+		if i%4 == 1 {
+			r.stamp = func(int64) int64 { return r.started }
+		}
+		var err error
+		for begin := r.c.now; err == nil && r.c.now-begin < 30*nsPerSec; {
+			if rng.IntN(1+i%7*10) == 0 {
+				away := rng.Int64N(2500 * ms)
+				if short { // no overrun, which Read reports in its own way
+					away = min(away, max(nsIn(r.ring()-r.avail(), int(r.rate()))-100*ms, 0))
+				}
+				r.c.now += away
+			}
+			if !short && rng.IntN(20) == 0 {
+				r.lateBy = rng.Int64N(4 * nsPerSec)
+			}
+			_, err = s.Read(buf)
+		}
+		_, flagged := errors.AsType[*ShortfallError](err)
+		if err != nil && !flagged || flagged != short {
+			t.Fatalf("stream %d, %d frames/s off its rate: err = %v after %d xruns", i, offset, err, s.Xruns())
+		}
 	}
-	if se.Window != 10*time.Second {
-		t.Errorf("Window = %v, want 10s (20 x the 500 ms buffer)", se.Window)
+}
+
+// TestShortfallRunStartsAtTheRecovery has a consumer that is away again right after
+// each recovery and overruns soon after: the audio that waits when it goes on reading
+// was captured before that Read, so it must not count for the time after it.
+func TestShortfallRunStartsAtTheRecovery(t *testing.T) {
+	s, r, buf := newShortfallRing(t, shortfallPeriod, 100, shortOffset)
+	var err error
+	for begin := r.c.now; err == nil && r.c.now-begin < 60*nsPerSec; r.overrun(100 * ms) {
+		if _, err = s.Read(buf); err == nil {
+			r.c.now += 1500 * ms
+			_, err = s.Read(buf)
+		}
+	}
+	if _, ok := errors.AsType[*ShortfallError](err); !ok {
+		t.Errorf("err = %v after %d overruns, want *ShortfallError", err, s.Xruns())
+	}
+}
+
+func TestShortfallNeedsTheUnreadCount(t *testing.T) {
+	// Without the unread count a short device looks like a consumer that is behind, so
+	// a window whose STATUS fails is not judged, and the next one is.
+	s, r, buf := newShortfallRing(t, shortfallPeriod, 100, shortOffset)
+	if _, err := s.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	r.statusErr = unix.EIO
+	if err := readFor(r.c, s, buf, 10*time.Second); err != nil {
+		t.Fatalf("Read while STATUS fails: %v", err)
+	}
+	r.statusErr = nil
+	err := readFor(r.c, s, buf, 4200*time.Millisecond)
+	if _, ok := errors.AsType[*ShortfallError](err); !ok {
+		t.Errorf("err = %v once STATUS answers again, want *ShortfallError", err)
+	}
+}
+
+func TestShortfallWindowCoversLongPeriods(t *testing.T) {
+	// One period may be missing from the count, so a 200 ms period needs 4 s for that
+	// to stay at half the tolerance.
+	s, _, _ := newShortfallRing(t, 9600, 10, 0)
+	if want := 4 * nsPerSec; s.window != want {
+		t.Errorf("window = %v, want %v", time.Duration(s.window), time.Duration(want))
 	}
 }
 
@@ -531,18 +594,16 @@ func TestShortfallJudgesEachRunOnce(t *testing.T) {
 	}
 }
 
-func TestShortfallThresholdIsTolerancePlusBuffer(t *testing.T) {
-	// Default geometry: an 80 ms buffer is 4% of the 2 s window, the tolerance is
-	// 10%, so a device flags only when more than about 14% short.
+func TestShortfallThresholdIsTolerancePlusAPeriod(t *testing.T) {
+	// A 20 ms period is 1% of the 2 s window and the tolerance is 10%, so a device
+	// flags only when it is more than about 11% short.
 	for _, tc := range []struct {
 		name     string
 		num, den int64
 		wantFlag bool
 	}{
-		{"7% short is inside the tolerance", 93, 100, false},
-		{"12% short is inside tolerance plus buffer", 88, 100, false},
-		{"16% short is outside it", 84, 100, true},
-		{"20% short is outside it", 80, 100, true},
+		{"10.5% short is inside", 895, 1000, false},
+		{"12.5% short is outside", 875, 1000, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := withFakeClock(t)

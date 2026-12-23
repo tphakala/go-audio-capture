@@ -61,6 +61,21 @@ func (e *BadFormatError) Error() string {
 	return fmt.Sprintf("wasapi: format %d ch / %s @ %d Hz not supported in exclusive mode", e.Channels, e.Format, e.Rate)
 }
 
+// GeometryError reports that Initialize refused every period and buffer size tried at a
+// format the endpoint takes. The fields are those of the last attempt.
+type GeometryError struct {
+	Rate         int
+	PeriodFrames int
+	Periods      int
+	Err          error
+}
+
+func (e *GeometryError) Error() string {
+	return fmt.Sprintf("wasapi: endpoint refused %d frames x %d periods at %d Hz: %v", e.PeriodFrames, e.Periods, e.Rate, e.Err)
+}
+
+func (e *GeometryError) Unwrap() error { return e.Err }
+
 // BadIDError reports an id that can never name a capture endpoint: Windows does not
 // take it for an endpoint id, or it is the id of a playback endpoint. An id Windows
 // does not find is ErrDeviceGone.
@@ -127,6 +142,8 @@ func (h hresult) name() string {
 		return "AUDCLNT_E_ENDPOINT_CREATE_FAILED"
 	case hrServiceNotRunning:
 		return "AUDCLNT_E_SERVICE_NOT_RUNNING"
+	case hrBufferSizeError:
+		return "AUDCLNT_E_BUFFER_SIZE_ERROR"
 	case hrCPUUsageExceeded:
 		return "AUDCLNT_E_CPUUSAGE_EXCEEDED"
 	case hrBufferError:
@@ -139,6 +156,8 @@ func (h hresult) name() string {
 		return "E_ACCESSDENIED"
 	case hrInvalidArg:
 		return "E_INVALIDARG"
+	case hrOutOfMemory:
+		return "E_OUTOFMEMORY"
 	case hrRPCChangedMode:
 		return "RPC_E_CHANGED_MODE"
 	default:

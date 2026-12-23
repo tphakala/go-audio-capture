@@ -117,10 +117,10 @@ func (p *PCM) refineProbe(hw *HwParams) error {
 // than the interval's degenerate minimum, is essential: some USB Audio Class
 // devices advertise a period-size interval whose lower bound (e.g. 8 frames)
 // yields a buffer the hardware refuses at high rates. Sharing refineGeometry with
-// Negotiate makes the probe a faithful predictor of the real open at its DEFAULT
-// geometry: a rate commits here iff the streaming open can deliver it with the
-// default period/periods. A caller that opens with a non-zero custom
-// period/periods is not modeled by this probe.
+// Negotiate makes the probe a faithful predictor of an open with the DEFAULT
+// geometry: that asks for a 2 s buffer first and, while the device refuses it,
+// shortens it down to exactly this one, so a rate that commits here opens. A caller
+// that opens with a non-zero custom period/periods is not modeled by this probe.
 //
 // A committed rate equal to the request means supported (true, nil). An EINVAL at
 // refine (the channel/format combo is unsupported) or at commit (a discrete-rate

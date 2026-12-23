@@ -6,8 +6,11 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/tphakala/go-audio-capture/internal/alsa"
 )
@@ -192,20 +195,76 @@ func TestReopenWithNegotiatedKeepsGeometry(t *testing.T) {
 }
 
 func TestOpenMinBufferRequest(t *testing.T) {
-	// The 20 ms floor reaches Negotiate as part of the minimum buffer, so it holds
-	// on the period size the driver grants; without BufferFrames no minimum is sent.
-	for _, tt := range []struct{ rate, buffer, want int }{
-		{48000, 0, 0},
-		{48000, 1, 960},
-		{44100, 1, 882},
-		{48000, math.MaxInt32, math.MaxInt32},
+	// The default is a time, whatever the period is. The 20 ms floor reaches Negotiate
+	// as part of the minimum buffer, so it holds on the period size the driver grants.
+	for _, tt := range []struct{ rate, period, periods, buffer, want int }{
+		{48000, 0, 0, 0, 96000},
+		{48000, 2880, 0, 0, 96000},
+		{math.MaxInt32, 0, 0, 0, math.MaxInt32 - 1}, // twice the rate does not fit an int32
+		{48000, 0, 3, 0, 0},
+		{48000, 0, 0, 1, 960},
+		{44100, 0, 3, 1, 882},
+		{48000, 0, 0, math.MaxInt32, math.MaxInt32},
 	} {
-		cfg := geometryConfig(tt.rate, 0, 0)
+		cfg := geometryConfig(tt.rate, tt.period, tt.periods)
 		cfg.BufferFrames = tt.buffer
 		f, _ := openGeometry(t, cfg)
 		if f.gotMinBuffer != tt.want {
-			t.Errorf("%d Hz, BufferFrames %d: Negotiate got minimum %d, want %d", tt.rate, tt.buffer, f.gotMinBuffer, tt.want)
+			t.Errorf("%+v: Negotiate got minimum %d", tt, f.gotMinBuffer)
 		}
+	}
+}
+
+func TestOpenShortensARefusedDefaultBuffer(t *testing.T) {
+	type ask struct{ period, periods, minBuffer int }
+	refuse := func(most int) func(ask) error {
+		return func(a ask) error {
+			if n := max(a.periods, (a.minBuffer+a.period-1)/a.period); n > most {
+				return &alsa.GeometryError{Rate: 48000, PeriodFrames: a.period, Periods: n, Err: unix.ENOMEM}
+			}
+			return nil
+		}
+	}
+	gone := func(ask) error { return unix.ENODEV }
+	for _, tt := range []struct {
+		name    string
+		cfg     Config
+		answer  func(ask) error
+		asks    []ask
+		wantErr error
+	}{
+		{"half a second fits", Config{}, refuse(25), []ask{{960, 4, 96000}, {960, 50, 0}, {960, 25, 0}}, nil},
+		{"only 20 ms x 4 fits", Config{}, refuse(4), []ask{{960, 4, 96000}, {960, 50, 0}, {960, 25, 0}, {960, 12, 0}, {960, 6, 0}, {960, 4, 0}}, nil},
+		{"nothing fits", Config{PeriodFrames: 24000}, refuse(1), []ask{{24000, 4, 96000}, {24000, 4, 0}}, unix.ENOMEM},
+		{"own buffer", Config{BufferFrames: 96000}, refuse(25), []ask{{960, 4, 96000}}, unix.ENOMEM},
+		{"own period count", Config{Periods: 100}, refuse(25), []ask{{960, 100, 0}}, unix.ENOMEM},
+		{"device gone", Config{}, gone, []ask{{960, 4, 96000}}, ErrDeviceGone},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakePCM{}
+			var asks []ask
+			f.negFn = func() error {
+				a := ask{f.gotPeriodFrames, f.gotPeriods, f.gotMinBuffer}
+				asks = append(asks, a)
+				return tt.answer(a)
+			}
+			defer swapOpenPCM(f)()
+			cfg := tt.cfg
+			cfg.Device, cfg.Rate, cfg.Channels, cfg.Format = hwAddrCard1, 48000, 1, FormatS16LE
+			s, err := Open(cfg)
+			if err == nil {
+				defer func() { _ = s.Close() }()
+			}
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("Open err = %v, want %v", err, tt.wantErr)
+			}
+			if _, geometry := errors.AsType[*GeometryError](err); geometry != errors.Is(tt.wantErr, unix.ENOMEM) {
+				t.Errorf("Open err = %v, want a *GeometryError only for a refused geometry", err)
+			}
+			if !slices.Equal(asks, tt.asks) {
+				t.Errorf("Negotiate got %v, want %v", asks, tt.asks)
+			}
+		})
 	}
 }
 

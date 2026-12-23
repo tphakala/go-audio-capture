@@ -17,12 +17,13 @@ const hrAlreadyInitialized hresult = 0x88890002
 type fakeInitializer struct {
 	defPer, minPer int64
 	periodsErr     error
-	hrs            []hresult // result of each Initialize; the last one repeats
+	takes          func(buffer, period int64) hresult // the answer of a driver with limits; nil uses hrs
+	hrs            []hresult                          // result of each Initialize; the last one repeats
 	frames         uint32
 	framesErr      error
 	reactivateErr  error
 
-	durs    []int64
+	sizes   [][2]int64             // buffer and period of each Initialize, in ms
 	headers []waveFormatExtensible // of each Initialize
 	used    bool
 }
@@ -31,14 +32,17 @@ func (f *fakeInitializer) devicePeriods() (defPer, minPer int64, err error) {
 	return f.defPer, f.minPer, f.periodsErr
 }
 
-func (f *fakeInitializer) initialize(h *waveFormatExtensible, dur int64) hresult {
+func (f *fakeInitializer) initialize(h *waveFormatExtensible, buffer, period int64) hresult {
 	if f.used {
 		return hrAlreadyInitialized
 	}
 	f.used = true
-	f.durs = append(f.durs, dur)
+	f.sizes = append(f.sizes, [2]int64{buffer, period})
 	f.headers = append(f.headers, *h)
-	return f.hrs[min(len(f.durs), len(f.hrs))-1]
+	if f.takes != nil {
+		return f.takes(buffer, period)
+	}
+	return f.hrs[min(len(f.sizes), len(f.hrs))-1]
 }
 
 func (f *fakeInitializer) bufferFrames() (uint32, error) {
@@ -53,38 +57,58 @@ func (f *fakeInitializer) reactivate() error {
 	return f.reactivateErr
 }
 
+// usbAudio1 takes a buffer of fewer than 64 periods, as usbaudio.sys does.
+func usbAudio1(buffer, period int64) hresult {
+	if (buffer+period/2)/period >= 64 {
+		return hrBufferSizeError
+	}
+	return sOK
+}
+
 func TestInitializeStream(t *testing.T) {
+	const ms = shortestPeriod
 	gone := &hresultError{HR: hrDeviceInvalidated}
+	byDefault := Geometry{Periods: 2, BufferFrames: 96000}
+	atMost := func(limit int64, hr hresult) func(buffer, period int64) hresult {
+		return func(buffer, _ int64) hresult {
+			if buffer > limit {
+				return hr
+			}
+			return sOK
+		}
+	}
 	tests := []struct {
-		name string
-		f    fakeInitializer
-		durs []int64
-		want hresult // sOK means success
+		name  string
+		g     Geometry
+		f     fakeInitializer
+		sizes [][2]int64 // buffer and period tried
+		want  hresult    // sOK means success
 	}{
-		{"minimum above the default", fakeInitializer{defPer: 100_000, minPer: 150_000, hrs: []hresult{sOK}},
-			[]int64{150_000}, sOK},
-		{"no period reported", fakeInitializer{hrs: []hresult{sOK}},
-			[]int64{100_000}, sOK},
-		{"doubled, then aligned", fakeInitializer{defPer: 100_000, minPer: 30_000, frames: 1056,
-			hrs: []hresult{hrInvalidDevicePeriod, hrInvalidDevicePeriod, hrBufferSizeNotAligned, sOK}},
-			[]int64{100_000, 200_000, 400_000, 220_000}, sOK},
-		{"never accepted", fakeInitializer{defPer: 100_000, minPer: 30_000, hrs: []hresult{hrInvalidDevicePeriod}},
-			[]int64{100_000, 200_000, 400_000, 800_000, 1_600_000, 3_200_000, 5_000_000}, hrInvalidDevicePeriod},
-		{"GetDevicePeriod fails", fakeInitializer{periodsErr: gone, hrs: []hresult{sOK}},
-			nil, hrDeviceInvalidated},
-		{"GetBufferSize fails", fakeInitializer{defPer: 100_000, framesErr: gone, hrs: []hresult{hrBufferSizeNotAligned}},
-			[]int64{100_000}, hrDeviceInvalidated},
-		{"reactivation for a longer period fails", fakeInitializer{defPer: 100_000, reactivateErr: gone, hrs: []hresult{hrInvalidDevicePeriod}},
-			[]int64{100_000}, hrDeviceInvalidated},
-		{"reactivation for the aligned period fails", fakeInitializer{defPer: 100_000, frames: 1056, reactivateErr: gone, hrs: []hresult{hrBufferSizeNotAligned}},
-			[]int64{100_000}, hrDeviceInvalidated},
+		{"default", byDefault, fakeInitializer{hrs: []hresult{sOK}}, [][2]int64{{2000 * ms, 10 * ms}}, sOK},
+		{"minimum above the default", byDefault, fakeInitializer{defPer: 10 * ms, minPer: 16 * ms, hrs: []hresult{sOK}}, [][2]int64{{2000 * ms, 16 * ms}}, sOK},
+		{"default on usbaudio.sys", byDefault, fakeInitializer{takes: usbAudio1}, [][2]int64{{2000 * ms, 10 * ms}, {2000 * ms, 40 * ms}}, sOK},
+		{"own period on usbaudio.sys", Geometry{PeriodFrames: 480, Periods: 2, BufferFrames: 96000}, fakeInitializer{takes: usbAudio1}, [][2]int64{{2000 * ms, 10 * ms}, {630 * ms, 10 * ms}}, sOK},
+		{"no memory for 2 s", byDefault, fakeInitializer{takes: atMost(500*ms, hrOutOfMemory)}, [][2]int64{{2000 * ms, 10 * ms}, {630 * ms, 10 * ms}, {315 * ms, 10 * ms}}, sOK},
+		{"own geometry", Geometry{PeriodFrames: 960, Periods: 5, BufferFrames: 2400}, fakeInitializer{hrs: []hresult{sOK}}, [][2]int64{{100 * ms, 20 * ms}}, sOK},
+		{"buffer rounded up to whole periods", Geometry{PeriodFrames: 960, Periods: 2, BufferFrames: 2400}, fakeInitializer{hrs: []hresult{sOK}}, [][2]int64{{60 * ms, 20 * ms}}, sOK},
+		{"longer than the mode allows", Geometry{PeriodFrames: 96000, Periods: 9, BufferFrames: 2147483647}, fakeInitializer{hrs: []hresult{sOK}}, [][2]int64{{2000 * ms, 1000 * ms}}, sOK},
+		{"shorter than the endpoint takes", Geometry{PeriodFrames: 1, Periods: 2, BufferFrames: 960}, fakeInitializer{minPer: 3 * ms, hrs: []hresult{sOK}}, [][2]int64{{21 * ms, 3 * ms}}, sOK},
+		{"period doubled, then aligned", byDefault, fakeInitializer{frames: 96256, hrs: []hresult{hrInvalidDevicePeriod, hrInvalidDevicePeriod, hrBufferSizeNotAligned, sOK}},
+			[][2]int64{{2000 * ms, 10 * ms}, {2000 * ms, 20 * ms}, {2000 * ms, 40 * ms}, {20_053_333, 40 * ms}}, sOK},
+		{"every buffer refused", Geometry{PeriodFrames: 9600, Periods: 2, BufferFrames: 96000}, fakeInitializer{hrs: []hresult{hrBufferSizeError}},
+			[][2]int64{{2000 * ms, 200 * ms}, {1000 * ms, 200 * ms}, {500 * ms, 200 * ms}, {400 * ms, 200 * ms}}, hrBufferSizeError},
+		{"every period refused", Geometry{PeriodFrames: 9600, Periods: 2, BufferFrames: 96000}, fakeInitializer{hrs: []hresult{hrInvalidDevicePeriod}},
+			[][2]int64{{2000 * ms, 200 * ms}, {2000 * ms, 400 * ms}, {2000 * ms, 800 * ms}, {2000 * ms, 1000 * ms}}, hrInvalidDevicePeriod},
+		{"GetDevicePeriod fails", byDefault, fakeInitializer{periodsErr: gone}, nil, hrDeviceInvalidated},
+		{"GetBufferSize fails", byDefault, fakeInitializer{framesErr: gone, hrs: []hresult{hrBufferSizeNotAligned}}, [][2]int64{{2000 * ms, 10 * ms}}, hrDeviceInvalidated},
+		{"reactivation fails", byDefault, fakeInitializer{reactivateErr: gone, hrs: []hresult{hrBufferSizeError}}, [][2]int64{{2000 * ms, 10 * ms}}, hrDeviceInvalidated},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			header := pcmFormat(48000, 2, SampleS32, layout{validBits: 24, mask: 0x3})
-			err := initializeStream(&tt.f, header)
-			if !slices.Equal(tt.f.durs, tt.durs) {
-				t.Errorf("periods tried = %v, want %v", tt.f.durs, tt.durs)
+			period, err := initializeStream(&tt.f, header, tt.g)
+			if !slices.Equal(tt.f.sizes, tt.sizes) {
+				t.Errorf("sizes tried = %v, want %v", tt.f.sizes, tt.sizes)
 			}
 			for i, h := range tt.f.headers {
 				if h != *header {
@@ -97,6 +121,12 @@ func TestInitializeStream(t *testing.T) {
 			}
 			if got != tt.want || (err == nil) != (tt.want == sOK) {
 				t.Errorf("err = %v, want %s", err, tt.want.name())
+			}
+			if _, geometry := errors.AsType[*GeometryError](err); geometry != (tt.want == hrBufferSizeError || tt.want == hrInvalidDevicePeriod) {
+				t.Errorf("err = %v, want a *GeometryError only for a refused geometry", err)
+			}
+			if err == nil && period != tt.sizes[len(tt.sizes)-1][1] {
+				t.Errorf("period = %d, want that of the last Initialize", period)
 			}
 		})
 	}
