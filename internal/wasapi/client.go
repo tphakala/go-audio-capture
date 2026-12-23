@@ -538,6 +538,9 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 			err = c.checkActive()
 		}
 		wait := pollWait(c.period, c.longestWait, last.Sub(c.lastPacket))
+		if c.lastHR == sOK {
+			wait = minPoll // the packet held nothing new, and the next one may wait behind it
+		}
 		c.mu.Unlock()
 		switch {
 		case err != nil:

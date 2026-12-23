@@ -271,6 +271,28 @@ func TestReadCatchesUp(t *testing.T) {
 	})
 }
 
+func TestReadSkipsOldPacketsQuickly(t *testing.T) {
+	// The driver hands out 2 s of packets once more, and new audio fills its buffer
+	// meanwhile.
+	synctest.Test(t, func(t *testing.T) {
+		c := silentClient(hrBufferEmpty, deviceStateActive, nil)
+		calls := 0
+		c.getPacketFn = func() (capturePacket, hresult) {
+			calls++
+			return capturePacket{devPos: uint64(4 * max(calls-201, min(calls, 2))), data: pcm16(4, 1), frames: 4}, sOK
+		}
+		start := time.Now()
+		for range 3 {
+			if n, _, err := c.Read(make([]byte, 8)); n != 4 || err != nil {
+				t.Fatalf("Read = (%d, %v) after %d packets, want 4 frames", n, err, calls)
+			}
+		}
+		if took := time.Since(start); calls != 204 || took > 500*time.Millisecond {
+			t.Errorf("%d packets in %v, want 204 long before the buffer is full", calls, took)
+		}
+	})
+}
+
 func TestReadPollsTwicePerBuffer(t *testing.T) {
 	// The endpoint was silent for a while, or the consumer away, and the buffer is short:
 	// when audio goes on it must not fill up before the next poll.
@@ -296,20 +318,35 @@ func TestReadPollsTwicePerBuffer(t *testing.T) {
 }
 
 func TestReadNeverSpins(t *testing.T) {
-	// Whatever the driver says its buffer is, there is a wait between two calls.
-	synctest.Test(t, func(t *testing.T) {
-		c := silentClient(hrBufferEmpty, deviceStateActive, nil)
-		c.granted(c.neg, 100_000, 0)
-		polls := 0
-		c.getPacketFn = func() (capturePacket, hresult) {
-			polls++
-			if polls > 5001 {
-				t.Fatal("more than one call of GetBuffer per ms")
-			}
-			return capturePacket{}, hrBufferEmpty
-		}
-		if _, _, err := c.Read(make([]byte, 8)); !errors.Is(err, ErrStalled) {
-			t.Errorf("Read = %v, want ErrStalled", err)
-		}
-	})
+	// Whatever the driver says its buffer is, and whatever it hands out, there is a wait
+	// between two calls.
+	for _, tt := range []struct {
+		name string
+		hr   hresult // with a packet that was delivered before when it is sOK
+	}{
+		{"nothing comes", hrBufferEmpty},
+		{"the same packet for good", sOK},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := silentClient(hrBufferEmpty, deviceStateActive, nil)
+				c.granted(c.neg, 100_000, 0)
+				c.havePos, c.posLive, c.nextPos = true, true, 4
+				polls := 0
+				c.getPacketFn = func() (capturePacket, hresult) {
+					polls++
+					if polls > 5001 {
+						t.Fatal("more than one call of GetBuffer per ms")
+					}
+					if tt.hr != sOK {
+						return capturePacket{}, tt.hr
+					}
+					return capturePacket{data: pcm16(4, 1), frames: 4}, sOK
+				}
+				if _, _, err := c.Read(make([]byte, 8)); !errors.Is(err, ErrStalled) {
+					t.Errorf("Read = %v, want ErrStalled", err)
+				}
+			})
+		})
+	}
 }
