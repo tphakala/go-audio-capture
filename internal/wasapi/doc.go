@@ -28,7 +28,7 @@
 // initialized STA is tolerated (RPC_E_CHANGED_MODE). Capture is event-driven:
 // Read waits on the audio-ready event and a close event, so Close unblocks a
 // parked Read. One wait lasts at most a second; after a timeout Read asks GetBuffer
-// and then the endpoint state, so a lost or silent endpoint ends it too. The whole COM surface is six interfaces: IMMDeviceEnumerator,
-// IMMDeviceCollection, IMMDevice, IPropertyStore, IAudioClient, and
-// IAudioCaptureClient.
+// and then the endpoint state, so a lost or silent endpoint ends it too. The whole
+// COM surface is seven interfaces: IMMDeviceEnumerator, IMMDeviceCollection,
+// IMMDevice, IMMEndpoint, IPropertyStore, IAudioClient, and IAudioCaptureClient.
 package wasapi
