@@ -40,9 +40,13 @@ func spelling(f *waveFormatExtensible) layout {
 func (e *fakeEndpoint) isFormatSupported(f *waveFormatExtensible) hresult {
 	e.t.Helper()
 	e.queries++
-	bytes := map[SampleFormat]int{SampleS16: 2, SampleS24: 3, SampleS32: 4}[e.sf]
+	bytes := map[SampleFormat]int{SampleS16: 2, SampleS24: 3, SampleS32: 4, SampleF32: 4}[e.sf]
+	subtype := ksSubtypePCM
+	if e.sf == SampleF32 {
+		subtype = ksSubtypeIEEEFloat
+	}
 	block := e.channels * bytes
-	if int(f.nChannels) != e.channels || int(f.wBitsPerSample) != 8*bytes || f.subFormat != ksSubtypePCM ||
+	if int(f.nChannels) != e.channels || int(f.wBitsPerSample) != 8*bytes || f.subFormat != subtype ||
 		int(f.nBlockAlign) != block || int(f.nAvgBytesPerSec) != block*int(f.nSamplesPerSec) {
 		e.t.Errorf("query %d deviates from %d ch %v: %+v", e.queries, e.channels, e.sf, *f)
 	}
@@ -83,6 +87,7 @@ func TestFindFormat(t *testing.T) {
 		{"most bits win", 2, SampleS32, []layout{{validBits: 24, mask: 0x3}, {validBits: 32, mask: 0x3}}, layout{}, layout{validBits: 32, mask: 0x3}, 1, 0},
 		{"packed 24 bits", 2, SampleS24, []layout{{validBits: 24, mask: 0x3}}, layout{}, layout{validBits: 24, mask: 0x3}, 1, 0},
 		{"20 bits in packed 24", 2, SampleS24, []layout{{validBits: 20, mask: 0x3}}, layout{}, layout{validBits: 20, mask: 0x3}, 2, 0},
+		{"float", 2, SampleF32, []layout{{validBits: 32, mask: 0x3}}, layout{}, layout{validBits: 32, mask: 0x3}, 1, 0},
 		{"no speaker positions", 10, SampleS32, []layout{{validBits: 24}}, layout{}, layout{validBits: 24}, 3, 0},
 		{"first positions", 8, SampleS32, []layout{{validBits: 24, mask: 0xFF}}, layout{}, layout{validBits: 24, mask: 0xFF}, 5, 0},
 		{"quad", 4, SampleS16, []layout{{validBits: 16, mask: 0x33}}, layout{}, layout{validBits: 16, mask: 0x33}, 3, 0},
@@ -148,6 +153,22 @@ func TestFindFormatErrors(t *testing.T) {
 		bre, ok := errors.AsType[*BadRateError](err)
 		if !ok || *bre != (BadRateError{Requested: 192000, Min: 44100, Max: 96000}) {
 			t.Errorf("err = %v, want *BadRateError for 192000 with 44100..96000", err)
+		}
+	})
+	t.Run("refused rate with the plain header", func(t *testing.T) {
+		e := &fakeEndpoint{t: t, channels: 2, sf: SampleS16, accepts: []layout{plainHeader}, rates: []int{44100, 48000}}
+		_, err := findFormat(e, 192000, 2, SampleS16)
+		bre, ok := errors.AsType[*BadRateError](err)
+		if !ok || *bre != (BadRateError{Requested: 192000, Min: 44100, Max: 48000}) {
+			t.Errorf("err = %v, want *BadRateError for 192000 with 44100..48000", err)
+		}
+	})
+	// The plain header says integer PCM, so a float request must not use it.
+	t.Run("plain header for float", func(t *testing.T) {
+		e := &fakeEndpoint{t: t, channels: 2, sf: SampleF32, accepts: []layout{plainHeader}, rates: []int{48000}}
+		_, err := findFormat(e, 48000, 2, SampleF32)
+		if _, ok := errors.AsType[*BadFormatError](err); !ok {
+			t.Errorf("err = %v, want *BadFormatError", err)
 		}
 	})
 	t.Run("refused format", func(t *testing.T) {

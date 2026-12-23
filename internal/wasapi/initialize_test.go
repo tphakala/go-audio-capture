@@ -22,20 +22,22 @@ type fakeInitializer struct {
 	framesErr      error
 	reactivateErr  error
 
-	durs []int64
-	used bool
+	durs    []int64
+	headers []waveFormatExtensible // of each Initialize
+	used    bool
 }
 
 func (f *fakeInitializer) devicePeriods() (defPer, minPer int64, err error) {
 	return f.defPer, f.minPer, f.periodsErr
 }
 
-func (f *fakeInitializer) initialize(_ *waveFormatExtensible, dur int64) hresult {
+func (f *fakeInitializer) initialize(h *waveFormatExtensible, dur int64) hresult {
 	if f.used {
 		return hrAlreadyInitialized
 	}
 	f.used = true
 	f.durs = append(f.durs, dur)
+	f.headers = append(f.headers, *h)
 	return f.hrs[min(len(f.durs), len(f.hrs))-1]
 }
 
@@ -79,9 +81,15 @@ func TestInitializeStream(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := initializeStream(&tt.f, pcmFormat(48000, 2, SampleS16, layout{validBits: 16, mask: 0x3}))
+			header := pcmFormat(48000, 2, SampleS32, layout{validBits: 24, mask: 0x3})
+			err := initializeStream(&tt.f, header)
 			if !slices.Equal(tt.f.durs, tt.durs) {
 				t.Errorf("periods tried = %v, want %v", tt.f.durs, tt.durs)
+			}
+			for i, h := range tt.f.headers {
+				if h != *header {
+					t.Errorf("header of Initialize %d = %+v, want %+v", i+1, h, *header)
+				}
 			}
 			got := sOK
 			if he, ok := errors.AsType[*hresultError](err); ok {
