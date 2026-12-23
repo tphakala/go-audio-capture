@@ -527,3 +527,86 @@ func TestSupportedRatesAfterClose(t *testing.T) {
 		t.Errorf("Negotiate = %v, want ErrClosed", err)
 	}
 }
+
+// queryRates and negotiate are the calls that search for a format.
+func queryRates(c *Client) error { _, err := c.SupportedRates(2, SampleS16); return err }
+func negotiate(c *Client) error  { _, err := c.Negotiate(48000, 2, SampleS16); return err }
+
+// parkSearch starts call on the default endpoint and holds it where it asks for the
+// endpoint state, until resume is called. The call reads the default format first, which
+// takes a real endpoint, so the test skips where there is none, as on GitHub's Windows
+// runners.
+func parkSearch(t *testing.T, call func(c *Client) error) (c *Client, resume func(), result <-chan error) {
+	t.Helper()
+	c, err := Open("")
+	if err != nil {
+		t.Skipf("no capture endpoint: %v", err)
+	}
+	// Without an IAudioClient every format is refused, so the state is asked for.
+	release(c.client)
+	c.client = nil
+	asked, answer, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	c.stateFn = func() (uint32, error) {
+		close(asked)
+		<-answer
+		return 0x4, nil // DEVICE_STATE_NOTPRESENT, which ends the search
+	}
+	go func() { done <- call(c) }()
+	select {
+	case <-asked:
+	case err := <-done:
+		_ = c.Close()
+		t.Fatalf("returned %v without asking for the endpoint state", err)
+	}
+	return c, func() { close(answer) }, done
+}
+
+// closeAsync closes c in another goroutine. The channel is closed once Close returns.
+func closeAsync(c *Client) <-chan struct{} {
+	closed := make(chan struct{})
+	go func() {
+		_ = c.Close()
+		close(closed)
+	}()
+	return closed
+}
+
+// The search uses the COM objects that Close releases.
+func TestCloseWaitsForFormatSearch(t *testing.T) {
+	for name, call := range map[string]func(*Client) error{"SupportedRates": queryRates, "Negotiate": negotiate} {
+		t.Run(name, func(t *testing.T) {
+			c, resume, result := parkSearch(t, call)
+			closed := closeAsync(c)
+			select {
+			case <-closed:
+				t.Error("Close did not wait for the call")
+			case <-time.After(50 * time.Millisecond):
+			}
+			resume()
+			if err := <-result; err == nil {
+				t.Error("the call succeeded without an IAudioClient")
+			}
+			<-closed
+		})
+	}
+}
+
+// A Read needs c.mu, so a rate query leaves it free, and a Close that gets it decides
+// the result of the query.
+func TestSupportedRatesYieldsToReadAndClose(t *testing.T) {
+	c, resume, result := parkSearch(t, queryRates)
+	if !c.mu.TryLock() {
+		resume()
+		t.Fatal("the query holds c.mu")
+	}
+	c.mu.Unlock()
+	closed := closeAsync(c)
+	for !c.closed.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	resume()
+	if err := <-result; !errors.Is(err, ErrClosed) {
+		t.Errorf("SupportedRates = %v, want ErrClosed", err)
+	}
+	<-closed
+}
