@@ -24,9 +24,9 @@ type position struct{ at, unread int64 }
 //
 // The number is an estimate from the sample rate and the kernel's timestamps,
 // not a count of samples. When it is not known when capture stopped (a stall, a driver
-// that does not stamp the stop, a suspend that follows an overrun), it can be off by a
-// period for that gap, and it can be too low when the process is paused while Read
-// counts. After a suspend on a device that resumes in place, the frames still in the
+// that does not stamp the stop, a suspend that follows an overrun), it can be off by up
+// to two periods for that gap, and it can be too low when the process is paused while
+// Read counts. After a suspend on a device that resumes in place, the frames still in the
 // buffer are delivered first, so there the loss sits up to one buffer later than
 // reported.
 func (s *Stream) LostFrames() uint64 { return s.lost.Load() }
