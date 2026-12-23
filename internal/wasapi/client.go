@@ -390,8 +390,7 @@ func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layo
 // SupportedRates returns the standard rates, in ascending order, at which the
 // endpoint takes the channel count and sample format in exclusive mode. There is
 // at least one when err is nil: an endpoint that takes none gives a
-// *BadFormatError with Rate 0. The channel count must fit the 16 bits it has in
-// the format header.
+// *BadFormatError with Rate 0.
 func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
 	return supportedRates(c, channels, sf)
 }
@@ -401,6 +400,10 @@ func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
 // would shorten the list, so the answer is confirmed like a refusal: with the last
 // header the endpoint took, or with its default format when it took none.
 func supportedRates(p formatProber, channels int, sf SampleFormat) ([]int, error) {
+	if channels < 1 || channels > math.MaxUint16 {
+		// As in findFormat: the header would ask for another count.
+		return nil, &BadFormatError{Channels: channels, Format: sf}
+	}
 	layouts := usualLayouts(channels, sf)
 	raw := p.defaultFormat()
 	def := parseDeviceFormat(raw)
