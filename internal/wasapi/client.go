@@ -5,6 +5,7 @@ package wasapi
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -258,6 +259,10 @@ var errRefused = errors.New("wasapi: format refused")
 // (*BadRateError with the working range), otherwise the channel/format combo is
 // unsupported (*BadFormatError).
 func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveFormatExtensible, error) {
+	if channels < 1 || channels > math.MaxUint16 {
+		// The header holds the count in 16 bits, so it would ask for another one.
+		return nil, &BadFormatError{Rate: rate, Channels: channels, Format: sf}
+	}
 	layouts := usualLayouts(channels, sf)
 	f, err := firstAccepted(p, rate, channels, sf, layouts)
 	if !errors.Is(err, errRefused) {

@@ -125,6 +125,16 @@ func TestFindFormatTakesInvalidArgAsRefusal(t *testing.T) {
 	}
 }
 
+func TestFindFormatRejectsChannelsOutsideHeader(t *testing.T) {
+	for _, channels := range []int{-1, 0, 65536 + 2} {
+		e := &fakeEndpoint{t: t, channels: 2, sf: SampleS16, accepts: []layout{{validBits: 16}}, rates: []int{48000}}
+		_, err := findFormat(e, 48000, channels, SampleS16)
+		if _, ok := errors.AsType[*BadFormatError](err); !ok || e.queries != 0 {
+			t.Errorf("%d channels: err = %v after %d queries, want *BadFormatError after none", channels, err, e.queries)
+		}
+	}
+}
+
 func TestFindFormatErrors(t *testing.T) {
 	// 24 valid bits in 32, stereo, at 44.1, 48 and 96 kHz.
 	endpoint := func(t *testing.T) *fakeEndpoint {
