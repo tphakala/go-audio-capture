@@ -21,7 +21,7 @@ const queueCreep = 1000
 // can be off by a period, the step in which some drivers report their position, and by
 // the best wake-up latency. A pause longer than the buffer reads as the buffer. When
 // the device stops delivering without an error yet, that time reads as queued until the
-// stream recovers or for about a second after delivery goes on. Time the system spends
+// stream recovers or is measured again after delivery goes on. Time the system spends
 // suspended is not counted, so the frames of a Read that a suspend interrupted, and on
 // a device that resumes in place the audio still in the buffer, were captured before
 // the suspend and their dates come out late by the length of the suspend. The time from
