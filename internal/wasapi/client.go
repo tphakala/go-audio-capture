@@ -315,7 +315,7 @@ func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveForma
 	if !errors.Is(err, errRefused) {
 		return f, err
 	}
-	rates, err := acceptedRates(p, channels, sf, append(layouts, extra...))
+	rates, _, err := acceptedRates(p, channels, sf, append(layouts, extra...))
 	if err != nil {
 		return nil, err
 	}
@@ -371,20 +371,20 @@ func firstAccepted(p formatProber, rate, channels int, sf SampleFormat, layouts 
 }
 
 // acceptedRates returns the standard rates, in ascending order, at which the
-// endpoint takes any of the layouts. It is empty when there is none.
-func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layout) ([]int, error) {
-	var rates []int
+// endpoint takes any of the layouts, and the last header it took. Both are empty
+// when there is none.
+func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layout) (rates []int, last *waveFormatExtensible, err error) {
 	for _, r := range standardRates {
-		_, err := firstAccepted(p, r, channels, sf, layouts)
+		f, err := firstAccepted(p, r, channels, sf, layouts)
 		if errors.Is(err, errRefused) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		rates = append(rates, r)
+		rates, last = append(rates, r), f
 	}
-	return rates, nil
+	return rates, last, nil
 }
 
 // SupportedRates returns the standard rates, in ascending order, at which the
@@ -397,17 +397,20 @@ func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
 }
 
 // supportedRates asks for every layout findFormat would try, at each standard
-// rate. The answer is confirmed like a refusal (confirmRefusal), because an
-// endpoint unplugged during the sweep refuses the remaining rates, which would
-// shorten the list.
+// rate. An endpoint unplugged during the sweep refuses the remaining rates, which
+// would shorten the list, so the answer is confirmed like a refusal: with the last
+// header the endpoint took, or with its default format when it took none.
 func supportedRates(p formatProber, channels int, sf SampleFormat) ([]int, error) {
 	layouts := usualLayouts(channels, sf)
 	raw := p.defaultFormat()
 	def := parseDeviceFormat(raw)
 	layouts = append(layouts, extraLayouts(channels, sf, layouts, &def)...)
-	rates, err := acceptedRates(p, channels, sf, layouts)
+	rates, last, err := acceptedRates(p, channels, sf, layouts)
 	if err != nil {
 		return nil, err
+	}
+	if last != nil {
+		raw = unsafe.Slice((*byte)(unsafe.Pointer(last)), unsafe.Sizeof(*last))
 	}
 	if err := confirmRefusal(p, raw, nil); err != nil {
 		return nil, err

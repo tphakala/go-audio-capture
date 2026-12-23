@@ -430,7 +430,7 @@ func TestSupportedRates(t *testing.T) {
 		name    string
 		sf      SampleFormat
 		accepts []layout
-		def     layout // spelling of the default format
+		def     layout // spelling of the default format, none when zero
 		rates   []int
 		// See fakeEndpoint.
 		removedAt, inactiveAt int
@@ -441,11 +441,15 @@ func TestSupportedRates(t *testing.T) {
 		{"nothing accepted", SampleS32, nil, s32, nil, 0, 0, &BadFormatError{Channels: 2, Format: SampleS32}},
 		// The endpoint takes 44.1 kHz at query 17 and refuses everything after it.
 		{"unplugged in the sweep", SampleS32, []layout{s32}, s32, []int{44100, 48000}, 18, 2, ErrDeviceGone},
+		{"unplugged in the sweep, no default format", SampleS32, []layout{s32}, layout{}, []int{44100, 48000}, 18, 1, ErrDeviceGone},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := &fakeEndpoint{t: t, channels: 2, sf: tt.sf, accepts: tt.accepts, rates: tt.rates,
-				blob: formatBlob(2, tt.sf, tt.def), removedAt: tt.removedAt, inactiveAt: tt.inactiveAt}
+				removedAt: tt.removedAt, inactiveAt: tt.inactiveAt}
+			if tt.def != (layout{}) {
+				e.blob = formatBlob(2, tt.sf, tt.def)
+			}
 			got, err := supportedRates(e, 2, tt.sf)
 			if !errors.Is(err, tt.wantErr) && !reflect.DeepEqual(err, tt.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tt.wantErr)
