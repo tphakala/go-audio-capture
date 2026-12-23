@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 )
 
 // hrAlreadyInitialized is AUDCLNT_E_ALREADY_INITIALIZED.
@@ -122,5 +123,25 @@ func TestInitializeStream(t *testing.T) {
 				t.Errorf("period = %d, want that of the last Initialize", period)
 			}
 		})
+	}
+}
+
+func TestGranted(t *testing.T) {
+	for _, tt := range []struct {
+		period int64
+		frames uint32
+		want   Negotiated
+	}{
+		// The HD Audio class driver: its default period is 448 frames at 44.1 kHz.
+		{101_587, 96256, Negotiated{PeriodFrames: 488, Periods: 197, BufferFrames: 96256}},
+		{100_000, 1024, Negotiated{PeriodFrames: 480, Periods: 2, BufferFrames: 1024}},
+		{400_000, 480, Negotiated{PeriodFrames: 1920, Periods: 1, BufferFrames: 480}},
+	} {
+		c := &Client{}
+		c.granted(Negotiated{Rate: 48000}, tt.period, tt.frames)
+		tt.want.Rate = 48000
+		if c.neg != tt.want || c.period != time.Duration(tt.period)*100 {
+			t.Errorf("period %d, %d frames: %+v with a period of %v, want %+v", tt.period, tt.frames, c.neg, c.period, tt.want)
+		}
 	}
 }

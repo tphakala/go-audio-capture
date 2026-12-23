@@ -168,15 +168,16 @@ func (c *Client) Negotiate(rate, channels int, sf SampleFormat, g Geometry) (Neg
 	if err != nil {
 		return Negotiated{}, err
 	}
-	// No call reports the period. A packet holds the period rounded to frames on
-	// every driver measured.
-	periodFrames := framesIn(period, rate)
-	c.period = time.Duration(period) * 100
-	c.neg = Negotiated{
-		Rate: rate, Channels: channels, Bits: sf.Bits(), ValidBits: int(format.wValidBitsPerSample),
-		PeriodFrames: periodFrames, Periods: max(int(frames)/periodFrames, 1), BufferFrames: int(frames),
-	}
+	c.granted(Negotiated{Rate: rate, Channels: channels, Bits: sf.Bits(), ValidBits: int(format.wValidBitsPerSample)}, period, frames)
 	return c.neg, nil
+}
+
+// granted completes neg with the period and the buffer the endpoint took. No call reports
+// the period. A packet holds the period rounded to frames on every driver measured.
+func (c *Client) granted(neg Negotiated, period int64, frames uint32) {
+	neg.PeriodFrames, neg.BufferFrames = framesIn(period, neg.Rate), int(frames)
+	neg.Periods = max(neg.BufferFrames/neg.PeriodFrames, 1)
+	c.neg, c.period = neg, time.Duration(period)*100
 }
 
 // formatOpener is the part of Client that openFormat drives.

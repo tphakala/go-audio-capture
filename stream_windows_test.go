@@ -403,6 +403,55 @@ func TestOpenAsksForGeometry(t *testing.T) {
 	}
 }
 
+// TestCaptureFromDefaultEndpoint opens a real one, because nothing else shows that
+// Initialize and Start agree about the mode of the stream, or that a Config reaches
+// Initialize. It skips where there is none that takes the format, as on GitHub's Windows
+// runners.
+func TestCaptureFromDefaultEndpoint(t *testing.T) {
+	const second = 48000
+	open := func(c Config) (Negotiated, error) {
+		s, err := Open(c)
+		if err != nil {
+			return Negotiated{}, err
+		}
+		defer func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+		n := s.Negotiated()
+		if err := s.Start(); err != nil {
+			t.Fatalf("Start with %+v: %v", n, err)
+		}
+		buf := make([]byte, 4*n.PeriodFrames)
+		for got := 0; got < 3*n.PeriodFrames; {
+			frames, err := s.Read(buf)
+			if err != nil {
+				t.Fatalf("Read with %+v: %v", n, err)
+			}
+			got += frames
+		}
+		return n, nil
+	}
+	cfg := Config{Rate: second, Channels: 2, Format: FormatS16LE}
+	long, err := open(cfg)
+	_, badFormat := errors.AsType[*BadFormatError](err)
+	_, badRate := errors.AsType[*BadRateError](err)
+	if badFormat || badRate || errors.Is(err, ErrDeviceGone) || errors.Is(err, ErrDeviceInUse) ||
+		errors.Is(err, ErrExclusiveNotAllowed) || errors.Is(err, ErrAccessDenied) {
+		t.Skipf("no endpoint to capture from: %v", err)
+	}
+	cfg.BufferFrames = second / 4
+	short, err2 := open(cfg)
+	if err := errors.Join(err, err2); err != nil {
+		t.Fatal(err)
+	}
+	if short.BufferFrames >= second/2 || long.BufferFrames < short.BufferFrames {
+		t.Errorf("granted %d frames of buffer for %d and %d by default", short.BufferFrames, cfg.BufferFrames, long.BufferFrames)
+	}
+	t.Logf("default %+v, short %+v", long, short)
+}
+
 func TestOpenDevicePassesEndpointID(t *testing.T) {
 	prev := openEndpoint
 	t.Cleanup(func() { openEndpoint = prev })
