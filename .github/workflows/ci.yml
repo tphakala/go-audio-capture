@@ -115,6 +115,14 @@ jobs:
       - name: Test with race detector
         run: go test -race ./...
 
+      # windows/386 has no backend, so this runs the tests of the stubs. gac-rec does
+      # not build there. No -race: the race detector is not supported on 386.
+      - name: Test (windows/386, platform stubs)
+        env:
+          GOARCH: '386'
+          CGO_ENABLED: '0'
+        run: go test .
+
   vet:
     name: Vet
     runs-on: ubuntu-latest
@@ -132,6 +140,9 @@ jobs:
             goarch: '386'
           - goos: windows
             goarch: amd64
+          # No backend: type-checks the stubs of the other platforms.
+          - goos: darwin
+            goarch: arm64
     steps:
       - name: Checkout code
         uses: actions/checkout@v7

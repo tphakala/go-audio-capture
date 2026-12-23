@@ -199,7 +199,7 @@ The project targets the latest stable Go release and the latest tooling, not the
 
 ```
 task check        # full local gate: cross-builds (amd64/arm64/arm/386/riscv64/loong64, CGO off),
-                  # vet (4 arches), golangci-lint, gofmt, race tests, GOARCH=386 test run
+                  # vet (4 arches, and darwin and windows/386 for the stubs), golangci-lint, gofmt, race tests, GOARCH=386 test run
 task test:race    # go test -race ./...
 task test:ilp32   # whole suite as 386 binaries (needs 32-bit exec on an x86_64 host)
 task lint
