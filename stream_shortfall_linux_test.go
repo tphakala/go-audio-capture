@@ -15,7 +15,7 @@ import (
 
 const (
 	shortfallRate   = 48000
-	shortfallPeriod = 960 // 20 ms at 48 kHz; the fakes grant 4 of these when a test leaves the geometry open
+	shortfallPeriod = 960 // 20 ms at 48 kHz, the default; the fakes grant 100 of these when a test leaves the geometry open
 	nsPerSec        = int64(time.Second)
 )
 
@@ -126,8 +126,8 @@ func TestShortfallSlowDeviceFlagsWithTypedError(t *testing.T) {
 	if se.Rate != shortfallRate || se.Window < 2*time.Second || se.Window > 2070*time.Millisecond { // a read takes 31 ms
 		t.Errorf("Rate, Window = %d, %v, want %d, 2s and at most two reads more", se.Rate, se.Window, shortfallRate)
 	}
-	if se.PeriodFrames != 960 || se.Periods != 4 || se.BufferFrames != 3840 {
-		t.Errorf("geometry = %d x %d, buffer %d, want the negotiated 960 x 4, 3840", se.PeriodFrames, se.Periods, se.BufferFrames)
+	if se.PeriodFrames != 960 || se.Periods != 100 || se.BufferFrames != 96000 {
+		t.Errorf("geometry = %d x %d, buffer %d, want the negotiated 960 x 100, 96000", se.PeriodFrames, se.Periods, se.BufferFrames)
 	}
 	if se.Expected <= se.Delivered || se.Delivered <= 0 {
 		t.Errorf("Expected %d, Delivered %d: want 0 < Delivered < Expected", se.Expected, se.Delivered)
@@ -294,7 +294,7 @@ func TestShortfallCountsRunTimeOnly(t *testing.T) {
 		{"suspend, resumed in place", suspend, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			s, r, buf := newShortfallRing(t, 0, 0, shortOffset)
+			s, r, buf := newShortfallRing(t, shortfallPeriod, 4, shortOffset)
 			r.resumes = tt.resumes
 			if err := readFor(r.c, s, buf, 1500*time.Millisecond); err != nil {
 				t.Fatalf("flagged inside the first window: %v", err)
@@ -340,7 +340,7 @@ func TestShortfallUnknownStopDropsOnlyItsRun(t *testing.T) {
 		{"stall", func(r *ringPCM) { r.stalled = r.c.now }},
 	} {
 		t.Run(tt.name+"/short device", func(t *testing.T) {
-			s, r, buf := newShortfallRing(t, 0, 0, shortOffset)
+			s, r, buf := newShortfallRing(t, shortfallPeriod, 4, shortOffset)
 			run := func(d time.Duration) {
 				t.Helper()
 				if err := readFor(r.c, s, buf, d); err != nil {
@@ -364,7 +364,7 @@ func TestShortfallUnknownStopDropsOnlyItsRun(t *testing.T) {
 			}
 		})
 		t.Run(tt.name+"/healthy device, consumer behind", func(t *testing.T) {
-			s, r, buf := newShortfallRing(t, 0, 0, 0)
+			s, r, buf := newShortfallRing(t, shortfallPeriod, 4, 0)
 			for range 200 {
 				for range 3 {
 					if _, err := s.Read(buf); err != nil {
@@ -399,7 +399,7 @@ func TestShortfallPauseLongerThanBufferDoesNotFlag(t *testing.T) {
 		}
 		return healthy()
 	}
-	s, buf := newShortfallStream(t, fp, 0, 0)
+	s, buf := newShortfallStream(t, fp, shortfallPeriod, 4)
 	if err := readFor(c, s, buf, 60*time.Second); err != nil {
 		t.Fatalf("Read with periodic consumer stalls flagged: %v", err)
 	}
@@ -545,8 +545,8 @@ func TestShortfallGivesUpOnALateStatus(t *testing.T) {
 
 func TestShortfallWindowCoversLongPeriods(t *testing.T) {
 	// One period may be missing from the count, so a 200 ms period needs 4 s for that
-	// to stay at half the tolerance.
-	s, _, _ := newShortfallRing(t, 9600, 10, 0)
+	// to stay at half the tolerance. The device grants it although 20 ms were asked for.
+	s, _ := newShortfallStream(t, &fakePCM{grants: 9600}, shortfallPeriod, 10)
 	if want := 4 * nsPerSec; s.window != want {
 		t.Errorf("window = %v, want %v", time.Duration(s.window), time.Duration(want))
 	}
@@ -626,7 +626,7 @@ func TestShortfallWindowRestartsAfterEachEvaluation(t *testing.T) {
 // TestShortfallJudgesEachRunOnce is the same for the runs that overruns ended, and
 // for the slack their stops add: neither may carry over into the next window.
 func TestShortfallJudgesEachRunOnce(t *testing.T) {
-	s, r, buf := newShortfallRing(t, 0, 0, 0)
+	s, r, buf := newShortfallRing(t, shortfallPeriod, 4, 0)
 	phase := func(d int64) error { // ends with an overrun
 		for end := r.c.now + d; r.c.now < end; {
 			if err := readFor(r.c, s, buf, 500*time.Millisecond); err != nil {

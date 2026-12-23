@@ -49,7 +49,7 @@ type ringPCM struct {
 func (r *ringPCM) rate() int64 { return shortfallRate + r.rateOffset }
 
 // ring is the buffer Negotiate granted, in frames.
-func (r *ringPCM) ring() int64 { return int64(r.gotPeriodFrames) * int64(r.gotPeriods) }
+func (r *ringPCM) ring() int64 { return int64(r.gotBuffer) }
 
 // ringFrames is the ring of newRingStream (960 x 4 at 48 kHz).
 const ringFrames = 4 * shortfallPeriod
@@ -207,11 +207,11 @@ func (r *ringPCM) Status() (alsa.Status, error) {
 	return st, nil
 }
 
-// newRingStream opens and starts a stream on a fresh ringPCM, which grants 960 x 4 at
-// 48 kHz when the geometry is left open, and a fake clock.
+// newRingStream opens and starts a stream of 960 x 4 at 48 kHz on a fresh ringPCM and a
+// fake clock.
 func newRingStream(t *testing.T) (*Stream, *ringPCM) {
 	t.Helper()
-	s, r, _ := newShortfallRing(t, 0, 0, 0)
+	s, r, _ := newShortfallRing(t, shortfallPeriod, 4, 0)
 	return s, r
 }
 

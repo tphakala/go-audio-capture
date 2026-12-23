@@ -58,10 +58,28 @@ func TestOpenRaisesGeometryBelowFloor(t *testing.T) {
 			if gf != tt.wantFrames || gn != tt.wantN {
 				t.Errorf("Negotiate got %d x %d, want %d x %d", gf, gn, tt.wantFrames, tt.wantN)
 			}
-			if neg.PeriodFrames != tt.wantFrames || neg.Periods != tt.wantN {
-				t.Errorf("Negotiated %d x %d, want %d x %d", neg.PeriodFrames, neg.Periods, tt.wantFrames, tt.wantN)
+			granted := tt.wantN
+			if tt.periods == 0 { // as many as 2 s need
+				granted = 2 * tt.rate / tt.wantFrames
+			}
+			if neg.PeriodFrames != tt.wantFrames || neg.Periods != granted {
+				t.Errorf("Negotiated %d x %d, want %d x %d", neg.PeriodFrames, neg.Periods, tt.wantFrames, granted)
 			}
 		})
+	}
+}
+
+func TestOpenReportsTheGrantedPeriod(t *testing.T) {
+	// HD Audio takes periods in multiples of 128 bytes, so it grants 896 frames for the
+	// 882 that 20 ms are at 44.1 kHz.
+	defer swapOpenPCM(&fakePCM{grants: 896})()
+	s, err := Open(Config{Device: hwAddrCard1, Rate: 44100, Channels: 2, Format: FormatS16LE})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if n := s.Negotiated(); n.PeriodFrames != 896 || n.Periods != 99 || n.BufferFrames != 88704 {
+		t.Errorf("Negotiated = %d x %d, buffer %d, want 896 x 99, 88704", n.PeriodFrames, n.Periods, n.BufferFrames)
 	}
 }
 
