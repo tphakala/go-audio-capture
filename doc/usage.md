@@ -125,7 +125,7 @@ Both return:
 - on Linux, `ErrDeviceInUse` when another process holds the device (`ErrDeviceGone` if the busy card is no longer the unit a stable id resolved to);
 - `*BadFormatError` when the hardware cannot do the channel and format combination at any rate (on Windows, at any standard rate and the rate of its default format: `Open` can still work at another one). On Linux `MinChannels` and `MaxChannels` carry the accepted range as bounds only: a device taking 1, 2 or 8 channels reports 1..8;
 - `*ConfigError` for a channel count out of range, and on Windows for `FormatS24LE`;
-- `*BadDeviceError` for a malformed id and, on Windows, for the id of a playback endpoint;
+- `*BadDeviceError` for a malformed id and, on Windows, for the id of a playback endpoint (Windows checks only the beginning of an id, so one that was cut off is `ErrDeviceGone`);
 - on Linux, `*AmbiguousDeviceError` when several units report the serial in the id;
 - `ErrDeviceGone` when the device is missing or was removed during the query, or the Windows audio service is not running (on Linux, [unplug during a call](errors.md#unplug-during-a-call-linux) covers a removal still in progress);
 - on Windows, `ErrExclusiveNotAllowed` when exclusive access is disabled for the endpoint;
