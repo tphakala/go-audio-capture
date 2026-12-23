@@ -140,6 +140,22 @@ func TestFindFormat(t *testing.T) {
 	}
 }
 
+// A default format longer than the header struct still shows its mask and valid
+// bits, although it cannot be passed to the driver.
+func TestFindFormatReadsLongDefaultFormat(t *testing.T) {
+	want := layout{validBits: 16, mask: 0x107}
+	e := &fakeEndpoint{t: t, channels: 4, sf: SampleS16, accepts: []layout{want}, rates: []int{48000},
+		blob: formatBlob(4, SampleS16, want)}
+	e.blob[16]++ // cbSize past the end of the struct
+	f, err := findFormat(e, 48000, 4, SampleS16)
+	if err != nil {
+		t.Fatalf("findFormat: %v", err)
+	}
+	if got := spelling(f); got != want {
+		t.Errorf("header = %+v, want %+v", got, want)
+	}
+}
+
 func TestFindFormatTakesInvalidArgAsRefusal(t *testing.T) {
 	want := layout{validBits: 24, mask: 0x3}
 	e := &fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{want}, rates: []int{48000},
