@@ -150,16 +150,12 @@ func Open(id string) (*Client, error) {
 // wrapped HRESULT for exclusive-disallowed / access-denied / device-in-use /
 // device-gone). findFormat picks the valid bits, channel mask and header form, and
 // ValidBits reports the width. On success the endpoint is initialized event-driven
-// and prepared; call Start. On error the Client may hold partially initialized state; the caller
-// must still call Close (idempotent) to release it. The sole caller (the public
-// Stream) does this.
+// and prepared; call Start. On error the Client may hold partially initialized
+// state; the caller must still call Close (idempotent) to release it. The sole
+// caller (the public Stream) does this.
 func (c *Client) Negotiate(rate, channels int, sf SampleFormat) (Negotiated, error) {
-	format, err := findFormat(c, rate, channels, sf)
+	format, err := openFormat(c, rate, channels, sf)
 	if err != nil {
-		return Negotiated{}, err
-	}
-
-	if err := initializeStream(c, format); err != nil {
 		return Negotiated{}, err
 	}
 
@@ -193,6 +189,25 @@ func (c *Client) Negotiate(rate, channels int, sf SampleFormat) (Negotiated, err
 		PeriodFrames: bufFrames, Periods: 1, BufferFrames: bufFrames,
 	}
 	return c.neg, nil
+}
+
+// formatOpener is the part of Client that openFormat drives.
+type formatOpener interface {
+	formatProber
+	streamInitializer
+}
+
+// openFormat initializes the stream with the header findFormat picks for the
+// request, and returns that header.
+func openFormat(c formatOpener, rate, channels int, sf SampleFormat) (*waveFormatExtensible, error) {
+	f, err := findFormat(c, rate, channels, sf)
+	if err != nil {
+		return nil, err
+	}
+	if err := initializeStream(c, f); err != nil {
+		return nil, err
+	}
+	return f, nil
 }
 
 // streamInitializer is the part of Client that initializeStream drives, so its

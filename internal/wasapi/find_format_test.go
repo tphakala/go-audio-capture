@@ -286,6 +286,28 @@ func TestFindFormatConfirmsRefusal(t *testing.T) {
 	})
 }
 
+// fakeOpener answers the format search and Initialize.
+type fakeOpener struct {
+	fakeEndpoint
+	fakeInitializer
+}
+
+// Initialize gets the header the search found, the first one the endpoint takes.
+func TestOpenFormat(t *testing.T) {
+	want := layout{validBits: 24, mask: 0x3}
+	c := &fakeOpener{
+		fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{want}, rates: []int{48000}},
+		fakeInitializer{defPer: 100_000, hrs: []hresult{sOK}},
+	}
+	f, err := openFormat(c, 48000, 2, SampleS32)
+	if err != nil {
+		t.Fatalf("openFormat: %v", err)
+	}
+	if len(c.headers) != 1 || spelling(&c.headers[0]) != want || *f != c.headers[0] {
+		t.Errorf("headers of Initialize = %+v, returned %+v, want one with %+v", c.headers, *f, want)
+	}
+}
+
 // The default format is a user setting, so an endpoint that takes a usual layout
 // must open the same whatever it is set to.
 func TestDefaultFormatDoesNotDecide(t *testing.T) {
