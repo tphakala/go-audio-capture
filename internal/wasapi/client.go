@@ -154,8 +154,9 @@ func Open(id string) (*Client, error) {
 // (idempotent), and may call nothing else. The sole caller (the public Stream)
 // does this.
 //
-// Do not call it while SupportedRates runs: it can replace the IAudioClient that the
-// query uses.
+// Call it once, before another goroutine uses the Client: it holds c.mu to the end,
+// so a Read, Start or Close would wait for the whole search, and it can replace the
+// IAudioClient that a SupportedRates in progress uses.
 func (c *Client) Negotiate(rate, channels int, sf SampleFormat) (Negotiated, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
