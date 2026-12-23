@@ -155,18 +155,19 @@ func (r *ringPCM) ReadI(_ []byte, frames int) (int, error) {
 		return 0, r.stopErr
 	}
 	// As __snd_pcm_lib_xfer does it: copy what is there, sleep until a period more is, or
-	// the rest that is needed, and go on. What came after the last copy stays in the ring
-	// when the wait times out, and frames that were copied are a short success.
-	n := min(r.avail(), int64(frames))
+	// the rest that is needed, and go on. The device wakes the reader at the end of a period.
+	// What came after the last copy stays in the ring when the wait times out, and frames
+	// that were copied are a short success.
+	n, period := min(r.avail(), int64(frames)), int64(r.gotPeriodFrames)
 	for n < int64(frames) {
-		need := min(int64(frames)-n, int64(r.gotPeriodFrames))
-		wake := max(r.ready(r.read+n+need), r.c.now)
+		need := min(int64(frames)-n, period)
+		wake := max(r.ready((r.read+n+need+period-1)/period*period), r.c.now)
 		if r.stalled != 0 && wake > r.stalled || wake-r.c.now > r.readTimeout() {
 			r.c.now += r.readTimeout()
 			break
 		}
 		r.c.now = wake
-		n += need
+		n = min(r.avail(), int64(frames))
 	}
 	if n == 0 {
 		return 0, unix.EIO
