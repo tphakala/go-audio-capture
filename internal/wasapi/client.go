@@ -259,11 +259,10 @@ func (g Geometry) bufferFor(own, period int64, rate int) int64 {
 //
 //   - A period the endpoint does not take at this format is doubled.
 //   - A buffer size error can mean too many periods. If the caller left the period open,
-//     the same buffer is tried with one so long that mostPeriods of them hold it. If
-//     that does not help either, or the caller chose the period, the buffer goes down to
-//     mostPeriods of the endpoint's or the caller's period.
-//   - After that, and without the memory for the buffer, it is halved until 2 periods
-//     are left.
+//     the same buffer is tried with one so long that mostPeriods of them hold it.
+//   - After that the buffer is halved until 2 periods are left, with a stop at mostPeriods
+//     of the endpoint's or the caller's period, where a longer one is given up.
+//   - Without the memory for the buffer it is halved as well.
 //
 // Every retry needs a fresh IAudioClient, because one that failed Initialize cannot be
 // initialized again. The last refusal is a *GeometryError.
@@ -287,6 +286,8 @@ func initializeStream(c streamInitializer, f *waveFormatExtensible, g Geometry) 
 		switch {
 		case !hr.failed():
 			return period, nil
+		case period != own && tooLong && buffer/2 > mostPeriods*own:
+			limit = buffer / 2
 		case period != own && (tooLong || hr == hrInvalidDevicePeriod):
 			period, limit = own, mostPeriods*own
 		case hr == hrInvalidDevicePeriod && own < longestPeriod:
@@ -295,7 +296,7 @@ func initializeStream(c streamInitializer, f *waveFormatExtensible, g Geometry) 
 		case hr == hrBufferSizeError && buffer > mostPeriods*own && g.PeriodFrames == 0:
 			period = (buffer/mostPeriods/periodStep + 1) * periodStep
 		case hr == hrBufferSizeError && buffer > mostPeriods*own:
-			limit = mostPeriods * own
+			limit = max(buffer/2, mostPeriods*own)
 		case tooLong && buffer > 2*own:
 			limit = max(buffer/2, 2*own)
 		default:

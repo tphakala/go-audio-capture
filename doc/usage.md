@@ -87,7 +87,7 @@ The driver's buffer goes on filling while your reader is held up, for example by
 Not every device takes 2 s:
 
 - HD Audio on Linux takes at most 32 periods, 640 ms at the default period. Set a longer `PeriodFrames` for more.
-- The Windows driver for USB Audio 1.0 takes fewer than 64 periods, so `Open` asks it for fewer and longer ones, 50 of 40 ms for 2 s. With `PeriodFrames` set it asks for 63 of those at most.
+- The Windows driver for USB Audio 1.0 takes fewer than 64 periods, so `Open` asks it for fewer and longer ones, 50 of 40 ms for 2 s. With `PeriodFrames` set the buffer is 63 of those at most.
 - Old kernels and some Linux drivers limit the buffer in bytes, which matters at high rates and channel counts.
 - When a driver refuses the buffer, mostly because it cannot allocate it, `Open` halves it until it fits, on Linux down to `Periods` (4 when that is 0).
 
