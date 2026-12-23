@@ -35,9 +35,10 @@ var openRateEndpoint = func(id string) (rateEndpoint, error) {
 // the endpoint is opened. An endpoint that is missing or removed during the query,
 // or a stopped audio service, yields ErrDeviceGone, an id that Windows does not take
 // for an endpoint id, or that names a playback endpoint, *BadDeviceError, and an
-// endpoint with exclusive access disabled ErrExclusiveNotAllowed. When the endpoint
-// refuses a format it took, but stays present, the list could be short, and an error
-// that names IsFormatSupported is returned instead.
+// endpoint with exclusive access disabled ErrExclusiveNotAllowed. An endpoint that
+// stays present but contradicts itself when it is asked again (it refuses a format it
+// took, or takes its default format only after a refusal) could give a short list, so
+// an error that names IsFormatSupported is returned instead.
 func SupportedRates(device string, channels int, format Format) (RateSupport, error) {
 	sf, err := validateLayout(channels, format)
 	if err != nil {
