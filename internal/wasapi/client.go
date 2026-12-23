@@ -280,15 +280,15 @@ func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveForma
 }
 
 // firstAccepted returns the header of the first layout the endpoint takes, or
-// errRefused. An HRESULT that is no answer to the question, such as a lost device,
-// ends the search and is returned.
+// errRefused. An HRESULT that is neither S_OK nor a refusal, such as a lost
+// device, ends the search and is returned.
 func firstAccepted(p formatProber, rate, channels int, sf SampleFormat, layouts []layout) (*waveFormatExtensible, error) {
 	for _, l := range layouts {
 		f := pcmFormat(rate, channels, sf, l)
 		switch hr := p.isFormatSupported(f); hr {
 		case sOK:
 			return f, nil
-		case sFALSE, hrUnsupportedFormat:
+		case sFALSE, hrUnsupportedFormat, hrInvalidArg:
 		default:
 			return nil, &hresultError{Op: "IsFormatSupported", HR: hr}
 		}

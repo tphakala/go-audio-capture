@@ -19,8 +19,9 @@ type fakeEndpoint struct {
 	sf       SampleFormat
 	accepts  []layout // plainHeader for the plain form
 	rates    []int
-	blob     []byte // the default format
-	failAt   int    // the query (from 1) that finds the device gone, 0 for none
+	blob     []byte  // the default format
+	failAt   int     // the query (from 1) that hr answers, 0 for none
+	hr       hresult // what query failAt returns
 
 	queries, reads int
 }
@@ -46,7 +47,7 @@ func (e *fakeEndpoint) isFormatSupported(f *waveFormatExtensible) hresult {
 		e.t.Errorf("query %d deviates from %d ch %v: %+v", e.queries, e.channels, e.sf, *f)
 	}
 	if e.queries == e.failAt {
-		return hrDeviceInvalidated
+		return e.hr
 	}
 	if slices.Contains(e.rates, int(f.nSamplesPerSec)) && slices.Contains(e.accepts, spelling(f)) {
 		return sOK
@@ -111,6 +112,19 @@ func TestFindFormat(t *testing.T) {
 	}
 }
 
+func TestFindFormatTakesInvalidArgAsRefusal(t *testing.T) {
+	want := layout{validBits: 24, mask: 0x3}
+	e := &fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{want}, rates: []int{48000},
+		failAt: 1, hr: 0x80070057}
+	f, err := findFormat(e, 48000, 2, SampleS32)
+	if err != nil {
+		t.Fatalf("findFormat: %v", err)
+	}
+	if got := spelling(f); got != want {
+		t.Errorf("header = %+v, want %+v", got, want)
+	}
+}
+
 func TestFindFormatErrors(t *testing.T) {
 	// 24 valid bits in 32, stereo, at 44.1, 48 and 96 kHz.
 	endpoint := func(t *testing.T) *fakeEndpoint {
@@ -147,7 +161,7 @@ func TestFindFormatErrors(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			e := endpoint(t)
-			e.failAt = tt.failAt
+			e.failAt, e.hr = tt.failAt, hrDeviceInvalidated
 			_, err := findFormat(e, 192000, 2, SampleS32)
 			if !errors.Is(err, ErrDeviceGone) {
 				t.Errorf("err = %v, want ErrDeviceGone", err)

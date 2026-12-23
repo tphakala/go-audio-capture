@@ -123,6 +123,8 @@ func (h hresult) name() string {
 		return "AUDCLNT_E_RESOURCES_INVALIDATED"
 	case hrAccessDenied:
 		return "E_ACCESSDENIED"
+	case hrInvalidArg:
+		return "E_INVALIDARG"
 	case hrRPCChangedMode:
 		return "RPC_E_CHANGED_MODE"
 	default:

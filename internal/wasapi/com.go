@@ -33,6 +33,9 @@ const (
 	// E_ACCESSDENIED: Initialize returns it when the microphone privacy setting
 	// keeps the application off the endpoint (Activate still succeeds).
 	hrAccessDenied hresult = 0x80070005
+	// E_INVALIDARG. IsFormatSupported documents it for a bad share mode, which is
+	// constant here, so from a driver it can only be about the format.
+	hrInvalidArg hresult = 0x80070057
 
 	// AUDCLNT_E_* values are MAKE_HRESULT(SEVERITY_ERROR, FACILITY_AUDCLNT=0x889, n),
 	// so the low byte is the audioclient.h ordinal n.

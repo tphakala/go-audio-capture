@@ -202,6 +202,7 @@ func TestHResultConstantValues(t *testing.T) {
 		{"AUDCLNT_E_INVALID_DEVICE_PERIOD", hrInvalidDevicePeriod, 0x88890020},
 		{"AUDCLNT_E_RESOURCES_INVALIDATED", hrResourcesInvalidated, 0x88890026},
 		{"E_ACCESSDENIED", hrAccessDenied, 0x80070005},
+		{"E_INVALIDARG", 0x80070057, 0x80070057},
 	}
 	for _, tt := range tests {
 		if uint32(tt.got) != tt.want {
