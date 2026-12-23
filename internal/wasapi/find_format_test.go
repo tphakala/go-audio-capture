@@ -183,8 +183,8 @@ func TestFindFormatErrors(t *testing.T) {
 	}
 }
 
-// The default format is a user setting, so it must not pick between the spellings
-// of an endpoint that takes several.
+// The default format is a user setting, so an endpoint that takes a usual layout
+// must open the same whatever it is set to.
 func TestDefaultFormatDoesNotDecide(t *testing.T) {
 	odd := layout{validBits: 16, mask: 0x5}
 	plainTag := formatBlob(2, SampleS16, odd)

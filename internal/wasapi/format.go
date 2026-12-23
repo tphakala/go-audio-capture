@@ -188,7 +188,7 @@ func usualLayouts(channels int, sf SampleFormat) []layout {
 // ones: those that take the valid bits or the mask from def, the endpoint's
 // default format, and then the plain header, which some drivers for one or two
 // channels need. def is a user setting, so its layouts come after the usual ones:
-// an endpoint that takes several spellings opens the same whatever it is set to.
+// an endpoint that takes a usual layout opens the same whatever it is set to.
 func extraLayouts(channels int, sf SampleFormat, usual []layout, def *waveFormatExtensible) []layout {
 	widths, masks := sf.validBits(), channelMasks(channels)
 	valid := def.wValidBitsPerSample
