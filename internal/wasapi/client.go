@@ -82,10 +82,11 @@ type Client struct {
 	carryBuf []byte
 	carryOff int
 
-	nextPos uint64  // monotonic high-water mark of delivered device frames, for overlap/gap detection
-	havePos bool    // whether nextPos has been seeded by the first packet
-	posLive bool    // whether devicePosition has demonstrated a forward advance (arms overlap-skip)
-	lastHR  hresult // what the last GetBuffer returned, for stallError
+	firstPos uint64  // devicePosition of the first packet
+	nextPos  uint64  // monotonic high-water mark of delivered device frames, for overlap/gap detection
+	havePos  bool    // whether nextPos has been seeded by the first packet
+	posLive  bool    // whether devicePosition has demonstrated a forward advance (arms overlap-skip)
+	lastHR   hresult // what the last GetBuffer returned, for stallError
 
 	// getPacketFn/releaseFn are the IAudioCaptureClient seam fill() drives, and
 	// stateFn is IMMDevice::GetState; production wires the real calls, tests
@@ -651,14 +652,16 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 	c.diag.record(pkt.devPos, pkt.frames, pkt.flags)
 
 	end := pkt.devPos + uint64(pkt.frames)
-	// A packet that extends past the high-water mark is a forward advance, which
-	// proves devicePosition is live and (stickily) arms overlap-skipping. This is
-	// evaluated BEFORE the skip so a packet that both advances and overlaps still
-	// gets its overlapping prefix skipped. Some drivers report a constant position
-	// (e.g. always 0): they never advance, posLive never arms, and every packet is
-	// delivered rather than being dropped as a false overlap (which would silence
-	// the stream).
-	if c.havePos && end > c.nextPos {
+	// A packet that begins later than the first one proves devicePosition is live and
+	// (stickily) arms overlap-skipping. This is evaluated BEFORE the skip so a packet
+	// that both advances and overlaps still gets its overlapping prefix skipped. Some
+	// drivers report a constant position (e.g. always 0): posLive never arms, whatever
+	// the length of the packets, and every packet is delivered rather than being dropped
+	// as a false overlap (which would silence the stream).
+	if !c.havePos {
+		c.firstPos = pkt.devPos
+	}
+	if pkt.devPos > c.firstPos {
 		c.posLive = true
 	}
 	// The DATA_DISCONTINUITY flag counts only while there is no live position to
