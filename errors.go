@@ -174,7 +174,7 @@ func (e *StallError) Unwrap() []error { return []error{ErrDeviceStalled, e.Err} 
 //
 // Rate, PeriodFrames, Periods and BufferFrames are the negotiated values. Window
 // is the run time that was judged, which can be spread over more wall-clock time:
-// at least 2 s, and 20 periods. Expected is the number of frames Window and Rate
+// at least 2 s, and 20 periods, moving on by half of that. Expected is the number of frames Window and Rate
 // imply, and Delivered is the number of frames counted for it: those Read returned,
 // and those still unread at its end and at an overrun or a suspend. Frames that already
 // waited when the check began can be among them. The check allows for a 10% tolerance

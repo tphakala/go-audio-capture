@@ -87,8 +87,8 @@ func TestQueuedFramesFollowsTheRing(t *testing.T) {
 			switch {
 			case truth == 0 || epoch && !blind && !late:
 				exactAt = r.c.now // what STATUS said, or the reader caught up
-			case epoch:
-				exactAt = -1 // an epoch without a good STATUS starts again from 0
+			case epoch || late:
+				exactAt = -1 // a STATUS that failed or came late says too little
 			}
 			epoch = false
 			low := int64(0)
@@ -103,43 +103,35 @@ func TestQueuedFramesFollowsTheRing(t *testing.T) {
 }
 
 func TestQueuedFramesOverLongRuns(t *testing.T) {
-	t.Run("a backlog that lasts is measured", func(t *testing.T) {
-		// A consumer that fell 1.5 s behind and then only keeps up.
-		s, r, buf := newShortfallRing(t, shortfallPeriod, 100, 0)
-		mustRead(t, s, buf)
-		r.c.now += 1500 * ms
-		for i, begin := int64(1), r.c.now; i <= 6050; i++ {
+	for _, tt := range []struct {
+		name  string
+		away  int64 // once, after the first Read
+		every int64 // how long the consumer then takes per period of 20 ms
+		rate  int64 // the device's, off the nominal one
+	}{
+		{"a backlog that lasts", 1500 * ms, 20 * ms, 0},
+		{"a small backlog that lasts", 150 * ms, 20 * ms, 0},
+		{"a consumer slightly too slow by its own clock", 0, 20 * ms * 10009 / 10000, 0},
+		{"a device slower than the creep allows", 0, 0, -72}, // 1500 ppm
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, r, buf := newShortfallRing(t, shortfallPeriod, 100, tt.rate)
 			mustRead(t, s, buf)
-			// The creep takes 1 ms per second off in between, and a window is 2 s long.
-			if q, truth := int64(s.QueuedFrames()), r.avail(); q > truth+2 || q < truth-framesIn(3*ms, shortfallRate) {
-				t.Fatalf("after %d s: QueuedFrames = %d, ring holds %d", i/50, q, truth)
+			r.c.now += tt.away
+			for i, begin := int64(1), r.c.now; i <= 60_000; i++ {
+				mustRead(t, s, buf)
+				// Up to 1000 ppm of a second are off either way in between.
+				if q, truth := int64(s.QueuedFrames()), r.avail(); q > truth+framesIn(2*ms, shortfallRate) || q < truth-framesIn(2*ms, shortfallRate) {
+					t.Fatalf("after %d s: QueuedFrames = %d, ring holds %d", i/50, q, truth)
+				}
+				r.c.now = max(r.c.now, begin+i*tt.every)
 			}
-			r.c.now = max(r.c.now, begin+i*20*ms)
-		}
-		if r.statuses > 62 {
-			t.Errorf("STATUS asked %d times in 121 s, want the first Read and one per 2 s window", r.statuses)
-		}
-	})
-	t.Run("a phantom backlog ends", func(t *testing.T) {
-		s, r := newRingStream(t)
-		r.rateOffset = -72 // 1500 ppm slow: more than the creep absorbs
-		buf := make([]byte, shortfallPeriod*s.frameBytes)
-		begin := r.c.now
-		var most int64
-		for r.c.now-begin < 120*nsPerSec {
-			mustRead(t, s, buf)
-			most = max(most, int64(s.QueuedFrames()))
-		}
-		// (1500 - 1000) ppm over 30 s is 720 frames; without the STATUS after that the
-		// phantom backlog keeps growing.
-		if most > 760 {
-			t.Errorf("largest QueuedFrames = %d, want at most 760", most)
-		}
-		if r.statuses > 5 {
-			t.Errorf("STATUS asked %d times in 120 s, want the first Read and one per 30 s", r.statuses)
-		}
-	})
-	t.Run("a new backlog after a long run is kept", func(t *testing.T) {
+			if r.statuses > 1202 {
+				t.Errorf("STATUS asked %d times in 1200 s, want the first Read and one per second", r.statuses)
+			}
+		})
+	}
+	t.Run("a new backlog after a long run", func(t *testing.T) {
 		s, r := newRingStream(t)
 		buf := make([]byte, shortfallPeriod*s.frameBytes)
 		begin := r.c.now
@@ -153,9 +145,6 @@ func TestQueuedFramesOverLongRuns(t *testing.T) {
 			if q, truth := int64(s.QueuedFrames()), r.avail(); q < truth-5 || q > truth+2 {
 				t.Errorf("QueuedFrames = %d, ring holds %d", q, truth)
 			}
-		}
-		if r.statuses != 1 {
-			t.Errorf("STATUS asked %d times, want only at the first Read: a new backlog is not stale", r.statuses)
 		}
 	})
 	t.Run("rounding does not add up", func(t *testing.T) {

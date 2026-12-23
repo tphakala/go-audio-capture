@@ -23,12 +23,12 @@ type position struct{ at, unread int64 }
 // Linux only: on Windows it returns 0 even when Xruns shows that audio was lost.
 //
 // The number is an estimate from the sample rate and the kernel's timestamps,
-// not a count of samples. It can be too low, usually by at most one buffer for a
-// gap, when it is not known when capture stopped (a stall, a driver that does not
-// stamp the stop, a suspend that follows an overrun) or when the process is paused
-// while Read counts. After a suspend on a device that resumes in place, the frames
-// still in the buffer are delivered first, so there the loss sits up to one buffer
-// later than reported.
+// not a count of samples. When it is not known when capture stopped (a stall, a driver
+// that does not stamp the stop, a suspend that follows an overrun), it can be off by a
+// period for that gap, and it can be too low when the process is paused while Read
+// counts. After a suspend on a device that resumes in place, the frames still in the
+// buffer are delivered first, so there the loss sits up to one buffer later than
+// reported.
 func (s *Stream) LostFrames() uint64 { return s.lost.Load() }
 
 // originAt returns the position of a stream that starts at at with an empty ring,
@@ -44,29 +44,25 @@ func (s *Stream) originAt(at int64) position {
 // froze the unread count and stamped trigger_tstamp at the same moment.
 //
 // A stall has no stop (READI_FRAMES timed out on a stream that still runs), and
-// the stamp can be unusable, so the fallback is s.last. That is usually the entry
-// of the last successful ReadI: the frames it returned are all that is known to
-// have been captured since. Whatever already waited in the ring at that moment is
-// missing from the estimate. An unread count without a stop time still bounds that
-// from below: at most rate x (now - at) of it arrived since. stopped tells the stop
-// from the fallback.
+// the stamp can be unusable. Then every frame due since the last position STATUS gave
+// that was not returned is lost, which is what s.run holds: no half window ends while
+// the device is silent (checkShortfall). Without an open run the fallback is s.last,
+// usually the entry of the last successful ReadI: the frames it returned are all that is
+// known to have been captured since, and what already waited in the ring at that moment
+// is missing from the estimate. stopped tells the stop from the fallback.
 func (s *Stream) breakPoint(stall bool) (brk position, stopped bool) {
-	last := s.last
 	// STATUS on a running stream moves its pointers and can raise the overrun
-	// itself, and a stalled stream has nothing to tell.
-	if stall || last.at == 0 {
-		return last, false
+	// itself, and a stalled stream has nothing to tell. When STATUS fails, Recover
+	// meets the same condition and reports it.
+	if !stall && s.last.at != 0 {
+		if st, err := s.pcm.Status(); err == nil && s.isStop(st, monoNow()) {
+			return position{at: st.Trigger, unread: st.Avail}, true
+		}
 	}
-	st, err := s.pcm.Status()
-	if err != nil {
-		return last, false // Recover meets the same condition and reports it
+	if s.run.at != 0 {
+		return s.run, false
 	}
-	now := monoNow()
-	if s.isStop(st, now) {
-		return position{at: st.Trigger, unread: st.Avail}, true
-	}
-	last.unread = max(last.unread, st.Avail-framesIn(now-last.at, s.cfg.Rate))
-	return last, false
+	return s.last, false
 }
 
 // isStop reports whether st.Trigger is the time the stream stopped. The stream
