@@ -123,12 +123,12 @@ On Windows it asks the driver with `IsFormatSupported` and initializes nothing. 
 Both return:
 
 - on Linux, `ErrDeviceInUse` when another process holds the device (`ErrDeviceGone` if the busy card is no longer the unit a stable id resolved to);
-- `*BadFormatError` when the hardware cannot do the channel and format combination at any rate. On Linux `MinChannels` and `MaxChannels` carry the accepted range as bounds only: a device taking 1, 2 or 8 channels reports 1..8;
+- `*BadFormatError` when the hardware cannot do the channel and format combination at any rate (on Windows, at any standard rate: `Open` can still work at another one). On Linux `MinChannels` and `MaxChannels` carry the accepted range as bounds only: a device taking 1, 2 or 8 channels reports 1..8;
 - `*ConfigError` for a channel count out of range, and on Windows for `FormatS24LE`;
 - `ErrDeviceGone` when the device is missing or was removed during the query, or the Windows audio service is not running (on Linux, [unplug during a call](errors.md#unplug-during-a-call-linux) covers a removal still in progress);
 - on Windows, `ErrExclusiveNotAllowed` when exclusive access is disabled for the endpoint;
 - on Linux, from `SupportedRatesVerified` only, the driver's `ENOMEM` unchanged when the buffer for a rate cannot be allocated, which can be temporary;
-- `ErrCapabilitiesUnsupported` on platforms other than Linux and Windows.
+- `ErrCapabilitiesUnsupported` on platforms other than Linux and Windows on amd64 or arm64.
 
 When the query cannot answer (every case but `*BadFormatError` and `*ConfigError`), fall back to a static rate list.
 

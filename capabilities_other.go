@@ -2,9 +2,9 @@
 
 package capture
 
-// SupportedRates is implemented on Linux and on Windows. On every other platform
-// it returns ErrCapabilitiesUnsupported so callers can fall back to a static rate
-// list.
+// SupportedRates is implemented on Linux and on Windows (amd64 and arm64). On every
+// other platform it returns ErrCapabilitiesUnsupported so callers can fall back to
+// a static rate list.
 func SupportedRates(device string, channels int, format Format) (RateSupport, error) {
 	_ = device
 	_ = channels
@@ -12,9 +12,9 @@ func SupportedRates(device string, channels int, format Format) (RateSupport, er
 	return RateSupport{}, ErrCapabilitiesUnsupported
 }
 
-// SupportedRatesVerified is implemented on Linux and on Windows. On every other
-// platform it returns ErrCapabilitiesUnsupported so callers can fall back to a
-// static rate list, matching SupportedRates.
+// SupportedRatesVerified is implemented on Linux and on Windows (amd64 and arm64).
+// On every other platform it returns ErrCapabilitiesUnsupported so callers can fall
+// back to a static rate list, matching SupportedRates.
 func SupportedRatesVerified(device string, channels int, format Format) (RateSupport, error) {
 	_ = device
 	_ = channels

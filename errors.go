@@ -74,9 +74,9 @@ var ErrDeviceStalled = errors.New("capture: device stopped delivering audio")
 // ErrCapabilitiesUnsupported reports that a device capability feature is not
 // implemented on this platform: hardware controls (OpenControls and the Controls
 // methods) exist on Linux only, and capability queries such as SupportedRates on
-// Linux and Windows. Callers should fall back to a static rate list, or to leaving
-// the gain alone. It is about the platform: on Linux a device that merely lacks a
-// control reports ErrControlNotFound instead.
+// Linux and on Windows (amd64 and arm64). Callers should fall back to a static rate
+// list, or to leaving the gain alone. It is about the platform: on Linux a device
+// that merely lacks a control reports ErrControlNotFound instead.
 var ErrCapabilitiesUnsupported = errors.New("capture: not supported on this platform")
 
 // ErrControlNotFound reports that a hardware control element does not exist on
@@ -256,8 +256,8 @@ func (e *BadRateError) Error() string {
 // counts and bit depths; the library returns this rather than up/down-mixing or
 // converting the sample format. Rate is the rate in play when the combination
 // was rejected, or 0 when the rejection is rate-independent (e.g. a capability
-// query that found the channel/format unsupported at any rate), in which case
-// Error() omits the rate.
+// query that found the channel/format unsupported at any rate, or on Windows at any
+// standard rate), in which case Error() omits the rate.
 //
 // MinChannels and MaxChannels are the channel counts the device accepts in
 // Format, taken from the driver's HW_REFINE bounds. They are bounds only: a
