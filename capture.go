@@ -12,7 +12,7 @@ const (
 	// FormatS16LE is signed 16-bit little-endian integer PCM.
 	FormatS16LE Format = iota + 1
 	// FormatS32LE is signed 32-bit little-endian integer PCM. On Windows it also
-	// opens endpoints that declare fewer valid bits in a 32-bit container, such as
+	// opens endpoints that take only fewer valid bits in a 32-bit container, such as
 	// 24; Negotiated.ValidBits reports how many.
 	FormatS32LE
 	// FormatF32LE is 32-bit IEEE-754 little-endian float PCM. It will be the
@@ -238,11 +238,11 @@ type Config struct {
 // to Open again.
 type Negotiated struct {
 	Config
-	// ValidBits is how many bits of each sample the device declares as audio,
-	// counted from the most significant one. On Windows an s32 stream from a 24-bit
-	// converter reports 24. The bits below are passed through as delivered. 0 means
-	// not known: Linux always reports 0, because for USB and HDA devices the kernel
-	// gives the width of the format, not of the converter.
+	// ValidBits is how many bits of each sample the driver accepted as audio,
+	// counted from the most significant one. On Windows an s32 stream reports 24
+	// when the driver refuses 32 and takes 24. The bits below are passed through as
+	// delivered. 0 means not known: Linux always reports 0, because for USB and HDA
+	// devices the kernel gives the width of the format, not of the converter.
 	ValidBits int
 }
 

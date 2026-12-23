@@ -260,7 +260,7 @@ type Negotiated struct {
 	Rate         int
 	Channels     int
 	Bits         int // container width, which sizes a frame
-	ValidBits    int // bits of the container the endpoint declares as audio, from the top
+	ValidBits    int // valid bits of the accepted header, from the top of the container
 	PeriodFrames int
 	Periods      int
 	BufferFrames int

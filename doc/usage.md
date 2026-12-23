@@ -43,7 +43,7 @@ for {
 
 `Read` is blocking and single-consumer. `Close` may be called from another goroutine to unblock it. Overruns are recovered internally and counted in `Stream.Xruns()`; [Failure handling](errors.md) lists every error and what to do about it.
 
-`Stream.Negotiated` reports what the hardware agreed to: a `Config` with the actual values, and `ValidBits`, the number of bits per sample the device declares as audio. On Linux `ValidBits` is always 0 (not known).
+`Stream.Negotiated` reports what the hardware agreed to: a `Config` with the actual values, and `ValidBits`, the number of bits per sample the driver accepted as audio (for `FormatS32LE`, 32 is tried before 24 and 20). On Linux `ValidBits` is always 0 (not known).
 
 ### Lost frames (Linux)
 
@@ -102,7 +102,7 @@ All are little-endian. The requested format is negotiated with the hardware exac
 
 - Float is accepted only when the hardware itself offers it, which many devices do not.
 - Many USB Audio Class microphones expose only `FormatS243LE`. Some PCI interfaces deliver `FormatS24LE`; its padding byte is passed through as the device wrote it.
-- WASAPI has no layout with 24 bits in the low bytes, so the Windows backend rejects `FormatS24LE` with a `*ConfigError`. Open an endpoint with 24 bits in a 32-bit container as `FormatS32LE`: the 24 bits are the high ones, `Negotiated().ValidBits` is 24, and the low byte is passed through as delivered.
+- WASAPI has no layout with 24 bits in the low bytes, so the Windows backend rejects `FormatS24LE` with a `*ConfigError`. Open an endpoint that takes only 24 bits in a 32-bit container as `FormatS32LE`: the 24 bits are the high ones, `Negotiated().ValidBits` is 24, and the low byte is passed through as delivered.
 
 ## Supported rates (Linux)
 
