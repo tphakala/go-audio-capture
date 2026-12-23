@@ -5,6 +5,7 @@ package capture
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -163,7 +164,6 @@ func TestWaFormat(t *testing.T) {
 		{FormatS32LE, wasapi.SampleS32, false},
 		{FormatF32LE, wasapi.SampleF32, false},
 		{FormatS243LE, wasapi.SampleS24, false},
-		{FormatS24LE, 0, true}, // WASAPI has no such layout
 		{Format(99), 0, true},
 	}
 	for _, tt := range tests {
@@ -177,6 +177,23 @@ func TestWaFormat(t *testing.T) {
 		if err != nil || got != tt.want {
 			t.Errorf("waFormat(%v) = (%v, %v), want (%v, nil)", tt.f, got, err, tt.want)
 		}
+	}
+}
+
+func TestOpenRejectsS24LE(t *testing.T) {
+	prev := openEndpoint
+	t.Cleanup(func() { openEndpoint = prev })
+	openEndpoint = func(string) (wasapiDevice, error) {
+		t.Fatal("must not open an endpoint for a format WASAPI does not have")
+		return nil, errors.New("unreachable")
+	}
+	_, err := Open(Config{Rate: 48000, Channels: 2, Format: FormatS24LE})
+	ce, ok := errors.AsType[*ConfigError](err)
+	if !ok || ce.Field != fieldFormat {
+		t.Fatalf("err = %v, want *ConfigError for field format", err)
+	}
+	if !strings.Contains(ce.Reason, "use s32") || !strings.Contains(ce.Reason, "or s24_3le (packed)") {
+		t.Errorf("reason = %q, want it to name s32 and s24_3le as the formats to use", ce.Reason)
 	}
 }
 
