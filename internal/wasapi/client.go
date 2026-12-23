@@ -69,9 +69,10 @@ type Client struct {
 	closing chan struct{} // closed by Close, which wakes a waiting Read
 	timer   *time.Timer   // reused by Read, so that a wait does not allocate
 
-	neg        Negotiated
-	period     time.Duration // the granted period
-	lastPacket time.Time     // when GetBuffer last returned one, or Start
+	neg         Negotiated
+	period      time.Duration // the granted period
+	longestWait time.Duration // the most that Read waits between two polls
+	lastPacket  time.Time     // when GetBuffer last returned new frames, or Start
 	// carryBuf retains whole-frame overflow from a packet larger than the caller's
 	// buffer; the still-unread bytes are carryBuf[carryOff:]. It is reset with
 	// carryBuf[:0] (not resliced past carryOff) so a fresh overflow appends into
@@ -172,12 +173,15 @@ func (c *Client) Negotiate(rate, channels int, sf SampleFormat, g Geometry) (Neg
 	return c.neg, nil
 }
 
-// granted completes neg with the period and the buffer the endpoint took. No call reports
-// the period. A packet holds the period rounded to frames on every driver measured.
+// granted completes neg with the period and the buffer the endpoint took, and sets how
+// Read polls: at least twice per buffer, or the buffer could fill up between two polls.
+// No call reports the period. A packet holds the period rounded to frames on every driver
+// measured.
 func (c *Client) granted(neg Negotiated, period int64, frames uint32) {
 	neg.PeriodFrames, neg.BufferFrames = framesIn(period, neg.Rate), int(frames)
 	neg.Periods = max(neg.BufferFrames/neg.PeriodFrames, 1)
 	c.neg, c.period = neg, time.Duration(period)*100
+	c.longestWait = max(min(maxPoll, time.Duration(hnsIn(neg.BufferFrames, neg.Rate))*100/2), minPoll)
 }
 
 // formatOpener is the part of Client that openFormat drives.
@@ -530,7 +534,7 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 		if n == 0 && err == nil && idle >= silenceStep {
 			err = c.checkActive()
 		}
-		wait := pollWait(c.period, last.Sub(c.lastPacket))
+		wait := pollWait(c.period, c.longestWait, last.Sub(c.lastPacket))
 		c.mu.Unlock()
 		switch {
 		case err != nil:
@@ -561,11 +565,10 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 
 // pollWait returns how long to wait before the next GetBuffer when the last packet
 // came since ago: until an eighth of a period before the next one is due, then in
-// short steps, which grow while nothing comes. A late poll loses nothing, because the
-// driver's buffer goes on filling. maxPoll bounds the wait after a suspend or a long
-// time between two Reads, which since includes.
-func pollWait(period, since time.Duration) time.Duration {
-	return min(max(period*7/8-since, since/8, minPoll), maxPoll)
+// short steps, which grow while nothing comes, up to longest. longest also bounds the
+// wait after a suspend or a long time between two Reads, which since includes.
+func pollWait(period, longest, since time.Duration) time.Duration {
+	return min(max(period*7/8-since, since/8, minPoll), longest)
 }
 
 // checkActive returns an error that wraps ErrDeviceGone when the endpoint is no
@@ -638,7 +641,6 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 		c.releaseFn(0)
 		return n / frameBytes, false, nil
 	}
-	c.lastPacket = time.Now()
 	c.diag.record(pkt.devPos, pkt.frames, pkt.flags)
 
 	end := pkt.devPos + uint64(pkt.frames)
@@ -674,6 +676,7 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 	c.havePos = true
 
 	if use := pkt.frames - skip; use > 0 {
+		c.lastPacket = time.Now()
 		off := int(skip) * frameBytes
 		pktBytes := int(use) * frameBytes
 		copied := min(pktBytes, whole-n)

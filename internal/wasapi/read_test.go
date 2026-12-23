@@ -4,18 +4,18 @@ package wasapi
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-const testPeriod = 10 * time.Millisecond
-
-// silentClient is a Client that gets hr from every GetBuffer. Make it inside the
-// synctest bubble that reads from it.
+// silentClient is a started Client that gets hr from every GetBuffer, with periods of 10
+// ms and a buffer of 2 s. Make it inside the synctest bubble that reads from it.
 func silentClient(hr hresult, state uint32, stateErr error) *Client {
-	c := &Client{neg: Negotiated{Channels: 1, Bits: 16}, period: testPeriod, closing: make(chan struct{}), lastPacket: time.Now()}
+	c := &Client{closing: make(chan struct{}), lastPacket: time.Now()}
+	c.granted(Negotiated{Rate: 48000, Channels: 1, Bits: 16}, 100_000, 96000)
 	c.getPacketFn = func() (capturePacket, hresult) { return capturePacket{}, hr }
 	c.releaseFn = func(uint32) {}
 	c.stateFn = func() (uint32, error) { return state, stateErr }
@@ -134,37 +134,108 @@ func TestCloseWakesWaitingRead(t *testing.T) {
 	})
 }
 
+// deliver makes c hand out a packet of 4 frames every period, the first after half of
+// one, and returns the counts of packets taken and of calls. With again it hands out each
+// packet once more, half a period later, as some drivers do.
+func deliver(c *Client, again bool) (taken, polls *int) {
+	taken, polls = new(int), new(int)
+	start := time.Now()
+	var last time.Time
+	c.getPacketFn = func() (capturePacket, hresult) {
+		*polls++
+		pkt := capturePacket{data: pcm16(4, 1), frames: 4}
+		switch {
+		case time.Since(start) >= time.Duration(*taken)*c.period+c.period/2:
+			*taken++
+			last = time.Now()
+		case again && !last.IsZero() && time.Since(last) >= c.period/2:
+			last = time.Time{}
+		default:
+			return capturePacket{}, hrBufferEmpty
+		}
+		pkt.devPos = uint64(*taken) * 4
+		return pkt, sOK
+	}
+	return taken, polls
+}
+
 func TestReadPollsWhenAPacketIsDue(t *testing.T) {
-	for _, period := range []time.Duration{3 * time.Millisecond, testPeriod, 4 * testPeriod} {
-		t.Run(period.String(), func(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tt := range []struct {
+		period time.Duration
+		again  bool
+		latest time.Duration // that of the second packet, as the first poll follows Start and not a packet
+	}{
+		{3 * ms, false, 1 * ms},
+		{10 * ms, false, 5 * ms / 2},
+		{10 * ms, true, 5 * ms / 2},
+		{40 * ms, false, 10 * ms},
+	} {
+		t.Run(fmt.Sprintf("%v, again %v", tt.period, tt.again), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c := silentClient(hrBufferEmpty, deviceStateActive, nil)
-				c.period = period
-				start, taken, polls := time.Now(), 0, 0
-				c.getPacketFn = func() (capturePacket, hresult) {
-					polls++
-					if time.Since(start) < time.Duration(taken)*period+period/2 {
-						return capturePacket{}, hrBufferEmpty
-					}
-					taken++
-					return capturePacket{data: pcm16(4, 1), frames: 4, devPos: uint64(taken) * 4}, sOK
-				}
+				c.period = tt.period
+				start := time.Now()
+				taken, polls := deliver(c, tt.again)
 				var late time.Duration
 				for range 1000 {
-					if _, _, err := c.Read(make([]byte, 8)); err != nil {
-						t.Fatal(err)
+					if n, _, err := c.Read(make([]byte, 8)); n != 4 || err != nil {
+						t.Fatalf("Read = (%d, %v), want 4 frames", n, err)
 					}
-					if taken > 1 { // the wait for the first one starts from Start
-						late = max(late, time.Since(start)-time.Duration(taken-1)*period-period/2)
+					if *taken > 1 { // the wait for the first one starts from Start
+						late = max(late, time.Since(start)-time.Duration(*taken-1)*tt.period-tt.period/2)
 					}
 				}
-				if most := max(period/4, 2*minPoll); late > most {
-					t.Errorf("a packet waited %v, want at most %v", late, most)
+				if late > tt.latest {
+					t.Errorf("a packet waited %v, want at most %v", late, tt.latest)
 				}
-				if polls > 4*taken {
-					t.Errorf("%d calls of GetBuffer for %d packets", polls, taken)
+				if *polls > 5**taken {
+					t.Errorf("%d calls of GetBuffer for %d packets", *polls, *taken)
 				}
 			})
 		})
 	}
+}
+
+func TestReadPollsTwicePerBuffer(t *testing.T) {
+	// The endpoint was silent for a while, or the consumer away, and the buffer is short:
+	// when audio goes on it must not fill up before the next poll.
+	for resumes := 4000 * time.Millisecond; resumes < 4022*time.Millisecond; resumes += time.Millisecond {
+		synctest.Test(t, func(t *testing.T) {
+			c := silentClient(hrBufferEmpty, deviceStateActive, nil)
+			c.granted(c.neg, 100_000, 1024) // 21.3 ms
+			start := time.Now()
+			c.getPacketFn = func() (capturePacket, hresult) {
+				if time.Since(start) < resumes {
+					return capturePacket{}, hrBufferEmpty
+				}
+				return capturePacket{data: pcm16(4, 1), frames: 4}, sOK
+			}
+			if n, _, err := c.Read(make([]byte, 8)); n != 4 || err != nil {
+				t.Fatalf("Read = (%d, %v), want 4 frames", n, err)
+			}
+			if late := time.Since(start) - resumes; late > 11*time.Millisecond {
+				t.Errorf("the packet waited %v, want at most half the buffer", late)
+			}
+		})
+	}
+}
+
+func TestReadNeverSpins(t *testing.T) {
+	// Whatever the driver says its buffer is, there is a wait between two calls.
+	synctest.Test(t, func(t *testing.T) {
+		c := silentClient(hrBufferEmpty, deviceStateActive, nil)
+		c.granted(c.neg, 100_000, 0)
+		polls := 0
+		c.getPacketFn = func() (capturePacket, hresult) {
+			polls++
+			if polls > 5001 {
+				t.Fatal("more than one call of GetBuffer per ms")
+			}
+			return capturePacket{}, hrBufferEmpty
+		}
+		if _, _, err := c.Read(make([]byte, 8)); !errors.Is(err, ErrStalled) {
+			t.Errorf("Read = %v, want ErrStalled", err)
+		}
+	})
 }

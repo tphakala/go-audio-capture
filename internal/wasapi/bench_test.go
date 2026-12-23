@@ -16,7 +16,8 @@ func benchClient(frames uint32, bufFrames int) (c *Client, buf []byte) {
 	const blk = 2 // mono S16
 	pkt := capturePacket{data: make([]byte, int(frames)*blk), frames: frames}
 	var pos uint64
-	c = &Client{neg: Negotiated{Channels: 1, Bits: 16}}
+	c = &Client{}
+	c.granted(Negotiated{Rate: 48000, Channels: 1, Bits: 16}, 100_000, 96000)
 	c.getPacketFn = func() (capturePacket, hresult) {
 		pkt.devPos = pos
 		pos += uint64(frames)
@@ -32,7 +33,8 @@ func benchClient(frames uint32, bufFrames int) (c *Client, buf []byte) {
 func benchClientSilent(frames uint32, bufFrames int) (c *Client, buf []byte) {
 	const blk = 2 // mono S16
 	var pos uint64
-	c = &Client{neg: Negotiated{Channels: 1, Bits: 16}}
+	c = &Client{}
+	c.granted(Negotiated{Rate: 48000, Channels: 1, Bits: 16}, 100_000, 96000)
 	c.getPacketFn = func() (capturePacket, hresult) {
 		p := capturePacket{frames: frames, flags: bufferFlagsSilent, devPos: pos}
 		pos += uint64(frames)
