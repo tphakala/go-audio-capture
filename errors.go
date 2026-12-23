@@ -264,7 +264,7 @@ func (e *BadRateError) Error() string {
 // converting the sample format. Rate is the rate in play when the combination
 // was rejected, or 0 when the rejection is rate-independent (e.g. a capability
 // query that found the channel/format unsupported at any rate, or on Windows at any
-// standard rate), in which case Error() omits the rate.
+// rate it asks for), in which case Error() omits the rate.
 //
 // MinChannels and MaxChannels are the channel counts the device accepts in
 // Format, taken from the driver's HW_REFINE bounds. They are bounds only: a

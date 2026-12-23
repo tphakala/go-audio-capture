@@ -61,7 +61,7 @@ s, err := capture.Open(capture.Config{
 
 The errors `Open` returns for a setting or a device limit:
 
-- `*BadRateError`: the exact rate is unsupported. It carries the lowest and highest standard rate the endpoint takes.
+- `*BadRateError`: the exact rate is unsupported. It carries the lowest and highest rate the endpoint takes, out of the standard rates and the rate of its default format.
 - `*BadFormatError`: the channel count and sample format combination is unsupported. Exclusive endpoints commonly accept only specific layouts, such as stereo S16 but not mono.
 - `ErrExclusiveNotAllowed`: exclusive access is disabled for the endpoint.
 - `ErrAccessDenied`: the microphone privacy setting keeps the application off the device.

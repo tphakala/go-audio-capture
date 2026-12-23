@@ -298,7 +298,7 @@ var errRefused = errors.New("wasapi: format refused")
 // findFormat returns the header the endpoint takes for the exact rate, channel
 // count and sample format. It tries the usual layouts, then the ones the default
 // format adds and the plain header. If all are refused, it asks for all of them at
-// the standard rates: if some rate works, the requested rate was the problem
+// other rates (sweepRates): if some rate works, the requested rate was the problem
 // (*BadRateError with the working range), otherwise the channel/format combo is
 // unsupported (*BadFormatError). Either is confirmed first, because an endpoint
 // that is being unplugged refuses everything (stillTakes).
@@ -318,7 +318,7 @@ func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveForma
 	if !errors.Is(err, errRefused) {
 		return f, err
 	}
-	rates, err := acceptedRates(p, channels, sf, append(layouts, extra...))
+	rates, err := acceptedRates(p, channels, sf, append(layouts, extra...), raw)
 	if err != nil {
 		return nil, err
 	}
@@ -386,14 +386,30 @@ func firstAccepted(p formatProber, rate, channels int, sf SampleFormat, layouts 
 	return nil, errRefused
 }
 
-// acceptedRates returns the standard rates, in ascending order, at which the
-// endpoint takes any of the layouts, none when it takes nothing. An endpoint
-// unplugged during the sweep refuses the remaining rates, which would shorten the
-// list, so there is one only if the endpoint still takes the last header it took.
-func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layout) ([]int, error) {
+// sweepRates lists the rates to ask an endpoint for, in ascending order: the standard
+// ones and that of raw, its default format. A device with one rate of its own has that
+// as the default.
+func sweepRates(raw []byte) []int {
+	def := rawHeader(raw)
+	if def == nil {
+		return samplerate.Standard
+	}
+	rate := int(def.nSamplesPerSec)
+	i, found := slices.BinarySearch(samplerate.Standard, rate)
+	if found {
+		return samplerate.Standard
+	}
+	return slices.Insert(slices.Clone(samplerate.Standard), i, rate)
+}
+
+// acceptedRates returns the rates out of sweepRates(raw) at which the endpoint takes
+// any of the layouts, none when it takes nothing. An endpoint unplugged during the
+// sweep refuses the remaining rates, which would shorten the list, so there is one
+// only if the endpoint still takes the last header it took.
+func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layout, raw []byte) ([]int, error) {
 	var rates []int
 	var last *waveFormatExtensible
-	for _, r := range samplerate.Standard {
+	for _, r := range sweepRates(raw) {
 		f, err := firstAccepted(p, r, channels, sf, layouts)
 		if errors.Is(err, errRefused) {
 			continue
@@ -412,12 +428,12 @@ func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layo
 	return rates, nil
 }
 
-// SupportedRates returns the standard rates, in ascending order, at which the
-// endpoint takes the channel count and sample format in exclusive mode. There is
-// at least one when err is nil: an endpoint that takes none gives a
-// *BadFormatError with Rate 0. It does not hold up a Read in another goroutine, and
-// Close waits for it. Do not call it while Negotiate runs, which can replace the
-// IAudioClient.
+// SupportedRates returns the rates, in ascending order, at which the endpoint takes
+// the channel count and sample format in exclusive mode, out of the standard rates
+// and that of its default format. There is at least one when err is nil: an endpoint
+// that takes none gives a *BadFormatError with Rate 0. It does not hold up a Read in
+// another goroutine, and Close waits for it. Do not call it while Negotiate runs,
+// which can replace the IAudioClient.
 func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
 	c.mu.Lock()
 	if c.closed.Load() {
@@ -430,7 +446,8 @@ func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
 	return supportedRates(c, channels, sf)
 }
 
-// supportedRates asks for every layout findFormat would try, at each standard rate.
+// supportedRates asks for every layout findFormat would try, at each rate of
+// sweepRates.
 func supportedRates(p formatProber, channels int, sf SampleFormat) ([]int, error) {
 	if channels < 1 || channels > math.MaxUint16 {
 		// As in findFormat: the header would ask for another count.
@@ -439,7 +456,7 @@ func supportedRates(p formatProber, channels int, sf SampleFormat) ([]int, error
 	layouts := usualLayouts(channels, sf)
 	raw := p.defaultFormat()
 	layouts = append(layouts, extraLayouts(channels, sf, layouts, raw)...)
-	rates, err := acceptedRates(p, channels, sf, layouts)
+	rates, err := acceptedRates(p, channels, sf, layouts, raw)
 	if err == nil && len(rates) == 0 {
 		err = confirmRefusal(p, raw, &BadFormatError{Channels: channels, Format: sf})
 	}

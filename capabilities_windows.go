@@ -18,9 +18,10 @@ var openRateEndpoint = func(id string) (rateEndpoint, error) {
 	return wasapi.Open(id)
 }
 
-// SupportedRates reports which standard sample rates the endpoint accepts in
-// exclusive mode for the given channel count and format. device is an endpoint id,
-// or "" / "default" for the default capture endpoint.
+// SupportedRates reports which sample rates the endpoint accepts in exclusive mode
+// for the given channel count and format, out of the standard rates and the rate of
+// its default format. device is an endpoint id, or "" / "default" for the default
+// capture endpoint.
 //
 // It asks the driver with IsFormatSupported and initializes nothing, so it also
 // answers while another application holds the endpoint, and does not disturb that
@@ -28,7 +29,7 @@ var openRateEndpoint = func(id string) (rateEndpoint, error) {
 // with ErrDeviceInUse, and with ErrAccessDenied when the microphone privacy setting
 // is off, which the query does not notice.
 //
-// A channel count and format the endpoint refuses at every standard rate yield
+// A channel count and format the endpoint refuses at all of these rates yield
 // *BadFormatError, so a nil error comes with at least one rate. FormatS24LE, which
 // WASAPI does not have, and a channel count out of range yield *ConfigError before
 // the endpoint is opened. An endpoint that is missing or removed during the query,

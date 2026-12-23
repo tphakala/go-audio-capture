@@ -3,6 +3,7 @@
 package wasapi
 
 import (
+	"encoding/binary"
 	"errors"
 	"reflect"
 	"slices"
@@ -109,6 +110,13 @@ func matches(err, want error) bool {
 func formatBlob(channels int, sf SampleFormat, l layout) []byte {
 	f := pcmFormat(48000, channels, sf, l)
 	return slices.Clone(unsafe.Slice((*byte)(unsafe.Pointer(f)), unsafe.Sizeof(*f)))
+}
+
+// atRate returns a copy of blob with another rate, such as the only one of a device.
+func atRate(blob []byte, rate uint32) []byte {
+	blob = slices.Clone(blob)
+	binary.LittleEndian.PutUint32(blob[4:], rate)
+	return blob
 }
 
 func TestFindFormat(t *testing.T) {
@@ -222,6 +230,15 @@ func TestFindFormatErrors(t *testing.T) {
 		bre, ok := errors.AsType[*BadRateError](err)
 		if !ok || *bre != (BadRateError{Requested: 192000, Min: 44100, Max: 48000}) {
 			t.Errorf("err = %v, want *BadRateError for 192000 with 44100..48000", err)
+		}
+	})
+	t.Run("refused rate on an endpoint with a rate of its own", func(t *testing.T) {
+		e := endpoint(t)
+		e.rates, e.blob = []int{500000}, atRate(formatBlob(2, SampleS32, e.accepts[0]), 500000)
+		_, err := findFormat(e, 48000, 2, SampleS32)
+		bre, ok := errors.AsType[*BadRateError](err)
+		if !ok || *bre != (BadRateError{Requested: 48000, Min: 500000, Max: 500000}) {
+			t.Errorf("err = %v, want *BadRateError for 48000 with 500000..500000", err)
 		}
 	})
 	// The plain header says integer PCM, so a float request must not use it.
@@ -453,25 +470,32 @@ func TestSupportedRates(t *testing.T) {
 	rates := []int{44100, 48000}
 	tests := []struct {
 		name    string
+		sf      SampleFormat
 		e       fakeEndpoint
 		wantErr error
 	}{
-		{"24 bits in 32", fakeEndpoint{accepts: accepts, blob: def, rates: []int{44100, 48000, 64000, 352800}}, nil},
-		{"layout of the default format", fakeEndpoint{accepts: []layout{odd}, blob: formatBlob(2, SampleS32, odd), rates: rates}, nil},
-		{"nothing accepted", fakeEndpoint{blob: def}, &BadFormatError{Channels: 2, Format: SampleS32}},
+		{"24 bits in 32", SampleS32, fakeEndpoint{accepts: accepts, blob: def, rates: rates}, nil},
+		{"every standard rate", SampleS32, fakeEndpoint{accepts: accepts, blob: def, rates: []int{
+			8000, 11025, 16000, 22050, 32000, 44100, 48000, 64000, 88200, 96000,
+			176400, 192000, 200000, 250000, 256000, 352800, 384000,
+		}}, nil},
+		{"default format at a rate that is not standard", SampleS32, fakeEndpoint{accepts: accepts, blob: atRate(def, 50000), rates: []int{48000, 50000, 96000}}, nil},
+		{"layout of the default format", SampleS32, fakeEndpoint{accepts: []layout{odd}, blob: formatBlob(2, SampleS32, odd), rates: rates}, nil},
+		{"plain header", SampleS16, fakeEndpoint{accepts: []layout{plainHeader}, rates: rates}, nil},
+		{"nothing accepted", SampleS32, fakeEndpoint{blob: def}, &BadFormatError{Channels: 2, Format: SampleS32}},
 		// The endpoint takes 44.1 kHz at query 17 and refuses everything after it.
-		{"unplugged in the sweep", fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 18, inactiveAt: 2}, ErrDeviceGone},
-		{"unplugged in the sweep, no default format", fakeEndpoint{accepts: accepts, rates: rates, removedAt: 18, inactiveAt: 1}, ErrDeviceGone},
-		{"unplugged before the sweep", fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 1, inactiveAt: 2}, ErrDeviceGone},
-		{"refuses what it took, but stays active", fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 18}, errUnconfirmed},
-		{"takes it again after a refusal", fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 18, refusesFor: settleStep}, errUnconfirmed},
-		{"exclusive access disabled", fakeEndpoint{failAt: 1, hr: hrExclusiveNotAllowed}, ErrExclusiveNotAllowed},
+		{"unplugged in the sweep", SampleS32, fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 18, inactiveAt: 2}, ErrDeviceGone},
+		{"unplugged in the sweep, no default format", SampleS32, fakeEndpoint{accepts: accepts, rates: rates, removedAt: 18, inactiveAt: 1}, ErrDeviceGone},
+		{"unplugged before the sweep", SampleS32, fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 1, inactiveAt: 2}, ErrDeviceGone},
+		{"refuses what it took, but stays active", SampleS32, fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 18}, errUnconfirmed},
+		{"takes it again after a refusal", SampleS32, fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 18, refusesFor: settleStep}, errUnconfirmed},
+		{"exclusive access disabled", SampleS32, fakeEndpoint{failAt: 1, hr: hrExclusiveNotAllowed}, ErrExclusiveNotAllowed},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := &tt.e
-			e.t, e.channels, e.sf = t, 2, SampleS32
-			got, err := supportedRates(e, 2, SampleS32)
+			e.t, e.channels, e.sf = t, 2, tt.sf
+			got, err := supportedRates(e, 2, tt.sf)
 			if !matches(err, tt.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tt.wantErr)
 			}
