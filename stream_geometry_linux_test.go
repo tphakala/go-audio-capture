@@ -25,7 +25,7 @@ func openGeometry(t *testing.T, cfg Config) (*fakePCM, Config) {
 		t.Fatalf("Open(%+v): %v", cfg, err)
 	}
 	defer func() { _ = s.Close() }()
-	return f, s.Negotiated()
+	return f, s.Negotiated().Config
 }
 
 // geometryConfig is odCfg at rate with a requested period size and count.

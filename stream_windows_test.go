@@ -5,6 +5,7 @@ package capture
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,8 +56,10 @@ func swapOpenEndpoint(d wasapiDevice) func() {
 }
 
 func TestOpenReportsNegotiated(t *testing.T) {
-	defer swapOpenEndpoint(&fakeDevice{readFn: func() (int, bool, error) { return 0, false, nil }})()
-	s, err := Open(Config{Device: "default", Rate: 48000, Channels: 2, Format: FormatS16LE})
+	defer swapOpenEndpoint(&fakeDevice{neg: wasapi.Negotiated{
+		Rate: 48000, Channels: 2, Bits: 32, ValidBits: 24, PeriodFrames: 480, Periods: 1, BufferFrames: 480,
+	}})()
+	s, err := Open(Config{Device: "default", Rate: 48000, Channels: 2, Format: FormatS32LE})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -69,8 +72,8 @@ func TestOpenReportsNegotiated(t *testing.T) {
 	if got.Rate != 48000 || got.Channels != 2 || got.PeriodFrames != 480 || got.Periods != 1 || got.BufferFrames != 480 {
 		t.Errorf("Negotiated = %+v, want rate 48000, ch 2, period 480, periods 1, buffer 480", got)
 	}
-	if got.Format != FormatS16LE {
-		t.Errorf("Negotiated.Format = %v, want s16", got.Format)
+	if got.Format != FormatS32LE || got.ValidBits != 24 {
+		t.Errorf("Negotiated = %v with %d valid bits, want s32 with 24", got.Format, got.ValidBits)
 	}
 }
 
@@ -160,8 +163,7 @@ func TestWaFormat(t *testing.T) {
 		{FormatS16LE, wasapi.SampleS16, false},
 		{FormatS32LE, wasapi.SampleS32, false},
 		{FormatF32LE, wasapi.SampleF32, false},
-		{FormatS24LE, 0, true},  // Linux-only: 24-in-32 WASAPI negotiation not implemented
-		{FormatS243LE, 0, true}, // Linux-only: WASAPI rejects the 3-byte-packed layout
+		{FormatS243LE, wasapi.SampleS24, false},
 		{Format(99), 0, true},
 	}
 	for _, tt := range tests {
@@ -175,6 +177,23 @@ func TestWaFormat(t *testing.T) {
 		if err != nil || got != tt.want {
 			t.Errorf("waFormat(%v) = (%v, %v), want (%v, nil)", tt.f, got, err, tt.want)
 		}
+	}
+}
+
+func TestOpenRejectsS24LE(t *testing.T) {
+	prev := openEndpoint
+	t.Cleanup(func() { openEndpoint = prev })
+	openEndpoint = func(string) (wasapiDevice, error) {
+		t.Fatal("must not open an endpoint for a format WASAPI does not have")
+		return nil, errors.New("unreachable")
+	}
+	_, err := Open(Config{Rate: 48000, Channels: 2, Format: FormatS24LE})
+	ce, ok := errors.AsType[*ConfigError](err)
+	if !ok || ce.Field != fieldFormat {
+		t.Fatalf("err = %v, want *ConfigError for field format", err)
+	}
+	if !strings.Contains(ce.Reason, "use s32") || !strings.Contains(ce.Reason, "or s24_3le (packed)") {
+		t.Errorf("reason = %q, want it to name s32 and s24_3le as the formats to use", ce.Reason)
 	}
 }
 

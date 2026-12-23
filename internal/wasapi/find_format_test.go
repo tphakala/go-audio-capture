@@ -1,0 +1,424 @@
+//go:build windows && (amd64 || arm64)
+
+package wasapi
+
+import (
+	"errors"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+// fakeEndpoint answers the format search like an exclusive-mode driver: it takes
+// one channel count and sample format, at its rates and in the spellings it lists.
+// It fails the test when a query asks for another channel count, container or
+// sample type.
+type fakeEndpoint struct {
+	t        *testing.T
+	channels int
+	sf       SampleFormat
+	accepts  []layout // plainHeader for the plain form
+	rates    []int
+	blob     []byte  // the default format
+	failAt   int     // the query (from 1) that hr answers, 0 for none
+	hr       hresult // what query failAt returns
+	// An endpoint that is being unplugged refuses every format from query removedAt
+	// on, and state check inactiveAt is the first to find it gone (0 for never).
+	removedAt, inactiveAt int
+
+	queries, reads, checks int
+	slept                  time.Duration
+}
+
+// plainHeader is the layout of a WAVEFORMATEX, which has no valid bits or mask.
+var plainHeader = layout{plain: true}
+
+// spelling returns the layout a driver sees in f.
+func spelling(f *waveFormatExtensible) layout {
+	if f.wFormatTag == 0x1 && f.cbSize == 0 {
+		return plainHeader
+	}
+	return layout{validBits: int(f.wValidBitsPerSample), mask: f.dwChannelMask}
+}
+
+func (e *fakeEndpoint) isFormatSupported(f *waveFormatExtensible) hresult {
+	e.t.Helper()
+	e.queries++
+	bytes := map[SampleFormat]int{SampleS16: 2, SampleS24: 3, SampleS32: 4, SampleF32: 4}[e.sf]
+	subtype := ksSubtypePCM
+	if e.sf == SampleF32 {
+		subtype = ksSubtypeIEEEFloat
+	}
+	block := e.channels * bytes
+	// The default format may differ from the request.
+	def := rawHeader(e.blob)
+	isDefault := def != nil && *f == *def
+	deviates := int(f.nChannels) != e.channels || int(f.wBitsPerSample) != 8*bytes || f.subFormat != subtype ||
+		int(f.nBlockAlign) != block || int(f.nAvgBytesPerSec) != block*int(f.nSamplesPerSec)
+	if deviates && !isDefault {
+		e.t.Errorf("query %d deviates from %d ch %v: %+v", e.queries, e.channels, e.sf, *f)
+	}
+	if e.queries == e.failAt {
+		return e.hr
+	}
+	if e.removedAt > 0 && e.queries >= e.removedAt {
+		return hrUnsupportedFormat
+	}
+	if slices.Contains(e.rates, int(f.nSamplesPerSec)) && slices.Contains(e.accepts, spelling(f)) {
+		return sOK
+	}
+	return hrUnsupportedFormat
+}
+
+func (e *fakeEndpoint) defaultFormat() []byte {
+	e.reads++
+	return e.blob
+}
+
+func (e *fakeEndpoint) checkActive() error {
+	e.checks++
+	if e.inactiveAt > 0 && e.checks >= e.inactiveAt {
+		return ErrDeviceGone
+	}
+	return nil
+}
+
+func (e *fakeEndpoint) settleSleep(d time.Duration) { e.slept += d }
+
+// formatBlob is the property value for a default format.
+func formatBlob(channels int, sf SampleFormat, l layout) []byte {
+	f := pcmFormat(48000, channels, sf, l)
+	return slices.Clone(unsafe.Slice((*byte)(unsafe.Pointer(f)), unsafe.Sizeof(*f)))
+}
+
+func TestFindFormat(t *testing.T) {
+	tests := []struct {
+		name     string
+		channels int
+		sf       SampleFormat
+		accepts  []layout
+		def      layout // spelling of the default format, none when zero
+		want     layout
+		queries  int
+		reads    int
+	}{
+		{"mono", 1, SampleS16, []layout{{validBits: 16, mask: 0x4}}, layout{}, layout{validBits: 16, mask: 0x4}, 1, 0},
+		{"24 bits in 32", 2, SampleS32, []layout{{validBits: 24, mask: 0x3}}, layout{}, layout{validBits: 24, mask: 0x3}, 2, 0},
+		{"20 bits in 32", 2, SampleS32, []layout{{validBits: 20, mask: 0x3}}, layout{}, layout{validBits: 20, mask: 0x3}, 3, 0},
+		{"most bits win", 2, SampleS32, []layout{{validBits: 24, mask: 0x3}, {validBits: 32, mask: 0x3}}, layout{}, layout{validBits: 32, mask: 0x3}, 1, 0},
+		{"packed 24 bits", 2, SampleS24, []layout{{validBits: 24, mask: 0x3}}, layout{}, layout{validBits: 24, mask: 0x3}, 1, 0},
+		{"20 bits in packed 24", 2, SampleS24, []layout{{validBits: 20, mask: 0x3}}, layout{}, layout{validBits: 20, mask: 0x3}, 2, 0},
+		{"float", 2, SampleF32, []layout{{validBits: 32, mask: 0x3}}, layout{}, layout{validBits: 32, mask: 0x3}, 1, 0},
+		{"no speaker positions", 10, SampleS32, []layout{{validBits: 24}}, layout{}, layout{validBits: 24}, 3, 0},
+		{"first positions", 8, SampleS32, []layout{{validBits: 24, mask: 0xFF}}, layout{}, layout{validBits: 24, mask: 0xFF}, 5, 0},
+		{"quad", 4, SampleS16, []layout{{validBits: 16, mask: 0x33}}, layout{}, layout{validBits: 16, mask: 0x33}, 3, 0},
+		{"5.1 with side speakers", 6, SampleS16, []layout{{validBits: 16, mask: 0x60F}}, layout{}, layout{validBits: 16, mask: 0x60F}, 3, 0},
+		{"7.1 with side speakers", 8, SampleS16, []layout{{validBits: 16, mask: 0x63F}}, layout{}, layout{validBits: 16, mask: 0x63F}, 3, 0},
+		{"mask of the default format", 4, SampleS16, []layout{{validBits: 16, mask: 0x107}}, layout{validBits: 16, mask: 0x107}, layout{validBits: 16, mask: 0x107}, 4, 1},
+		{"valid bits of the default format", 2, SampleS32, []layout{{validBits: 18, mask: 0x3}}, layout{validBits: 18, mask: 0x3}, layout{validBits: 18, mask: 0x3}, 4, 1},
+		{"plain header", 2, SampleS16, []layout{plainHeader}, layout{}, plainHeader, 2, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := &fakeEndpoint{t: t, channels: tt.channels, sf: tt.sf, accepts: tt.accepts, rates: []int{48000}}
+			if tt.def != (layout{}) {
+				e.blob = formatBlob(tt.channels, tt.sf, tt.def)
+			}
+			f, err := findFormat(e, 48000, tt.channels, tt.sf)
+			if err != nil {
+				t.Fatalf("findFormat: %v", err)
+			}
+			if got := spelling(f); got != tt.want || f.nSamplesPerSec != 48000 {
+				t.Errorf("header = %+v at %d Hz, want %+v at 48000 Hz", got, f.nSamplesPerSec, tt.want)
+			}
+			if e.queries != tt.queries || e.reads != tt.reads {
+				t.Errorf("%d queries and %d property reads, want %d and %d", e.queries, e.reads, tt.queries, tt.reads)
+			}
+		})
+	}
+}
+
+// A default format longer than the header struct still shows its mask and valid
+// bits, although it cannot be passed to the driver.
+func TestFindFormatReadsLongDefaultFormat(t *testing.T) {
+	want := layout{validBits: 16, mask: 0x107}
+	e := &fakeEndpoint{t: t, channels: 4, sf: SampleS16, accepts: []layout{want}, rates: []int{48000},
+		blob: formatBlob(4, SampleS16, want)}
+	e.blob[16]++ // cbSize past the end of the struct
+	f, err := findFormat(e, 48000, 4, SampleS16)
+	if err != nil {
+		t.Fatalf("findFormat: %v", err)
+	}
+	if got := spelling(f); got != want {
+		t.Errorf("header = %+v, want %+v", got, want)
+	}
+}
+
+func TestFindFormatTakesInvalidArgAsRefusal(t *testing.T) {
+	want := layout{validBits: 24, mask: 0x3}
+	e := &fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{want}, rates: []int{48000},
+		failAt: 1, hr: hrInvalidArg}
+	f, err := findFormat(e, 48000, 2, SampleS32)
+	if err != nil {
+		t.Fatalf("findFormat: %v", err)
+	}
+	if got := spelling(f); got != want {
+		t.Errorf("header = %+v, want %+v", got, want)
+	}
+}
+
+func TestFindFormatRejectsChannelsOutsideHeader(t *testing.T) {
+	for _, channels := range []int{-1, 0, 65536 + 2} {
+		e := &fakeEndpoint{t: t, channels: 2, sf: SampleS16, accepts: []layout{{validBits: 16}}, rates: []int{48000}}
+		_, err := findFormat(e, 48000, channels, SampleS16)
+		if _, ok := errors.AsType[*BadFormatError](err); !ok || e.queries != 0 {
+			t.Errorf("%d channels: err = %v after %d queries, want *BadFormatError after none", channels, err, e.queries)
+		}
+	}
+}
+
+func TestFindFormatErrors(t *testing.T) {
+	// 24 valid bits in 32, stereo, at 44.1, 48 and 96 kHz.
+	endpoint := func(t *testing.T) *fakeEndpoint {
+		t.Helper()
+		return &fakeEndpoint{t: t, channels: 2, sf: SampleS32,
+			accepts: []layout{{validBits: 24, mask: 0x3}}, rates: []int{44100, 48000, 96000}}
+	}
+
+	t.Run("refused rate", func(t *testing.T) {
+		_, err := findFormat(endpoint(t), 192000, 2, SampleS32)
+		bre, ok := errors.AsType[*BadRateError](err)
+		if !ok || *bre != (BadRateError{Requested: 192000, Min: 44100, Max: 96000}) {
+			t.Errorf("err = %v, want *BadRateError for 192000 with 44100..96000", err)
+		}
+	})
+	t.Run("refused rate with the plain header", func(t *testing.T) {
+		e := &fakeEndpoint{t: t, channels: 2, sf: SampleS16, accepts: []layout{plainHeader}, rates: []int{44100, 48000}}
+		_, err := findFormat(e, 192000, 2, SampleS16)
+		bre, ok := errors.AsType[*BadRateError](err)
+		if !ok || *bre != (BadRateError{Requested: 192000, Min: 44100, Max: 48000}) {
+			t.Errorf("err = %v, want *BadRateError for 192000 with 44100..48000", err)
+		}
+	})
+	// The plain header says integer PCM, so a float request must not use it.
+	t.Run("plain header for float", func(t *testing.T) {
+		e := &fakeEndpoint{t: t, channels: 2, sf: SampleF32, accepts: []layout{plainHeader}, rates: []int{48000}}
+		_, err := findFormat(e, 48000, 2, SampleF32)
+		if _, ok := errors.AsType[*BadFormatError](err); !ok {
+			t.Errorf("err = %v, want *BadFormatError", err)
+		}
+	})
+	t.Run("refused format", func(t *testing.T) {
+		e := endpoint(t)
+		e.accepts = nil
+		_, err := findFormat(e, 48000, 2, SampleS32)
+		bfe, ok := errors.AsType[*BadFormatError](err)
+		if !ok || *bfe != (BadFormatError{Rate: 48000, Channels: 2, Format: SampleS32}) {
+			t.Errorf("err = %v, want *BadFormatError for 48000 Hz, 2 ch, s32", err)
+		}
+	})
+
+	// At 192 kHz queries 1 to 3 are the usual layouts and the rest is the rate sweep.
+	for _, tt := range []struct {
+		name   string
+		failAt int
+	}{
+		{"lost at the first query", 1},
+		{"lost at the second layout", 2},
+		{"lost in the rate sweep", 5},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := endpoint(t)
+			e.failAt, e.hr = tt.failAt, hrDeviceInvalidated
+			_, err := findFormat(e, 192000, 2, SampleS32)
+			if !errors.Is(err, ErrDeviceGone) {
+				t.Errorf("err = %v, want ErrDeviceGone", err)
+			}
+			if e.queries != tt.failAt {
+				t.Errorf("%d queries, want none after query %d", e.queries, tt.failAt)
+			}
+		})
+	}
+}
+
+// A refusal is checked against the endpoint's own default format, when it has a
+// usable one: an endpoint that is being unplugged refuses that too, for a moment
+// before its state changes.
+func TestFindFormatConfirmsRefusal(t *testing.T) {
+	const ms = time.Millisecond
+	badRate := &BadRateError{Requested: 192000, Min: 44100, Max: 96000}
+	badFormat := &BadFormatError{Rate: 192000, Channels: 2, Format: SampleS32}
+	s32 := layout{validBits: 24, mask: 0x3}
+	def := formatBlob(2, SampleS32, s32)
+	tooLong := slices.Clone(def)
+	tooLong[16]++ // cbSize past the end of the struct
+
+	// The search takes 42 queries: 3 layouts at 192 kHz, then 3 at each of the 11
+	// refused standard rates and 2 at each of the 3 accepted ones.
+	tests := []struct {
+		name                  string
+		blob                  []byte
+		removedAt, inactiveAt int
+		failAt                int
+		want                  error
+		queries, checks       int
+		slept                 time.Duration
+	}{
+		{"healthy", def, 0, 0, 0, badRate, 43, 0, 0},
+		{"no default format", nil, 1, 0, 0, badFormat, 45, 0, 0},
+		{"default format longer than the struct", tooLong, 0, 0, 0, badRate, 42, 0, 0},
+		{"unplugged before the search", def, 1, 3, 0, ErrDeviceGone, 48, 3, 20 * ms},
+		{"unplugged in the rate sweep", def, 21, 1, 0, ErrDeviceGone, 45, 1, 0},
+		{"query fails once the endpoint is gone", def, 1, 0, 47, ErrDeviceGone, 47, 1, 10 * ms},
+		{"refuses its default format but stays active", def, 1, 0, 0, badFormat, 66, 21, 200 * ms},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := &fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{s32}, rates: []int{44100, 48000, 96000},
+				blob: tt.blob, removedAt: tt.removedAt, inactiveAt: tt.inactiveAt, failAt: tt.failAt, hr: hrDeviceInvalidated}
+			_, err := findFormat(e, 192000, 2, SampleS32)
+			if !errors.Is(err, tt.want) && !reflect.DeepEqual(err, tt.want) {
+				t.Errorf("err = %v, want %v", err, tt.want)
+			}
+			if e.queries != tt.queries {
+				t.Errorf("%d queries, want %d", e.queries, tt.queries)
+			}
+			if e.checks != tt.checks || e.slept != tt.slept {
+				t.Errorf("%d state checks and %v of sleep, want %d and %v", e.checks, e.slept, tt.checks, tt.slept)
+			}
+		})
+	}
+
+	// The default format of some devices is an 18-byte WAVEFORMATEX, which a driver
+	// takes as it is. The search takes 30 queries: 2 layouts at each of 15 rates.
+	t.Run("plain default format", func(t *testing.T) {
+		e := &fakeEndpoint{t: t, channels: 2, sf: SampleS16, accepts: []layout{plainHeader}, rates: []int{48000},
+			blob: formatBlob(2, SampleS16, layout{validBits: 16, plain: true})[:18]}
+		_, err := findFormat(e, 192000, 2, SampleS16)
+		if _, ok := errors.AsType[*BadRateError](err); !ok || e.queries != 31 || e.checks != 0 {
+			t.Errorf("err = %v after %d queries and %d state checks, want *BadRateError after 31 and 0", err, e.queries, e.checks)
+		}
+	})
+}
+
+// fakeOpener answers the format search and Initialize.
+type fakeOpener struct {
+	fakeEndpoint
+	fakeInitializer
+}
+
+// Initialize gets the header the search found, the first one the endpoint takes.
+func TestOpenFormat(t *testing.T) {
+	want := layout{validBits: 24, mask: 0x3}
+	c := &fakeOpener{
+		fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{want}, rates: []int{48000}},
+		fakeInitializer{defPer: 100_000, hrs: []hresult{sOK}},
+	}
+	f, err := openFormat(c, 48000, 2, SampleS32)
+	if err != nil {
+		t.Fatalf("openFormat: %v", err)
+	}
+	if len(c.headers) != 1 || spelling(&c.headers[0]) != want || *f != c.headers[0] {
+		t.Errorf("headers of Initialize = %+v, returned %+v, want one with %+v", c.headers, *f, want)
+	}
+}
+
+// An endpoint that is being unplugged can take a header and then fail Initialize
+// before its state changes.
+func TestOpenFormatConfirmsInitializeFailure(t *testing.T) {
+	const errorBusy hresult = 0x800700AA // HRESULT_FROM_WIN32(ERROR_BUSY)
+	tests := []struct {
+		name                  string
+		hr                    hresult
+		removedAt, inactiveAt int
+		want                  error // nil for the Initialize error itself
+		queries, checks       int
+	}{
+		{"unplugged, format refused", hrUnsupportedFormat, 2, 3, ErrDeviceGone, 4, 3},
+		{"unplugged, busy", errorBusy, 2, 3, ErrDeviceGone, 4, 3},
+		{"healthy", errorBusy, 0, 0, nil, 2, 0},
+		{"classified", hrDeviceInUse, 2, 1, nil, 1, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			usual := layout{validBits: 16, mask: 0x3}
+			c := &fakeOpener{
+				fakeEndpoint{t: t, channels: 2, sf: SampleS16, accepts: []layout{usual}, rates: []int{48000},
+					blob: formatBlob(2, SampleS16, usual), removedAt: tt.removedAt, inactiveAt: tt.inactiveAt},
+				fakeInitializer{defPer: 100_000, hrs: []hresult{tt.hr}},
+			}
+			_, err := openFormat(c, 48000, 2, SampleS16)
+			if tt.want != nil {
+				if !errors.Is(err, tt.want) {
+					t.Errorf("err = %v, want %v", err, tt.want)
+				}
+			} else if he, ok := errors.AsType[*hresultError](err); !ok || he.HR != tt.hr {
+				t.Errorf("err = %v, want the Initialize failure 0x%08X", err, uint32(tt.hr))
+			}
+			if c.queries != tt.queries || c.checks != tt.checks {
+				t.Errorf("%d queries and %d state checks, want %d and %d", c.queries, c.checks, tt.queries, tt.checks)
+			}
+		})
+	}
+}
+
+// A failed reactivation leaves no IAudioClient, so the endpoint cannot be asked.
+func TestIsFormatSupportedWithoutClient(t *testing.T) {
+	if hr := new(Client).isFormatSupported(new(waveFormatExtensible)); !hr.refusesFormat() {
+		t.Errorf("isFormatSupported = %s, want a refusal", hr.name())
+	}
+}
+
+// The default format is a user setting, so an endpoint that takes a usual layout
+// must open the same whatever it is set to.
+func TestDefaultFormatDoesNotDecide(t *testing.T) {
+	odd := layout{validBits: 16, mask: 0x5}
+	plainTag := formatBlob(2, SampleS16, odd)
+	plainTag[0], plainTag[1] = 0x1, 0x0
+	tests := []struct {
+		name     string
+		channels int
+		sf       SampleFormat
+		accepts  []layout
+		blobs    [][]byte
+		want     layout
+	}{
+		{"several usual layouts", 8, SampleS32,
+			[]layout{{validBits: 20}, {validBits: 24, mask: 0x63F}, {validBits: 24, mask: 0xFF}},
+			[][]byte{
+				nil,
+				formatBlob(8, SampleS32, layout{validBits: 20}),
+				formatBlob(8, SampleS32, layout{validBits: 24, mask: 0x63F}),
+				formatBlob(8, SampleS32, layout{validBits: 24, mask: 0xFF}),
+			},
+			layout{validBits: 24, mask: 0xFF}},
+		// Each blob shows the mask 0x5, which the endpoint takes, but is no stereo
+		// WAVEFORMATEXTENSIBLE.
+		{"unusable default format", 2, SampleS16,
+			[]layout{odd, plainHeader},
+			[][]byte{
+				nil,
+				formatBlob(2, SampleS16, odd)[:39],
+				plainTag,
+				formatBlob(4, SampleS16, odd),
+			},
+			plainHeader},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for i, blob := range tt.blobs {
+				e := &fakeEndpoint{t: t, channels: tt.channels, sf: tt.sf, accepts: tt.accepts, rates: []int{48000}, blob: blob}
+				f, err := findFormat(e, 48000, tt.channels, tt.sf)
+				if err != nil {
+					t.Errorf("default format %d: %v", i, err)
+					continue
+				}
+				if got := spelling(f); got != tt.want {
+					t.Errorf("default format %d: header = %+v, want %+v", i, got, tt.want)
+				}
+			}
+		})
+	}
+}

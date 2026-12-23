@@ -61,13 +61,17 @@ s, err := capture.Open(capture.Config{
 
 The errors `Open` returns for a setting or a device limit:
 
-- `*BadRateError`: the exact rate is unsupported. It carries the endpoint's supported range when that can be determined.
+- `*BadRateError`: the exact rate is unsupported. It carries the lowest and highest standard rate the endpoint takes.
 - `*BadFormatError`: the channel count and sample format combination is unsupported. Exclusive endpoints commonly accept only specific layouts, such as stereo S16 but not mono.
 - `ErrExclusiveNotAllowed`: exclusive access is disabled for the endpoint.
 - `ErrAccessDenied`: the microphone privacy setting keeps the application off the device.
+
+Exclusive-mode drivers also check the valid bits and the channel mask of a format, so `Open` tries the usual ones for the requested format and channel count, then those of the endpoint's default format, and for `FormatS16LE` with one or two channels also the plain header without either. None of this changes the rate, the channel count or the sample format. `FormatS32LE` is tried with 32, 24 and 20 valid bits and `FormatS243LE` with 24 and 20; `Negotiated().ValidBits` reports the match. An endpoint with an unusual layout may open only while its default format, set in the Sound control panel, shows that layout.
 
 Capture is event-driven: `Read` waits on the audio-ready event and an internal close event, so `Close` unblocks a parked `Read` from another goroutine. One wait lasts at most 1 s, after which `Read` checks the endpoint: it returns `ErrDeviceGone` when the endpoint is invalidated, or when no frame arrives and it is no longer active, and a `*StallError` after about 5 s without a frame, which includes a `Read` on a stream that was never started (on some drivers its first `Read` returns one buffer of silence). A gap in the device position is counted in `Stream.Xruns()`; on a driver whose position does not move, `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` counts instead. The backend does not measure yet how much audio a discontinuity lost: `Stream.LostFrames()` is always 0. `Stream.QueuedFrames()` is always 0 too. Delivered frames are kept equal to the device's own advance (the packet `devicePosition`), so drivers that re-present buffers do not over-deliver and high-rate streams do not silently drop.
 
 ### Validation
 
 Tested on a Sound Blaster ZxR (48 kHz) and a Solid State Logic SSL 2 MkII (48 and 192 kHz). Captured duration matches wall-clock time with zero xruns and no gaps, including at 192 kHz. `*BadRateError` and `*BadFormatError` were confirmed on unsupported rates and channel layouts.
+
+On the USB audio drivers that come with Windows 11 it was tested on a ZOOM AMS-24 (24 valid bits in 32, 44.1 to 96 kHz) and a 384 kHz AudioMoth, and on emulated USB Audio 1.0 and 2.0 devices with 2 to 10 channels, with packed 24-bit samples, and with 18, 20, 24 and 32 valid bits in 32. The emulated devices send a frame counter, and it arrives bit for bit and in channel order. A device unplugged while `Open` runs is reported as `ErrDeviceGone`.

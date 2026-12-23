@@ -350,13 +350,13 @@ func openResolved(r resolved, cfg Config, format uint32) (*Stream, error) {
 }
 
 // Negotiated returns the configuration the hardware accepted, with the actual
-// rate, period size, period count and buffer size filled in. Opening the returned
+// rate, period size, period count and buffer size filled in. Opening its embedded
 // Config again gives the same geometry, except that a buffer under 20 ms, or a
 // single period, is raised when the device can do more. Its BufferFrames is a
 // minimum like any other: set it to 0 when reopening with a smaller PeriodFrames
 // or Periods. All three are counts, not durations: at another Rate set them
 // again, or to 0 for the defaults.
-func (s *Stream) Negotiated() Config { return s.cfg }
+func (s *Stream) Negotiated() Negotiated { return Negotiated{Config: s.cfg} }
 
 // Start begins capture. Call it once before the first Read. A failure a device
 // removal can produce is probed for up to 100 ms before it is returned.
