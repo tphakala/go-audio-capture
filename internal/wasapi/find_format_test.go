@@ -438,19 +438,23 @@ func TestSupportedRates(t *testing.T) {
 		rates   []int
 		// See fakeEndpoint.
 		removedAt, inactiveAt int
+		failAt                int
+		hr                    hresult
 		wantErr               error
 	}{
-		{"24 bits in 32", SampleS32, []layout{s32}, s32, []int{44100, 48000, 64000, 352800}, 0, 0, nil},
-		{"layout of the default format", SampleS16, []layout{{validBits: 16, mask: 0x5}}, layout{validBits: 16, mask: 0x5}, []int{48000}, 0, 0, nil},
-		{"nothing accepted", SampleS32, nil, s32, nil, 0, 0, &BadFormatError{Channels: 2, Format: SampleS32}},
+		{"24 bits in 32", SampleS32, []layout{s32}, s32, []int{44100, 48000, 64000, 352800}, 0, 0, 0, 0, nil},
+		{"layout of the default format", SampleS16, []layout{{validBits: 16, mask: 0x5}}, layout{validBits: 16, mask: 0x5}, []int{48000}, 0, 0, 0, 0, nil},
+		{"nothing accepted", SampleS32, nil, s32, nil, 0, 0, 0, 0, &BadFormatError{Channels: 2, Format: SampleS32}},
 		// The endpoint takes 44.1 kHz at query 17 and refuses everything after it.
-		{"unplugged in the sweep", SampleS32, []layout{s32}, s32, []int{44100, 48000}, 18, 2, ErrDeviceGone},
-		{"unplugged in the sweep, no default format", SampleS32, []layout{s32}, layout{}, []int{44100, 48000}, 18, 1, ErrDeviceGone},
+		{"unplugged in the sweep", SampleS32, []layout{s32}, s32, []int{44100, 48000}, 18, 2, 0, 0, ErrDeviceGone},
+		{"unplugged in the sweep, no default format", SampleS32, []layout{s32}, layout{}, []int{44100, 48000}, 18, 1, 0, 0, ErrDeviceGone},
+		{"unplugged before the sweep", SampleS32, []layout{s32}, s32, []int{44100, 48000}, 1, 2, 0, 0, ErrDeviceGone},
+		{"exclusive access disabled", SampleS32, []layout{s32}, layout{}, nil, 0, 0, 1, hrExclusiveNotAllowed, ErrExclusiveNotAllowed},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := &fakeEndpoint{t: t, channels: 2, sf: tt.sf, accepts: tt.accepts, rates: tt.rates,
-				removedAt: tt.removedAt, inactiveAt: tt.inactiveAt}
+				removedAt: tt.removedAt, inactiveAt: tt.inactiveAt, failAt: tt.failAt, hr: tt.hr}
 			if tt.def != (layout{}) {
 				e.blob = formatBlob(2, tt.sf, tt.def)
 			}

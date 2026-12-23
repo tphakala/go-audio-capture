@@ -47,6 +47,7 @@ func TestSupportedRates(t *testing.T) {
 			RateSupport{}, &BadFormatError{Channels: 2, Format: FormatS32LE}, 1},
 		{"endpoint missing", fakeRateEndpoint{}, wasapi.ErrDeviceGone, 2, FormatS32LE, RateSupport{}, ErrDeviceGone, 1},
 		{"unplugged during the query", fakeRateEndpoint{err: wasapi.ErrDeviceGone}, nil, 2, FormatS32LE, RateSupport{}, ErrDeviceGone, 1},
+		{"exclusive access disabled", fakeRateEndpoint{err: wasapi.ErrExclusiveNotAllowed}, nil, 2, FormatS32LE, RateSupport{}, ErrExclusiveNotAllowed, 1},
 		{"format without a WASAPI layout", fakeRateEndpoint{}, nil, 2, FormatS24LE, RateSupport{}, &ConfigError{Field: fieldFormat}, 0},
 		{"no channels", fakeRateEndpoint{}, nil, 0, FormatS32LE, RateSupport{}, &ConfigError{Field: "channels"}, 0},
 		{"more channels than the header holds", fakeRateEndpoint{}, nil, 16384, FormatS32LE, RateSupport{}, &ConfigError{Field: "channels"}, 0},
