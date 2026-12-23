@@ -330,8 +330,9 @@ func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveForma
 
 // confirmRefusal returns refusal, the *BadFormatError for an endpoint that took
 // nothing, or an error that says why its refusals prove nothing. The endpoint is
-// asked for raw, its own default format (stillTakes). When it refuses that to the
-// end, or has none that a driver can be given, refusal stands.
+// asked for raw, its own default format (stillTakes). refusal stands when it takes
+// that at once, or stays active to the end while it refuses that or has none that a
+// driver can be given.
 func confirmRefusal(p formatProber, raw []byte, refusal error) error {
 	if err := stillTakes(p, passableHeader(raw)); err != nil && !errors.Is(err, errRefused) {
 		return fmt.Errorf("wasapi: refusal not confirmed: %w", err)
