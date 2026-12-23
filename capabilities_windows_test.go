@@ -103,13 +103,13 @@ func TestSupportedRates(t *testing.T) {
 	}
 }
 
-// An id that can never name an endpoint goes through the real lookup and is told from
-// a missing device.
+// A friendly name is no endpoint id. It goes through the real lookup and is told from a
+// missing device.
 func TestSupportedRatesRejectsBadID(t *testing.T) {
 	if _, err := Devices(); err != nil {
 		t.Skipf("enumeration unavailable in this environment: %v", err)
 	}
-	const id = "id\x00"
+	const id = "Microphone (USB Audio)"
 	_, err := SupportedRates(id, 2, FormatS16LE)
 	if be, ok := errors.AsType[*BadDeviceError](err); !ok || be.Value != id || strings.Contains(err.Error(), "hw:") {
 		t.Errorf("SupportedRates = %v, want *BadDeviceError for %q that suggests no Linux id", err, id)
