@@ -28,3 +28,19 @@ func TestReadIAllocFree(t *testing.T) {
 		t.Errorf("ReadI allocs/op = %v, want 0", allocs)
 	}
 }
+
+// TestStatusAllocFree pins STATUS, which Read issues about once a second.
+func TestStatusAllocFree(t *testing.T) {
+	p := newPCM(-1, func(_ int, _ uintptr, arg unsafe.Pointer) error {
+		(*pcmStatus)(arg).State = pcmStateRunning
+		return nil
+	})
+	allocs := testing.AllocsPerRun(1000, func() {
+		if st, err := p.Status(); err != nil || !st.Running {
+			t.Fatalf("Status = (%+v, %v)", st, err)
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("Status allocs/op = %v, want 0", allocs)
+	}
+}

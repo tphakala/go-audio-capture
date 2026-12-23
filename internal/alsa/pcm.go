@@ -45,6 +45,9 @@ type PCM struct {
 	// never heap-allocates. ReadI is single-consumer (Stream.Read drives it),
 	// and Recover never touches this field, so reuse is race-free.
 	xferi Xferi
+	// status is reused across Status calls for the same reason, and only the goroutine
+	// that reads calls Status.
+	status pcmStatus
 
 	mu       sync.Mutex // guards closed and inflight; never held across a syscall
 	cond     sync.Cond  // L == &mu; Close waits on it until inflight drains to 0
