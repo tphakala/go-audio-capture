@@ -182,10 +182,13 @@ type USBInfo struct {
 
 // RateSupport reports which sample rates a device accepts for a given channel
 // count and format, as discovered by SupportedRates. Rates lists the accepted
-// standard rates in ascending order. Min and Max bound the raw hardware rate
-// window (from a single HW_REFINE): for a device with continuous rate support
-// they describe the whole range, so a caller may pick a value not in Rates that
-// still falls within [Min, Max].
+// standard rates in ascending order, and on Windows also the rate of the endpoint's
+// default format, which is the only one of some devices and need not be standard. On
+// Linux Min and Max bound the raw hardware rate window (from a single HW_REFINE):
+// for a device with continuous rate support they describe the whole range, so a
+// caller may pick a value not in Rates that still falls within [Min, Max]. On
+// Windows they are the lowest and highest rate in Rates: a rate between them that is
+// not listed was refused or not asked for.
 type RateSupport struct {
 	Rates    []int
 	Min, Max int

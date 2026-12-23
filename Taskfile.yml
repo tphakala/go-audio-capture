@@ -81,7 +81,7 @@ tasks:
       - go test ./...
 
   vet:
-    desc: Run go vet for amd64, arm64, arm, and 386
+    desc: Run go vet for amd64, arm64, arm, and 386, and for darwin and windows/386 (the stubs of the other platforms)
     # GOOS pinned so `task vet` works from a non-Linux host too (GOOS=darwin with
     # GOARCH=arm/386 is an invalid pair and would fail).
     env:
@@ -91,6 +91,8 @@ tasks:
       - GOARCH=arm64 go vet ./...
       - GOARCH=arm go vet ./...
       - GOARCH=386 go vet ./...
+      - GOOS=darwin GOARCH=arm64 go vet ./...
+      - GOOS=windows GOARCH=386 go vet .
 
   lint:
     desc: Run golangci-lint

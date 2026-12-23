@@ -14,10 +14,14 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/tphakala/go-audio-capture/internal/samplerate"
 )
 
-// ErrClosed is returned by Client.Read after Close has been called (including
-// when Close unblocks a parked Read). The public layer maps it to capture.ErrClosed.
+// ErrClosed is returned by Negotiate, SupportedRates, Start and Read after Close has
+// been called (including when Close unblocks a parked Read). The public layer maps it
+// to capture.ErrClosed in Stream.Start and Stream.Read, where the Close can come from
+// another goroutine.
 var ErrClosed = errors.New("wasapi: stream closed")
 
 const (
@@ -33,8 +37,8 @@ const (
 
 // While an endpoint is being unplugged it refuses every format before its state
 // changes (measured for up to 59 ms on a USB device), and Initialize fails with
-// AUDCLNT_E_UNSUPPORTED_FORMAT or ERROR_BUSY. confirmRefusal checks every
-// settleStep until settleBound has passed.
+// AUDCLNT_E_UNSUPPORTED_FORMAT or ERROR_BUSY. stillTakes checks every settleStep
+// until settleBound has passed.
 const (
 	settleStep  = 10 * time.Millisecond
 	settleBound = 200 * time.Millisecond
@@ -57,12 +61,6 @@ var (
 	waitEvents = windows.WaitForMultipleObjects
 	clockNow   = time.Now
 )
-
-// standardRates is the ladder, in ascending order, probed to classify an
-// unsupported format as a rate problem versus a channel/format problem, and to
-// bound a *BadRateError. It spans the usual PCM rates plus the ultrasonic rates
-// used for bat audio.
-var standardRates = []int{8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000, 250000, 256000, 384000}
 
 // Client is an exclusive-mode WASAPI capture client over one endpoint. Read is
 // single-consumer; Close may be called from another goroutine to unblock a
@@ -105,7 +103,7 @@ type Client struct {
 
 	mu       sync.Mutex // serializes buffer access against Close teardown
 	closed   atomic.Bool
-	readerWG sync.WaitGroup // tracks an in-flight Read so Close waits before closing event handles
+	readerWG sync.WaitGroup // tracks an in-flight Read or SupportedRates, so Close waits before it closes the event handles and releases the COM objects
 
 	diag captureDiag // device-position evidence, dumped by Close under GAC_WASAPI_DIAG (updated under mu)
 }
@@ -152,9 +150,19 @@ func Open(id string) (*Client, error) {
 // device-gone). findFormat picks the valid bits, channel mask and header form, and
 // ValidBits reports the width. On success the endpoint is initialized event-driven
 // and prepared; call Start. On error the Client may hold partially initialized
-// state; the caller must still call Close (idempotent) to release it. The sole
-// caller (the public Stream) does this.
+// state or have lost its IAudioClient, so the caller must still call Close
+// (idempotent), and may call nothing else. The sole caller (the public Stream)
+// does this.
+//
+// Call it once, before another goroutine uses the Client: it holds c.mu to the end,
+// so a Read, Start or Close would wait for the whole search, and it can replace the
+// IAudioClient that a SupportedRates in progress uses.
 func (c *Client) Negotiate(rate, channels int, sf SampleFormat) (Negotiated, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return Negotiated{}, ErrClosed
+	}
 	format, err := openFormat(c, rate, channels, sf)
 	if err != nil {
 		return Negotiated{}, err
@@ -210,7 +218,9 @@ func openFormat(c formatOpener, rate, channels int, sf SampleFormat) (*waveForma
 	if he, ok := errors.AsType[*hresultError](err); ok && he.Unwrap() == nil {
 		// The endpoint took this header a moment ago, so a failure that names no
 		// cause can be an unplug whose state change is still to come.
-		err = confirmRefusal(c, c.defaultFormat(), err)
+		if gone := stillTakes(c, f); errors.Is(gone, ErrDeviceGone) {
+			err = gone
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -288,16 +298,17 @@ func (h hresult) refusesFormat() bool {
 	return h == sFALSE || h == hrUnsupportedFormat || h == hrInvalidArg
 }
 
-// errRefused is firstAccepted's answer when the endpoint refused every layout.
+// errRefused is the answer of firstAccepted when the endpoint refused every layout,
+// and of stillTakes when it refused the header to the end and stayed active.
 var errRefused = errors.New("wasapi: format refused")
 
 // findFormat returns the header the endpoint takes for the exact rate, channel
 // count and sample format. It tries the usual layouts, then the ones the default
 // format adds and the plain header. If all are refused, it asks for all of them at
-// the standard rates: if some rate works, the requested rate was the problem
+// other rates (sweepRates): if some rate works, the requested rate was the problem
 // (*BadRateError with the working range), otherwise the channel/format combo is
 // unsupported (*BadFormatError). Either is confirmed first, because an endpoint
-// that is being unplugged refuses everything (confirmRefusal).
+// that is being unplugged refuses everything (stillTakes).
 func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveFormatExtensible, error) {
 	if channels < 1 || channels > math.MaxUint16 {
 		// The header holds the count in 16 bits, so it would ask for another one.
@@ -309,46 +320,59 @@ func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveForma
 		return f, err
 	}
 	raw := p.defaultFormat()
-	def := parseDeviceFormat(raw)
-	extra := extraLayouts(channels, sf, layouts, &def)
+	extra := extraLayouts(channels, sf, layouts, raw)
 	f, err = firstAccepted(p, rate, channels, sf, extra)
 	if !errors.Is(err, errRefused) {
 		return f, err
 	}
-	rates, err := acceptedRates(p, channels, sf, append(layouts, extra...))
+	rates, err := acceptedRates(p, channels, sf, append(layouts, extra...), raw)
 	if err != nil {
 		return nil, err
 	}
 	if len(rates) == 0 {
 		return nil, confirmRefusal(p, raw, &BadFormatError{Rate: rate, Channels: channels, Format: sf})
 	}
-	return nil, confirmRefusal(p, raw, &BadRateError{Requested: rate, Min: rates[0], Max: rates[len(rates)-1]})
+	return nil, &BadRateError{Requested: rate, Min: rates[0], Max: rates[len(rates)-1]}
 }
 
-// confirmRefusal returns refusal, the error of a refused format or a failed
-// Initialize, or an error that wraps ErrDeviceGone when the endpoint is being
-// unplugged. Until its state changes, such an endpoint refuses every format, so
-// refusal holds only if it takes raw, its own default format.
-// While it refuses that too, the state decides, checked every settleStep for up to
-// settleBound. Without a default format, or with one whose cbSize would make the
-// driver read past the header struct, there is nothing to ask for.
+// confirmRefusal returns refusal, the *BadFormatError for an endpoint that took
+// nothing, or an error that says why its refusals prove nothing. The endpoint is
+// asked for raw, its own default format (stillTakes). refusal stands when it takes
+// that at once, or stays active to the end while it refuses that or has none that a
+// driver can be given.
 func confirmRefusal(p formatProber, raw []byte, refusal error) error {
-	def := rawHeader(raw)
-	if def == nil || waveFormatExSize+uintptr(def.cbSize) > unsafe.Sizeof(*def) {
-		return refusal
+	if err := stillTakes(p, passableHeader(raw)); err != nil && !errors.Is(err, errRefused) {
+		return fmt.Errorf("wasapi: refusal not confirmed: %w", err)
 	}
+	return refusal
+}
+
+// stillTakes returns nil when the endpoint takes f, its default format or a header
+// it took before, at the first ask. An endpoint that is being unplugged refuses
+// every format until its state changes, so after a refusal the state is checked,
+// every settleStep for up to settleBound. The error wraps ErrDeviceGone once the
+// endpoint is no longer active, and errRefused when it refuses f to the end. Taking
+// f after a refusal is an error too: the endpoint may have refused other formats for
+// the same reason. A nil f counts as refused.
+func stillTakes(p formatProber, f *waveFormatExtensible) error {
+	var err error
 	for waited := time.Duration(0); ; waited += settleStep {
-		switch hr := p.isFormatSupported(def); {
-		case hr == sOK:
-			return refusal
-		case !hr.refusesFormat():
-			return &hresultError{Op: "IsFormatSupported", HR: hr}
+		hr := hrUnsupportedFormat
+		if f != nil {
+			hr = p.isFormatSupported(f)
 		}
-		if err := p.checkActive(); err != nil {
+		if hr == sOK {
+			return err // nil at the first ask
+		}
+		err = &hresultError{Op: "IsFormatSupported", HR: hr}
+		if !hr.refusesFormat() {
 			return err
 		}
+		if gone := p.checkActive(); gone != nil {
+			return gone
+		}
 		if waited >= settleBound {
-			return refusal
+			return fmt.Errorf("%w: %w", errRefused, err)
 		}
 		p.settleSleep(settleStep)
 	}
@@ -370,21 +394,85 @@ func firstAccepted(p formatProber, rate, channels int, sf SampleFormat, layouts 
 	return nil, errRefused
 }
 
-// acceptedRates returns the standard rates, in ascending order, at which the
-// endpoint takes any of the layouts. It is empty when there is none.
-func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layout) ([]int, error) {
+// sweepRates lists the rates to ask an endpoint for, in ascending order: the standard
+// ones and that of raw, its default format. A device with one rate of its own has that
+// as the default.
+func sweepRates(raw []byte) []int {
+	def := rawHeader(raw)
+	if def == nil {
+		return samplerate.Standard
+	}
+	rate := int(def.nSamplesPerSec)
+	i, found := slices.BinarySearch(samplerate.Standard, rate)
+	if found {
+		return samplerate.Standard
+	}
+	return slices.Insert(slices.Clone(samplerate.Standard), i, rate)
+}
+
+// acceptedRates returns the rates out of sweepRates(raw) at which the endpoint takes
+// any of the layouts, none when it takes nothing. An endpoint unplugged during the
+// sweep refuses the remaining rates, which would shorten the list, so there is one
+// only if the endpoint still takes the last header it took.
+func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layout, raw []byte) ([]int, error) {
 	var rates []int
-	for _, r := range standardRates {
-		_, err := firstAccepted(p, r, channels, sf, layouts)
+	var last *waveFormatExtensible
+	for _, r := range sweepRates(raw) {
+		f, err := firstAccepted(p, r, channels, sf, layouts)
 		if errors.Is(err, errRefused) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		rates = append(rates, r)
+		rates, last = append(rates, r), f
+	}
+	if last == nil {
+		return nil, nil
+	}
+	if err := stillTakes(p, last); err != nil {
+		return nil, fmt.Errorf("wasapi: rates not confirmed: %w", err)
 	}
 	return rates, nil
+}
+
+// SupportedRates returns the rates, in ascending order, at which the endpoint takes
+// the channel count and sample format in exclusive mode, out of the standard rates
+// and that of its default format. There is at least one when err is nil: an endpoint
+// that takes none gives a *BadFormatError with Rate 0. It does not hold up a Read in
+// another goroutine. A Close during the call waits for it, and the result is then
+// ErrClosed.
+func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return nil, ErrClosed
+	}
+	c.readerWG.Add(1) // under c.mu, as in Read
+	c.mu.Unlock()
+	defer c.readerWG.Done()
+	rates, err := supportedRates(c, channels, sf)
+	if c.closed.Load() {
+		return nil, ErrClosed
+	}
+	return rates, err
+}
+
+// supportedRates asks for every layout findFormat would try, at each rate of
+// sweepRates.
+func supportedRates(p formatProber, channels int, sf SampleFormat) ([]int, error) {
+	if channels < 1 || channels > math.MaxUint16 {
+		// As in findFormat: the header would ask for another count.
+		return nil, &BadFormatError{Channels: channels, Format: sf}
+	}
+	layouts := usualLayouts(channels, sf)
+	raw := p.defaultFormat()
+	layouts = append(layouts, extraLayouts(channels, sf, layouts, raw)...)
+	rates, err := acceptedRates(p, channels, sf, layouts, raw)
+	if err == nil && len(rates) == 0 {
+		err = confirmRefusal(p, raw, &BadFormatError{Channels: channels, Format: sf})
+	}
+	return rates, err
 }
 
 // Start begins capture (IAudioClient::Start). It holds c.mu so it cannot race a
@@ -472,7 +560,8 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 // longer active. On a running stream call it only once GetBuffer has yielded no
 // frames: a stream on an endpoint the user disabled can go on delivering. Any other
 // failure of GetState says nothing either way, so the caller's bound decides. The
-// caller holds c.mu, except in Negotiate, before the stream is shared.
+// caller holds c.mu or is counted in readerWG, so that Close does not release the
+// endpoint meanwhile.
 func (c *Client) checkActive() error {
 	state, err := c.stateFn()
 	switch {
@@ -696,8 +785,8 @@ func (c *Client) Close() error {
 
 func (c *Client) isFormatSupported(f *waveFormatExtensible) hresult {
 	if c.client == nil {
-		// reactivate failed, so there is nothing to ask, and confirmRefusal goes by
-		// the endpoint state alone.
+		// reactivate failed, so there is nothing to ask, and stillTakes goes by the
+		// endpoint state alone.
 		return hrUnsupportedFormat
 	}
 	var closest unsafe.Pointer
@@ -731,7 +820,7 @@ func (c *Client) devicePeriods() (defPer, minPer int64, err error) {
 	return defPer, minPer, nil
 }
 
-// settleSleep waits between two checks of confirmRefusal.
+// settleSleep waits between two checks of stillTakes.
 func (c *Client) settleSleep(d time.Duration) { time.Sleep(d) }
 
 // defaultFormat returns the raw header of the endpoint's default format, or nil.

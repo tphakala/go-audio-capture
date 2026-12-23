@@ -10,6 +10,9 @@ import (
 	"github.com/tphakala/go-audio-capture/internal/wasapi"
 )
 
+// deviceIDForms says in a BadDeviceError what a valid id looks like.
+const deviceIDForms = "the ID of an entry of Devices"
+
 // Devices enumerates active capture endpoints via WASAPI. On Windows the
 // endpoint-id string is the stable identifier (DeviceInfo.ID), so it is also
 // reported as HWAddr and IDStable is always true: there is no separate unstable

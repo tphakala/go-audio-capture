@@ -127,9 +127,9 @@ func listNotes(d *capture.DeviceInfo) string {
 	return strings.Join(notes, "; ")
 }
 
-// printRates prints what the refine-only and the committing rate queries report
-// for one device/channels/format, with how long each took. A query error is
-// printed rather than returned, so the other query still runs.
+// printRates prints what both rate queries report for one device/channels/format,
+// with how long each took. A query error is printed rather than returned, so the
+// other query still runs.
 func printRates(device string, channels int, format string) error {
 	f, err := capture.ParseFormat(format)
 	if err != nil {

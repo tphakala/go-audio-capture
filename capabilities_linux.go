@@ -8,6 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/tphakala/go-audio-capture/internal/alsa"
+	"github.com/tphakala/go-audio-capture/internal/samplerate"
 )
 
 // ratePCM is the capability-query seam that SupportedRates drives; *alsa.PCM
@@ -31,14 +32,6 @@ var openRatePCM = func(card, device int) (ratePCM, error) {
 	return p, nil
 }
 
-// standardRates is the candidate set SupportedRates probes: the common CD/DAT,
-// telephony, and professional/ultrasonic rates. HW_REFINE decides which of
-// these a given device actually accepts.
-var standardRates = []int{
-	8000, 11025, 16000, 22050, 32000, 44100, 48000,
-	64000, 88200, 96000, 176400, 192000, 256000, 352800, 384000,
-}
-
 // SupportedRates reports which standard sample rates the capture device accepts
 // for the given channel count and format. It opens the device once and issues
 // one HW_REFINE ioctl per candidate rate; it never runs HW_PARAMS, PREPARE, or
@@ -54,9 +47,8 @@ var standardRates = []int{
 // id can also fail before any open, with *BadDeviceError for a malformed id,
 // *DeviceNotFoundError (which unwraps to ErrDeviceGone) when a stable id
 // matches nothing present, or *AmbiguousDeviceError when it matches more than
-// one. In the ErrDeviceInUse and
-// ErrDeviceGone cases the caller should fall back to a static rate list rather
-// than treating the query as authoritative.
+// one. After ErrDeviceInUse the caller should fall back to a static rate list
+// rather than treating the query as authoritative.
 func SupportedRates(device string, channels int, format Format) (RateSupport, error) {
 	r, err := prepareQuery(device, channels, format)
 	if err != nil {
@@ -119,7 +111,7 @@ func queryRates(p ratePCM, channels int, format Format) (RateSupport, error) {
 	if err != nil {
 		return RateSupport{}, err
 	}
-	rates, lo, hi, err := p.SupportedRates(channels, af, standardRates)
+	rates, lo, hi, err := p.SupportedRates(channels, af, samplerate.Standard)
 	if err != nil {
 		// The backend rejects this channel/format combo outright (not merely a
 		// rate): report it as a typed BadFormatError, with the channel range it
@@ -152,12 +144,12 @@ func queryRates(p ratePCM, channels int, format Format) (RateSupport, error) {
 // It is more expensive than SupportedRates (one commit per advertised rate) so it
 // is meant for occasional capability discovery, not a hot path. The open is
 // non-blocking (alsa.OpenPCM, like every query here) so it never waits on a busy
-// device. Errors map exactly as SupportedRates: a busy or missing device yields
-// ErrDeviceInUse / ErrDeviceGone (a device removed during the HW_REFINE or
-// HW_PARAMS passes included; see ErrDeviceGone for a removal still in
-// progress) and the caller should fall back to a static list. An ENOMEM from a
-// commit is returned unchanged: it can be temporary, and dropping the rate for
-// it would silently shorten the list.
+// device. Errors map exactly as SupportedRates: a missing device yields
+// ErrDeviceGone (a device removed during the HW_REFINE or HW_PARAMS passes
+// included; see ErrDeviceGone for a removal still in progress), and a busy one
+// ErrDeviceInUse, after which the caller should fall back to a static list. An
+// ENOMEM from a commit is returned unchanged: it can be temporary, and dropping
+// the rate for it would silently shorten the list.
 func SupportedRatesVerified(device string, channels int, format Format) (RateSupport, error) {
 	r, err := prepareQuery(device, channels, format)
 	if err != nil {

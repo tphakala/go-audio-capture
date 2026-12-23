@@ -166,6 +166,22 @@ func TestResolveDeviceMalformed(t *testing.T) {
 	}
 }
 
+// The hint names the forms Linux takes, with and without a reason.
+func TestBadDeviceErrorString(t *testing.T) {
+	const forms = "(want hw:card,device, hw:CARD=name,DEV=dev, or usb:vid:pid:...)"
+	for _, tt := range []struct {
+		err  BadDeviceError
+		want string
+	}{
+		{BadDeviceError{Value: "x"}, `capture: invalid device id "x" ` + forms},
+		{BadDeviceError{Value: "x", Err: errors.New("no colon")}, `capture: invalid device id "x": no colon ` + forms},
+	} {
+		if got := tt.err.Error(); got != tt.want {
+			t.Errorf("Error() = %q, want %q", got, tt.want)
+		}
+	}
+}
+
 // TestBadDeviceErrorCarriesReason pins the fix for the collapsed-diagnostics
 // issue: every rejected id must name why it was rejected, the reason must reach
 // errors.Is / errors.As through Unwrap, and two different failures must not

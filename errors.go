@@ -8,33 +8,36 @@ import (
 	"time"
 )
 
-// ErrClosed is returned by Stream.Read once the stream has been closed, and on
-// Linux by every method of a Controls handle except Close once it has been
-// closed (a second Close returns nil). On other platforms OpenControls returns
-// ErrCapabilitiesUnsupported and no handle exists.
+// ErrClosed is returned by Stream.Start and Stream.Read once the stream has been
+// closed, and on Linux by every method of a Controls handle except Close once it
+// has been closed (a second Close returns nil). On other platforms OpenControls
+// returns ErrCapabilitiesUnsupported and no handle exists.
 var ErrClosed = errors.New("capture: closed")
 
 // ErrExclusiveNotAllowed reports that the device cannot be opened for exclusive
 // capture because exclusive access is disabled for it (Windows: "Allow
-// applications to take exclusive control of this device" is unchecked).
+// applications to take exclusive control of this device" is unchecked). Open and
+// the rate queries return it.
 var ErrExclusiveNotAllowed = errors.New("capture: exclusive access disabled for this device")
 
 // ErrAccessDenied reports that Windows refuses the application access to the
 // device: the microphone privacy setting (Settings, Privacy & security,
 // Microphone, which has a separate switch for desktop apps) is off. Open returns
-// it. On Linux a device node the process may not open fails with an error that
-// wraps EACCES instead.
+// it; SupportedRates does not notice the setting and still lists the rates. On
+// Linux a device node the process may not open fails with an error that wraps
+// EACCES instead.
 var ErrAccessDenied = errors.New("capture: access to the device denied (check the microphone privacy settings in Windows)")
 
 // ErrDeviceInUse reports that the device is held exclusively by another
-// application. On Linux, a busy card that is no longer the unit a stable id
+// application. On Windows only Open returns it: the rate queries answer for a held
+// device too. On Linux, a busy card that is no longer the unit a stable id
 // resolved to is reported as ErrDeviceGone instead.
 var ErrDeviceInUse = errors.New("capture: device is in use by another application")
 
 // ErrDeviceGone reports that the device disappeared (unplugged, disabled, or
 // otherwise invalidated). Open, Start, and Read all return it when the device is
 // missing or removed. On Linux, Read also returns it at the recovery cap when
-// one PVERSION probe finds the device gone, and SupportedRates and
+// one PVERSION probe finds the device gone. SupportedRates and
 // SupportedRatesVerified return it for a query against a device that is gone or
 // was removed mid-query. Resolve returns it wrapped in a *DeviceNotFoundError
 // (which unwraps to it) when an id matches nothing present. A caller can
@@ -50,9 +53,9 @@ var ErrDeviceInUse = errors.New("capture: device is in use by another applicatio
 // fails with any errno but those of a missing element or a denied access is
 // probed the same way for up to 400 ms and otherwise keeps its error (from Set
 // this can be a *ControlValueError), and an open of the device node that fails
-// with EIO during a removal is returned at once. On Windows Open, Start and Read
-// also return it when the audio service is not running. Windows can take a few
-// seconds to report an unplug, and a parked Read returns then.
+// with EIO during a removal is returned at once. On Windows Open, Start, Read and
+// the rate queries also return it when the audio service is not running. Windows
+// can take a few seconds to report an unplug, and a parked Read returns then.
 var ErrDeviceGone = errors.New("capture: device is gone")
 
 // ErrDeviceStalled reports that the device stopped delivering audio while a check
@@ -69,11 +72,11 @@ var ErrDeviceGone = errors.New("capture: device is gone")
 var ErrDeviceStalled = errors.New("capture: device stopped delivering audio")
 
 // ErrCapabilitiesUnsupported reports that a device capability feature is not
-// implemented on this platform (currently Linux/ALSA only): capability queries
-// such as SupportedRates, and hardware controls (OpenControls and the Controls
-// methods). Callers should fall back to a static rate list, or to leaving the
-// gain alone. It is about the platform: on Linux a device that merely lacks a
-// control reports ErrControlNotFound instead.
+// implemented on this platform: hardware controls (OpenControls and the Controls
+// methods) exist on Linux only, and capability queries such as SupportedRates on
+// Linux and on Windows (amd64 and arm64). Callers should fall back to a static rate
+// list, or to leaving the gain alone. It is about the platform: on Linux a device
+// that merely lacks a control reports ErrControlNotFound instead.
 var ErrCapabilitiesUnsupported = errors.New("capture: not supported on this platform")
 
 // ErrControlNotFound reports that a hardware control element does not exist on
@@ -88,7 +91,9 @@ var ErrControlNotFound = errors.New("capture: no such control")
 // "usb:vid:pid:p=port:if=n,dev" and "hw:CARD=name,DEV=dev", plus the
 // current-boot "hw:card,device" (or "card,device", or "hw:card"). The id is
 // malformed, as opposed to well-formed but not currently present, which is
-// *DeviceNotFoundError.
+// *DeviceNotFoundError. On Windows Open and the rate queries return it for an id that
+// Windows does not take for an endpoint id, and for the id of a playback endpoint.
+// Windows checks only the beginning, so an id that was cut off is ErrDeviceGone.
 //
 // Err names the specific reason the id was rejected (which separator was
 // missing, which field was not a number, a malformed percent-escape, and so
@@ -104,9 +109,9 @@ type BadDeviceError struct {
 
 func (e *BadDeviceError) Error() string {
 	if e.Err != nil {
-		return fmt.Sprintf("capture: invalid device id %q: %v (want hw:card,device, hw:CARD=name,DEV=dev, or usb:vid:pid:...)", e.Value, e.Err)
+		return fmt.Sprintf("capture: invalid device id %q: %v (want %s)", e.Value, e.Err, deviceIDForms)
 	}
-	return fmt.Sprintf("capture: invalid device id %q (want hw:card,device, hw:CARD=name,DEV=dev, or usb:vid:pid:...)", e.Value)
+	return fmt.Sprintf("capture: invalid device id %q (want %s)", e.Value, deviceIDForms)
 }
 
 // Unwrap reports the specific parse failure so errors.Is and errors.As can
@@ -119,7 +124,8 @@ func (e *BadDeviceError) Unwrap() error { return e.Err }
 // already retires a device with errors.Is(err, ErrDeviceGone) needs no change,
 // while one that wants to tell a resolve-time absence (an id that resolved to
 // nothing) from a runtime invalidation (a device lost mid-stream) can use
-// errors.As.
+// errors.As. On Windows only Resolve returns it, for every id that matches no active
+// capture endpoint, so also for a malformed one and that of a playback endpoint.
 type DeviceNotFoundError struct {
 	ID string
 }
@@ -253,8 +259,8 @@ func (e *BadRateError) Error() string {
 // counts and bit depths; the library returns this rather than up/down-mixing or
 // converting the sample format. Rate is the rate in play when the combination
 // was rejected, or 0 when the rejection is rate-independent (e.g. a capability
-// query that found the channel/format unsupported at any rate), in which case
-// Error() omits the rate.
+// query that found the channel/format unsupported at any rate, or on Windows at any
+// rate it asks for), in which case Error() omits the rate.
 //
 // MinChannels and MaxChannels are the channel counts the device accepts in
 // Format, taken from the driver's HW_REFINE bounds. They are bounds only: a
@@ -316,7 +322,8 @@ func (e *GeometryError) Error() string {
 // Unwrap returns the driver's error so errors.Is can match its errno.
 func (e *GeometryError) Unwrap() error { return e.Err }
 
-// ConfigError reports an invalid field in a Config passed to Open.
+// ConfigError reports an invalid field in a Config passed to Open, or an invalid
+// channel count or format passed to a rate query.
 type ConfigError struct {
 	Field  string
 	Reason string

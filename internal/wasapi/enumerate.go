@@ -3,6 +3,7 @@
 package wasapi
 
 import (
+	"errors"
 	"slices"
 	"sort"
 	"syscall"
@@ -132,8 +133,12 @@ func DefaultCaptureEndpoint() (Endpoint, error) {
 }
 
 // resolveDevice returns a device pointer for the given endpoint id, or the
-// default capture endpoint when id is "" or "default". The caller must release
-// the returned device. It is used by Open and by DefaultCaptureEndpoint.
+// default capture endpoint when id is "" or "default". An id that GetDevice does not
+// take for one, or that names a playback endpoint, is a *BadIDError. An id it does
+// not find wraps ErrDeviceGone; that can be a damaged one, because it checks only the
+// beginning ("{0.0.1.00000000}." and one more character pass, measured).
+// The caller must release the returned device. It is used by Open and by
+// DefaultCaptureEndpoint.
 func resolveDevice(enum unsafe.Pointer, id string) (unsafe.Pointer, error) {
 	if id == "" || id == "default" {
 		var dev unsafe.Pointer
@@ -146,15 +151,57 @@ func resolveDevice(enum unsafe.Pointer, id string) (unsafe.Pointer, error) {
 	}
 	idw, err := windows.UTF16PtrFromString(id)
 	if err != nil {
-		return nil, err
+		return nil, &BadIDError{ID: id, Err: errors.New("it contains a NUL")}
 	}
 	var dev unsafe.Pointer
 	r, _, _ := syscall.SyscallN(methodAddr(enum, mGetDevice),
 		uintptr(enum), uintptr(unsafe.Pointer(idw)), uintptr(unsafe.Pointer(&dev)))
-	if h := hresult(uint32(r)); h.failed() {
-		return nil, &hresultError{Op: "GetDevice", HR: h}
+	hr, flow := hresult(uint32(r)), uint32(0)
+	if !hr.failed() {
+		if flow, err = dataFlow(dev); err != nil {
+			release(dev)
+			return nil, err
+		}
+	}
+	if err := idError(id, hr, flow); err != nil {
+		release(dev)
+		return nil, err
 	}
 	return dev, nil
+}
+
+// idError returns the error for an id for which GetDevice returned hr and, when that
+// is no failure, GetDataFlow returned flow. It is nil for a capture endpoint.
+func idError(id string, hr hresult, flow uint32) error {
+	failure := &hresultError{Op: "GetDevice", HR: hr}
+	switch {
+	case hr == hrInvalidArg: // the beginning is not that of an endpoint id
+		return &BadIDError{ID: id, Err: failure}
+	case hr.failed():
+		return failure
+	case flow != eCapture:
+		return &BadIDError{ID: id, Err: errors.New("it names a playback endpoint")}
+	}
+	return nil
+}
+
+// dataFlow calls IMMEndpoint::GetDataFlow. GetDevice takes the id of a playback
+// endpoint too, and such an endpoint even answers IsFormatSupported and Initialize.
+func dataFlow(dev unsafe.Pointer) (uint32, error) {
+	var ep unsafe.Pointer
+	r, _, _ := syscall.SyscallN(methodAddr(dev, mQueryInterface),
+		uintptr(dev), uintptr(unsafe.Pointer(&iidIMMEndpoint)), uintptr(unsafe.Pointer(&ep)))
+	if h := hresult(uint32(r)); h.failed() {
+		return 0, &hresultError{Op: "QueryInterface(IMMEndpoint)", HR: h}
+	}
+	defer release(ep)
+	var flow uint32
+	r, _, _ = syscall.SyscallN(methodAddr(ep, mEndpointGetDataFlow),
+		uintptr(ep), uintptr(unsafe.Pointer(&flow)))
+	if h := hresult(uint32(r)); h.failed() {
+		return 0, &hresultError{Op: "IMMEndpoint::GetDataFlow", HR: h}
+	}
+	return flow, nil
 }
 
 // enumEndpoints calls IMMDeviceEnumerator::EnumAudioEndpoints.
