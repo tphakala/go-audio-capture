@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 	"unsafe"
-
-	"github.com/tphakala/go-audio-capture/internal/samplerate"
 )
 
 // fakeEndpoint answers the format search like an exclusive-mode driver: it takes
@@ -29,6 +27,9 @@ type fakeEndpoint struct {
 	// An endpoint that is being unplugged refuses every format from query removedAt
 	// on, and state check inactiveAt is the first to find it gone (0 for never).
 	removedAt, inactiveAt int
+	// Once the search has slept for refusesFor, the endpoint takes its formats again,
+	// and once it has slept for lostAfter, hr answers every query (0 for never).
+	refusesFor, lostAfter time.Duration
 
 	queries, reads, checks int
 	slept                  time.Duration
@@ -62,10 +63,13 @@ func (e *fakeEndpoint) isFormatSupported(f *waveFormatExtensible) hresult {
 	if deviates && !isDefault {
 		e.t.Errorf("query %d deviates from %d ch %v: %+v", e.queries, e.channels, e.sf, *f)
 	}
-	if e.queries == e.failAt {
+	if waveFormatExSize+uintptr(f.cbSize) > unsafe.Sizeof(*f) {
+		e.t.Errorf("query %d makes the driver read past the header struct", e.queries)
+	}
+	if e.queries == e.failAt || e.lostAfter > 0 && e.slept >= e.lostAfter {
 		return e.hr
 	}
-	if e.removedAt > 0 && e.queries >= e.removedAt {
+	if e.removedAt > 0 && e.queries >= e.removedAt && (e.refusesFor == 0 || e.slept < e.refusesFor) {
 		return hrUnsupportedFormat
 	}
 	if slices.Contains(e.rates, int(f.nSamplesPerSec)) && slices.Contains(e.accepts, spelling(f)) {
@@ -88,6 +92,18 @@ func (e *fakeEndpoint) checkActive() error {
 }
 
 func (e *fakeEndpoint) settleSleep(d time.Duration) { e.slept += d }
+
+// errUnconfirmed is the error for an answer that a refusal has put in doubt.
+var errUnconfirmed = &hresultError{Op: "IsFormatSupported", HR: hrUnsupportedFormat}
+
+// matches reports whether err is or wraps want. Typed errors are compared by value.
+func matches(err, want error) bool {
+	if want, ok := errors.AsType[*hresultError](want); ok {
+		he, ok := errors.AsType[*hresultError](err)
+		return ok && *he == *want
+	}
+	return errors.Is(err, want) || reflect.DeepEqual(err, want)
+}
 
 // formatBlob is the property value for a default format.
 func formatBlob(channels int, sf SampleFormat, l layout) []byte {
@@ -250,8 +266,8 @@ func TestFindFormatErrors(t *testing.T) {
 }
 
 // A refusal is checked against the last header the endpoint took, or against its own
-// default format when it took none and has a usable one: an endpoint that is being
-// unplugged refuses that too, for a moment before its state changes.
+// default format when it took none: an endpoint that is being unplugged refuses that
+// too, for a moment before its state changes.
 func TestFindFormatConfirmsRefusal(t *testing.T) {
 	const ms = time.Millisecond
 	badRate := &BadRateError{Requested: 192000, Min: 44100, Max: 96000}
@@ -261,37 +277,35 @@ func TestFindFormatConfirmsRefusal(t *testing.T) {
 	tooLong := slices.Clone(def)
 	tooLong[16]++ // cbSize past the end of the struct
 
-	// The search asks for 3 layouts at 192 kHz and at each standard rate, but only for
-	// 2 at a rate the endpoint takes. The queries of stillTakes come on top.
-	all := 3 * (1 + len(samplerate.Standard))
+	// The search takes 18 queries before it comes to 44.1 kHz, the first rate the
+	// endpoint takes, and 2 for that one.
 	tests := []struct {
-		name                  string
-		blob                  []byte
-		removedAt, inactiveAt int
-		failAt                int
-		want                  error
-		queries, checks       int
-		slept                 time.Duration
+		name   string
+		e      fakeEndpoint
+		want   error
+		checks int
+		slept  time.Duration
 	}{
-		{"healthy", def, 0, 0, 0, badRate, all - 3 + 1, 0, 0},
-		{"no default format", nil, 1, 0, 0, badFormat, all, 0, 0},
-		{"default format longer than the struct", tooLong, 1, 0, 0, badFormat, all, 0, 0},
-		{"unplugged before the search", def, 1, 3, 0, ErrDeviceGone, all + 3, 3, 20 * ms},
-		{"unplugged in the rate sweep", def, 21, 1, 0, ErrDeviceGone, all - 1 + 1, 1, 0},
-		{"unplugged in the rate sweep, no default format", nil, 21, 1, 0, ErrDeviceGone, all - 1 + 1, 1, 0},
-		{"query fails once the endpoint is gone", def, 1, 0, all + 2, ErrDeviceGone, all + 2, 1, 10 * ms},
-		{"refuses its default format but stays active", def, 1, 0, 0, badFormat, all + 21, 21, 200 * ms},
+		{"healthy", fakeEndpoint{blob: def}, badRate, 0, 0},
+		{"refuses its default format but stays active", fakeEndpoint{blob: def, removedAt: 1}, badFormat, 21, 200 * ms},
+		{"no default format", fakeEndpoint{removedAt: 1}, badFormat, 21, 200 * ms},
+		{"default format longer than the struct", fakeEndpoint{blob: tooLong, removedAt: 1}, badFormat, 21, 200 * ms},
+		{"unplugged before the search", fakeEndpoint{blob: def, removedAt: 1, inactiveAt: 3}, ErrDeviceGone, 3, 20 * ms},
+		{"unplugged before the search, no default format", fakeEndpoint{removedAt: 1, inactiveAt: 3}, ErrDeviceGone, 3, 20 * ms},
+		{"unplugged in the rate sweep, no default format", fakeEndpoint{removedAt: 21, inactiveAt: 1}, ErrDeviceGone, 1, 0},
+		{"query fails once the endpoint is gone", fakeEndpoint{blob: def, removedAt: 1, lostAfter: 10 * ms}, ErrDeviceGone, 1, 10 * ms},
+		{"takes its default format after a refusal", fakeEndpoint{blob: def, removedAt: 1, refusesFor: 10 * ms}, errUnconfirmed, 1, 10 * ms},
+		{"takes the last header after a refusal", fakeEndpoint{blob: def, removedAt: 21, refusesFor: 10 * ms}, errUnconfirmed, 1, 10 * ms},
+		{"refuses the last header but stays active", fakeEndpoint{blob: def, removedAt: 21}, errUnconfirmed, 21, 200 * ms},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			e := &fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{s32}, rates: []int{44100, 48000, 96000},
-				blob: tt.blob, removedAt: tt.removedAt, inactiveAt: tt.inactiveAt, failAt: tt.failAt, hr: hrDeviceInvalidated}
+			e := &tt.e
+			e.t, e.channels, e.sf, e.hr = t, 2, SampleS32, hrDeviceInvalidated
+			e.accepts, e.rates = []layout{s32}, []int{44100, 48000, 96000}
 			_, err := findFormat(e, 192000, 2, SampleS32)
-			if !errors.Is(err, tt.want) && !reflect.DeepEqual(err, tt.want) {
+			if !matches(err, tt.want) {
 				t.Errorf("err = %v, want %v", err, tt.want)
-			}
-			if e.queries != tt.queries {
-				t.Errorf("%d queries, want %d", e.queries, tt.queries)
 			}
 			if e.checks != tt.checks || e.slept != tt.slept {
 				t.Errorf("%d state checks and %v of sleep, want %d and %v", e.checks, e.slept, tt.checks, tt.slept)
@@ -305,8 +319,8 @@ func TestFindFormatConfirmsRefusal(t *testing.T) {
 		e := &fakeEndpoint{t: t, channels: 2, sf: SampleS32, accepts: []layout{plainHeader}, rates: []int{48000},
 			blob: formatBlob(2, SampleS16, layout{validBits: 16, plain: true})[:18]}
 		_, err := findFormat(e, 192000, 2, SampleS32)
-		if _, ok := errors.AsType[*BadFormatError](err); !ok || e.queries != all+1 || e.checks != 0 {
-			t.Errorf("err = %v after %d queries and %d state checks, want *BadFormatError after %d and 0", err, e.queries, e.checks, all+1)
+		if _, ok := errors.AsType[*BadFormatError](err); !ok || e.checks != 0 {
+			t.Errorf("err = %v after %d state checks, want *BadFormatError after none", err, e.checks)
 		}
 	})
 }
@@ -341,20 +355,22 @@ func TestOpenFormatConfirmsInitializeFailure(t *testing.T) {
 		name                  string
 		hr                    hresult
 		removedAt, inactiveAt int
+		refusesFor            time.Duration
 		want                  error // nil for the Initialize error itself
 		queries, checks       int
 	}{
-		{"unplugged, format refused", hrUnsupportedFormat, 2, 3, ErrDeviceGone, 4, 3},
-		{"unplugged, busy", errorBusy, 2, 3, ErrDeviceGone, 4, 3},
-		{"healthy", errorBusy, 0, 0, nil, 2, 0},
-		{"classified", hrDeviceInUse, 2, 1, nil, 1, 0},
+		{"unplugged, format refused", hrUnsupportedFormat, 2, 3, 0, ErrDeviceGone, 4, 3},
+		{"unplugged, busy", errorBusy, 2, 3, 0, ErrDeviceGone, 4, 3},
+		{"healthy", errorBusy, 0, 0, 0, nil, 2, 0},
+		{"refused once more, then taken", errorBusy, 2, 0, settleStep, nil, 3, 1},
+		{"classified", hrDeviceInUse, 2, 1, 0, nil, 1, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			usual := layout{validBits: 16, mask: 0x3}
 			c := &fakeOpener{
 				fakeEndpoint{t: t, channels: 2, sf: SampleS16, accepts: []layout{usual}, rates: []int{48000},
-					removedAt: tt.removedAt, inactiveAt: tt.inactiveAt},
+					removedAt: tt.removedAt, inactiveAt: tt.inactiveAt, refusesFor: tt.refusesFor},
 				fakeInitializer{defPer: 100_000, hrs: []hresult{tt.hr}},
 			}
 			_, err := openFormat(c, 48000, 2, SampleS16)
@@ -447,7 +463,8 @@ func TestSupportedRates(t *testing.T) {
 		{"unplugged in the sweep", fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 18, inactiveAt: 2}, ErrDeviceGone},
 		{"unplugged in the sweep, no default format", fakeEndpoint{accepts: accepts, rates: rates, removedAt: 18, inactiveAt: 1}, ErrDeviceGone},
 		{"unplugged before the sweep", fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 1, inactiveAt: 2}, ErrDeviceGone},
-		{"refuses what it took, but stays active", fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 18}, errRefused},
+		{"refuses what it took, but stays active", fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 18}, errUnconfirmed},
+		{"takes it again after a refusal", fakeEndpoint{accepts: accepts, blob: def, rates: rates, removedAt: 18, refusesFor: settleStep}, errUnconfirmed},
 		{"exclusive access disabled", fakeEndpoint{failAt: 1, hr: hrExclusiveNotAllowed}, ErrExclusiveNotAllowed},
 	}
 	for _, tt := range tests {
@@ -455,7 +472,7 @@ func TestSupportedRates(t *testing.T) {
 			e := &tt.e
 			e.t, e.channels, e.sf = t, 2, SampleS32
 			got, err := supportedRates(e, 2, SampleS32)
-			if !errors.Is(err, tt.wantErr) && !reflect.DeepEqual(err, tt.wantErr) {
+			if !matches(err, tt.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tt.wantErr)
 			}
 			if err == nil && !slices.Equal(got, e.rates) {

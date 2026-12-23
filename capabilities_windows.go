@@ -33,7 +33,9 @@ var openRateEndpoint = func(id string) (rateEndpoint, error) {
 // WASAPI does not have, and a channel count out of range yield *ConfigError before
 // the endpoint is opened. An endpoint that is missing or removed during the query,
 // or a stopped audio service, yields ErrDeviceGone, and one with exclusive access
-// disabled ErrExclusiveNotAllowed.
+// disabled ErrExclusiveNotAllowed. When the endpoint refuses a format it took, but
+// stays present, the list could be short, and an error that names IsFormatSupported
+// is returned instead.
 func SupportedRates(device string, channels int, format Format) (RateSupport, error) {
 	sf, err := validateLayout(channels, format)
 	if err != nil {

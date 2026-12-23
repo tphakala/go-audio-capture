@@ -127,6 +127,7 @@ Both return:
 - `*ConfigError` for a channel count out of range, and on Windows for `FormatS24LE`;
 - `ErrDeviceGone` when the device is missing or was removed during the query, or the Windows audio service is not running (on Linux, [unplug during a call](errors.md#unplug-during-a-call-linux) covers a removal still in progress);
 - on Windows, `ErrExclusiveNotAllowed` when exclusive access is disabled for the endpoint;
+- on Windows, an error that names `IsFormatSupported` when the endpoint, asked again at the end, refuses a format it took during the query, because the list could be short;
 - on Linux, from `SupportedRatesVerified` only, the driver's `ENOMEM` unchanged when the buffer for a rate cannot be allocated, which can be temporary;
 - `ErrCapabilitiesUnsupported` on platforms other than Linux and Windows on amd64 or arm64.
 
