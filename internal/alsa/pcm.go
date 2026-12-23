@@ -319,14 +319,14 @@ func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods
 // commitGeometry commits the geometry refineGeometry picks and prepares the stream. A
 // driver can refuse the buffer even then: the ring cannot be allocated (ENOMEM), or HD
 // Audio has too few descriptors for it, which it says in PREPARE (EINVAL) up to v6.8. It
-// is then asked for half as many periods, down to periods. HW_PARAMS is accepted after
-// both refusals, in OPEN and in SETUP. The last refusal is a *GeometryError. On some USB
+// is then asked for at least half as many periods, down to periods. HW_PARAMS is accepted
+// after both refusals, in OPEN and in SETUP. The last refusal is a *GeometryError. On some USB
 // devices its EINVAL is about the rate, which only the commit resolves; GeometryError's
 // doc says so. The other errnos (EBUSY, ENOSPC for USB bandwidth, ENODEV, EBADFD, EIO)
 // say nothing about the geometry and are returned as they are.
 func (p *PCM) commitGeometry(hw *HwParams, rate, periodFrames, periods, minBufferFrames int) (Negotiated, error) {
 	base, count := *hw, math.MaxInt
-	for ask := periods; ; ask, minBufferFrames = count, 0 {
+	for ask := periods; ; ask, minBufferFrames = count, 1 { // 1 frame: at least ask, not the nearest
 		*hw = base
 		if err := p.refineGeometry(hw, rate, periodFrames, ask, minBufferFrames); err != nil {
 			return Negotiated{}, err

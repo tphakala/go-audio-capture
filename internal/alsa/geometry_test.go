@@ -399,6 +399,11 @@ func TestVerifyRateMatchesNegotiate(t *testing.T) {
 			d.periodsMax, d.unready = 1024, above(4*7680, unix.EINVAL) // 80 ms at 384 kHz
 			return d.ioctl
 		},
+		"few counts": func() ioctlFunc {
+			d := plainDevice()
+			d.periodsList, d.refuse = []uint32{2, 8, 9}, above(4*960, unix.EINVAL) // 80 ms at 48 kHz
+			return d.ioctl
+		},
 	}
 	for name, mk := range devices {
 		for _, rate := range []int{8000, 16000, 44100, 48000, 88200, 96000, 192000, 384000} {
@@ -879,6 +884,7 @@ func TestNegotiateShortensARefusedBuffer(t *testing.T) {
 		{"own period count", nil, above(500*ms, unix.ENOMEM), nil, 100, 0, []uint32{100}, unix.ENOMEM},
 		{"own period count below 4", nil, above(40*ms, unix.ENOMEM), nil, 2, 100 * ms, []uint32{5, 2}, nil},
 		{"discrete counts", []uint32{2, 4, 8, 16, 32, 64, 128}, above(500*ms, unix.ENOMEM), nil, 4, 2000 * ms, []uint32{128, 64, 32, 16}, nil},
+		{"Periods is a minimum", []uint32{2, 8, 9}, above(160*ms, unix.ENOMEM), nil, 4, 2000 * ms, []uint32{9, 8}, nil},
 		{"one count only", []uint32{128}, above(500*ms, unix.ENOMEM), nil, 4, 2000 * ms, []uint32{128, 128, 128, 128, 128, 128}, unix.ENOMEM},
 		{"device gone after a refusal", nil, func(frames uint32) error {
 			if frames > 1000*ms {
