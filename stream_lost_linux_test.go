@@ -298,8 +298,7 @@ func TestLostFramesKeepsTheTimeline(t *testing.T) {
 				r.update()
 				if !exact && r.stopped == 0 {
 					r.stalled, r.silentIn = r.c.now, rng.Int64N(2)*(21*ms+rng.Int64N(40*ms)) // a period comes first, or it is a second stall
-					// The consumer keeps reading meanwhile: silence that passes between two
-					// reads that still find frames is not counted.
+					// The consumer keeps reading meanwhile.
 					r.lateBy, r.sleepBy, r.statusIn, r.c.pauseIn = 0, 0, 0, 0
 				}
 			}
@@ -329,8 +328,8 @@ func TestLostFramesKeepsTheTimeline(t *testing.T) {
 }
 
 // TestLostFramesWithoutAStopTime covers the gaps where the kernel does not say
-// when delivery broke. The estimate then counts from the last read, which for a
-// reader that keeps up is the same number.
+// when delivery broke. The estimate then counts from the last position that is known, so
+// it does not matter how much waited in the ring.
 func TestLostFramesWithoutAStopTime(t *testing.T) {
 	overrun := func(r *ringPCM, _ func()) { r.c.now += 300 * ms }
 	latched := func(r *ringPCM) { r.stamp = func(int64) int64 { return r.started } }
@@ -349,8 +348,6 @@ func TestLostFramesWithoutAStopTime(t *testing.T) {
 			read()
 			r.c.now += 300 * ms
 		}, 0},
-		// 40 ms of the ring is unread after the read, so it fills 40 ms later and the
-		// 5 ms until the next Read is all the estimate cannot see.
 		{"stamp latched, reader behind", latched, func(r *ringPCM, read func()) {
 			r.c.now += 60 * ms
 			read()
