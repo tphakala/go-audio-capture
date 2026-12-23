@@ -293,8 +293,8 @@ func (e *BadFormatError) Error() string {
 // ones after defaults and, on Linux, the geometry floor, except PeriodFrames,
 // which keeps a period size already chosen when only the period count failed, and
 // Periods, which is then the count computed from BufferFrames when that was set
-// and needs more. Err is the driver's error (on Linux HW_PARAMS for a refused
-// commit, HW_REFINE when no nearby value could be pinned; on Windows
+// and needs more. Err is the driver's error (on Linux HW_PARAMS or PREPARE for a
+// refused commit, HW_REFINE when no nearby value could be pinned; on Windows
 // IAudioClient::Initialize with its HRESULT, for the last geometry tried).
 //
 // Open has shortened the buffer by then, on Linux down to Periods (4 when that is 0) and

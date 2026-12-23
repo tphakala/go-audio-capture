@@ -220,8 +220,8 @@ type RateSupport struct {
 // BufferFrames asks for a buffer of at least that many frames, in as many periods as the
 // granted period size needs. When the device allows no more, Open succeeds with less: it
 // takes the largest period count the device has, and halves a buffer that the driver
-// cannot allocate, on Linux down to Periods (4 when that is 0). On Windows it asks for
-// 2 s at most.
+// refuses, mostly because it cannot allocate it, on Linux down to Periods (4 when that
+// is 0). On Windows it asks for 2 s at most.
 //
 // A negative PeriodFrames, Periods or BufferFrames, or one above 2147483647, is a
 // *ConfigError. So is a Rate or Channels above that on Linux, and on Windows one that

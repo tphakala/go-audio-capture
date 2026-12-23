@@ -89,8 +89,9 @@ type fakeStepDevice struct {
 	// the bounds to the nearest members inside them, as snd_interval_list does.
 	periodsList []uint32
 
-	allocMax uint32   // HW_PARAMS fails with ENOMEM above this many buffer frames; 0 means never
-	commits  []uint32 // the period count of each HW_PARAMS
+	refuse  func(frames uint32) error // what HW_PARAMS says to a buffer of frames; nil takes any
+	unready func(frames uint32) error // the same for PREPARE
+	commits []uint32                  // the period count of each HW_PARAMS
 
 	refineRmasks []uint32
 	hwParamsN    int
@@ -211,13 +212,30 @@ func (d *fakeStepDevice) ioctl(_ int, req uintptr, arg unsafe.Pointer) error {
 			return unix.EINVAL
 		}
 		d.commits = append(d.commits, nlo)
-		if d.allocMax != 0 && plo*nlo > d.allocMax {
-			return unix.ENOMEM
+		if d.refuse != nil {
+			if err := d.refuse(plo * nlo); err != nil {
+				return err
+			}
 		}
 		setInterval(hw, ParamBufferSize, plo*nlo, plo*nlo)
 		d.committed = *hw
+	case iocPrepare:
+		if d.unready != nil {
+			frames, _ := d.committed.Interval(ParamBufferSize)
+			return d.unready(frames)
+		}
 	}
 	return nil
+}
+
+// above refuses a buffer of more than limit frames with err.
+func above(limit uint32, err error) func(frames uint32) error {
+	return func(frames uint32) error {
+		if frames > limit {
+			return err
+		}
+		return nil
+	}
 }
 
 // stepDevice44100 is the issue #21 device: an HDA-like controller whose period
@@ -359,8 +377,8 @@ func TestNegotiateGeometryUnchangedWhenTargetValid(t *testing.T) {
 }
 
 func TestVerifyRateMatchesNegotiate(t *testing.T) {
-	// Probe equals open: at the geometry where a default open ends its search,
-	// VerifyRate is true iff Negotiate commits, on devices that fail in different ways.
+	// VerifyRate is true iff an open with the defaults succeeds, on devices that fail in
+	// different ways: the search of that open ends at the geometry VerifyRate probes.
 	gapDevice := func() ioctlFunc {
 		d := plainDevice()
 		d.rates = map[uint32]bool{44100: true, 48000: true, 96000: true}
@@ -371,10 +389,20 @@ func TestVerifyRateMatchesNegotiate(t *testing.T) {
 		"floor":      func() ioctlFunc { return fakeGeometryDevice(44100, 96000, 8, 64) },
 		"refine lie": func() ioctlFunc { return fakeCommitDevice(8000, 384000, map[uint32]bool{48000: true, 384000: true}) },
 		"gap":        gapDevice,
+		"small buffer": func() ioctlFunc {
+			d := plainDevice()
+			d.periodsMax, d.refuse = 1024, above(4*1920, unix.EINVAL) // 80 ms at 96 kHz
+			return d.ioctl
+		},
+		"few descriptors": func() ioctlFunc {
+			d := plainDevice()
+			d.periodsMax, d.unready = 1024, above(4*7680, unix.EINVAL) // 80 ms at 384 kHz
+			return d.ioctl
+		},
 	}
 	for name, mk := range devices {
 		for _, rate := range []int{8000, 16000, 44100, 48000, 88200, 96000, 192000, 384000} {
-			_, nerr := newPCM(-1, mk()).Negotiate(rate, 2, FormatS32LE, DefaultPeriodFrames(rate), DefaultPeriods, 0)
+			_, nerr := newPCM(-1, mk()).Negotiate(rate, 2, FormatS32LE, DefaultPeriodFrames(rate), DefaultPeriods, 2*rate)
 			ok, verr := newPCM(-1, mk()).VerifyRate(2, FormatS32LE, rate)
 			if verr != nil {
 				t.Errorf("%s @ %d: VerifyRate error %v", name, rate, verr)
@@ -832,28 +860,43 @@ func TestNegotiateMinBufferProperties(t *testing.T) {
 
 func TestNegotiateShortensARefusedBuffer(t *testing.T) {
 	const ms = 48 // frames
+	type answer = func(frames uint32) error
 	for _, tt := range []struct {
 		name               string
 		periodsList        []uint32
-		allocMax           uint32
+		refuse, unready    answer
 		periods, minBuffer int
 		commits            []uint32
-		refused            bool
+		wantErr            error // with a *GeometryError for EINVAL and ENOMEM
 	}{
-		{"fits", nil, 0, 4, 2000 * ms, []uint32{100}, false},
-		{"half a second fits", nil, 500 * ms, 4, 2000 * ms, []uint32{100, 50, 25}, false},
-		{"only 20 ms x 4 fits", nil, 80 * ms, 4, 2000 * ms, []uint32{100, 50, 25, 12, 6, 4}, false},
-		{"nothing fits", nil, 1, 4, 2000 * ms, []uint32{100, 50, 25, 12, 6, 4}, true},
-		{"own period count", nil, 500 * ms, 100, 0, []uint32{100}, true},
-		{"discrete counts", []uint32{2, 4, 8, 16, 32, 64, 128}, 500 * ms, 4, 2000 * ms, []uint32{128, 64, 32, 16}, false},
-		{"one count only", []uint32{128}, 500 * ms, 4, 2000 * ms, []uint32{128, 128, 128, 128, 128, 128}, true},
+		{"fits", nil, nil, nil, 4, 2000 * ms, []uint32{100}, nil},
+		{"half a second fits", nil, above(500*ms, unix.ENOMEM), nil, 4, 2000 * ms, []uint32{100, 50, 25}, nil},
+		{"only 20 ms x 4 fits", nil, above(80*ms, unix.EINVAL), nil, 4, 2000 * ms, []uint32{100, 50, 25, 12, 6, 4}, nil},
+		{"PREPARE takes half a second", nil, nil, above(500*ms, unix.EINVAL), 4, 2000 * ms, []uint32{100, 50, 25}, nil},
+		{"one refuses, then the other", nil, above(1000*ms, unix.ENOMEM), above(500*ms, unix.EINVAL), 4, 2000 * ms, []uint32{100, 50, 25}, nil},
+		{"nothing fits", nil, above(1, unix.ENOMEM), nil, 4, 2000 * ms, []uint32{100, 50, 25, 12, 6, 4}, unix.ENOMEM},
+		{"PREPARE takes nothing", nil, nil, above(1, unix.EINVAL), 4, 2000 * ms, []uint32{100, 50, 25, 12, 6, 4}, unix.EINVAL},
+		{"own period count", nil, above(500*ms, unix.ENOMEM), nil, 100, 0, []uint32{100}, unix.ENOMEM},
+		{"own period count below 4", nil, above(40*ms, unix.ENOMEM), nil, 2, 100 * ms, []uint32{5, 2}, nil},
+		{"discrete counts", []uint32{2, 4, 8, 16, 32, 64, 128}, above(500*ms, unix.ENOMEM), nil, 4, 2000 * ms, []uint32{128, 64, 32, 16}, nil},
+		{"one count only", []uint32{128}, above(500*ms, unix.ENOMEM), nil, 4, 2000 * ms, []uint32{128, 128, 128, 128, 128, 128}, unix.ENOMEM},
+		{"device gone after a refusal", nil, func(frames uint32) error {
+			if frames > 1000*ms {
+				return unix.ENOMEM
+			}
+			return unix.ENODEV
+		}, nil, 4, 2000 * ms, []uint32{100, 50}, unix.ENODEV},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := plainDevice()
-			d.periodsMax, d.periodsList, d.allocMax = 1024, tt.periodsList, tt.allocMax
+			d.periodsMax, d.periodsList, d.refuse, d.unready = 1024, tt.periodsList, tt.refuse, tt.unready
 			_, err := newPCM(-1, d.ioctl).Negotiate(48000, 2, FormatS16LE, 20*ms, tt.periods, tt.minBuffer)
-			if _, refused := errors.AsType[*GeometryError](err); refused != tt.refused || (err != nil) != tt.refused {
-				t.Errorf("err = %v", err)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("err = %v, want %v", err, tt.wantErr)
+			}
+			refused := tt.wantErr != nil && !errors.Is(tt.wantErr, unix.ENODEV)
+			if _, geometry := errors.AsType[*GeometryError](err); geometry != refused {
+				t.Errorf("err = %v, want a *GeometryError only when every buffer was refused", err)
 			}
 			if !slices.Equal(d.commits, tt.commits) {
 				t.Errorf("HW_PARAMS with %v periods, want %v", d.commits, tt.commits)

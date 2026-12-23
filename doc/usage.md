@@ -89,7 +89,7 @@ Not every device takes 2 s:
 - HD Audio on Linux takes at most 32 periods, 640 ms at the default period. Set a longer `PeriodFrames` for more.
 - The Windows driver for USB Audio 1.0 takes fewer than 64 periods, so `Open` raises its period to 40 ms, unless `PeriodFrames` is set.
 - Old kernels and some Linux drivers limit the buffer in bytes, which matters at high rates and channel counts.
-- When a driver cannot allocate the buffer, `Open` halves it until it fits, on Linux down to `Periods` (4 when that is 0).
+- When a driver refuses the buffer, mostly because it cannot allocate it, `Open` halves it until it fits, on Linux down to `Periods` (4 when that is 0).
 
 Set `Config.BufferFrames` to ask for another length: 540 ms at 48 kHz is `BufferFrames: 25920`, and a device that grants 20 ms periods then gets 27 of them. That is a target too: when the device takes no more, `Open` succeeds with less, and `Negotiated().BufferFrames` is what was granted. On Windows `Open` asks for 2 s at most.
 

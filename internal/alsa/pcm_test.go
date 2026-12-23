@@ -4,6 +4,7 @@ package alsa
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -163,32 +164,32 @@ func TestNegotiateCommitRefusalIsGeometryError(t *testing.T) {
 }
 
 func TestNegotiateCommitPassesThroughOtherErrnos(t *testing.T) {
-	// Only EINVAL and ENOMEM at the HW_PARAMS commit say something about the
-	// geometry. A vanished device, a busy one, missing USB bandwidth or a state
-	// error must not be relabelled a bad rate or a geometry error, so the public
-	// layer can classify it.
-	for _, errno := range []unix.Errno{unix.ENODEV, unix.ENXIO, unix.ENOENT, unix.EBUSY, unix.ENOSPC, unix.EBADFD, unix.EIO} {
-		t.Run(errno.Error(), func(t *testing.T) {
-			fake := func(_ int, req uintptr, arg unsafe.Pointer) error {
-				switch req {
-				case iocHwRefine:
-					return narrowDevice(arg, 44100, 96000)
-				case iocHwParams:
-					return errno
+	// Only EINVAL and ENOMEM at the commit say something about the geometry. A
+	// vanished device, a busy one, missing USB bandwidth or a state error must not be
+	// relabelled a bad rate or a geometry error, so the public layer can classify it.
+	for op, failing := range map[string]uintptr{"HW_PARAMS": iocHwParams, "SW_PARAMS": iocSwParams, "PREPARE": iocPrepare} {
+		for _, errno := range []unix.Errno{unix.ENODEV, unix.ENXIO, unix.ENOENT, unix.EBUSY, unix.ENOSPC, unix.EBADFD, unix.EIO} {
+			t.Run(op+" "+errno.Error(), func(t *testing.T) {
+				fake := func(_ int, req uintptr, arg unsafe.Pointer) error {
+					switch req {
+					case iocHwRefine:
+						return narrowDevice(arg, 44100, 96000)
+					case failing:
+						return errno
+					}
+					return nil
 				}
-				return nil
-			}
-			p := newPCM(-1, fake)
-			_, err := p.Negotiate(48000, 2, FormatS32LE, 960, 4, 0)
-			_, isRate := errors.AsType[*BadRateError](err)
-			_, isGeometry := errors.AsType[*GeometryError](err)
-			if isRate || isGeometry {
-				t.Fatalf("Negotiate with HW_PARAMS %v = %v, want it neither *BadRateError nor *GeometryError", errno, err)
-			}
-			if !errors.Is(err, errno) {
-				t.Errorf("Negotiate with HW_PARAMS %v = %v, want it to unwrap to %v", errno, err, errno)
-			}
-		})
+				_, err := newPCM(-1, fake).Negotiate(48000, 2, FormatS32LE, 960, 4, 0)
+				_, isRate := errors.AsType[*BadRateError](err)
+				_, isGeometry := errors.AsType[*GeometryError](err)
+				if isRate || isGeometry {
+					t.Fatalf("Negotiate = %v, want it neither *BadRateError nor *GeometryError", err)
+				}
+				if !errors.Is(err, errno) || !strings.Contains(err.Error(), op) {
+					t.Errorf("Negotiate = %v, want it to name %s and unwrap to %v", err, op, errno)
+				}
+			})
+		}
 	}
 }
 
