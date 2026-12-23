@@ -133,7 +133,7 @@ Both return:
 - on Linux, from `SupportedRatesVerified` only, the driver's `ENOMEM` unchanged when the buffer for a rate cannot be allocated, which can be temporary;
 - `ErrCapabilitiesUnsupported` on platforms other than Linux and Windows on amd64 or arm64.
 
-[Failure handling](errors.md) says what to do about each. A static rate list helps when the device can work although the query has no answer: after `ErrDeviceInUse`, `ENOMEM`, the error that names `IsFormatSupported`, and `ErrCapabilitiesUnsupported`.
+[Failure handling](errors.md) says what to do about each. A static rate list helps when the device can work although the query has no answer: after `ErrDeviceInUse`, `ENOMEM` and `ErrCapabilitiesUnsupported`, and on Windows after an error that matches none of these types and sentinels.
 
 ## gac-rec
 
