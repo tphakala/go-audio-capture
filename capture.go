@@ -203,10 +203,10 @@ type RateSupport struct {
 // PeriodFrames, Periods and BufferFrames set the driver's buffer. It goes on filling
 // while the reader is held up, so it decides how long a CPU spike may last before audio
 // is lost, and how much memory the driver takes. It does not delay the audio: Read
-// returns about once a period. With Periods and BufferFrames both zero, Open asks for 2
-// s, or as much as the device takes. PeriodFrames zero is a 20 ms period (Rate/50) on
-// Linux and the endpoint's own on Windows, mostly 10 ms. A Windows driver that refuses
-// a long buffer at its own period (USB Audio 1.0) gets one of 40 ms.
+// returns about once a period. With Periods and BufferFrames both zero, Open asks for
+// 2 s. PeriodFrames zero is a 20 ms period (Rate/50) on Linux and the endpoint's own on
+// Windows, mostly 10 ms, or a longer one when the driver takes too few periods for the
+// buffer (USB Audio 1.0: 40 ms for 2 s).
 //
 // All three are targets: the device may adjust the period size and count to the
 // nearest values it accepts (some drivers need the period in whole multiples of a block
@@ -217,13 +217,11 @@ type RateSupport struct {
 // frames than real time without any overrun, and with one period the buffer is full
 // every time the reader wakes. The device may still grant less than the raised values.
 //
-// BufferFrames asks for a buffer of at least that many frames. A driver that
-// grants a shorter period than requested shortens the buffer with it; with
-// BufferFrames set, Open uses as many periods as the granted period size needs to
-// reach it, and never asks for fewer than Periods. When the device allows no more, Open
-// succeeds with the largest buffer it takes; on Windows Open asks for 2 s at most. On
-// Linux the kernel can still fail to allocate the buffer: a default one is then halved,
-// down to 4 periods, and one set here is a *GeometryError.
+// BufferFrames asks for a buffer of at least that many frames, in as many periods as the
+// granted period size needs. When the device allows no more, Open succeeds with less: it
+// takes the largest period count the device has, and halves a buffer that the driver
+// cannot allocate, on Linux down to Periods (4 when that is 0). On Windows it asks for
+// 2 s at most.
 //
 // A negative PeriodFrames, Periods or BufferFrames, or one above 2147483647, is a
 // *ConfigError. So is a Rate or Channels above that on Linux, and on Windows one that
@@ -263,20 +261,15 @@ const minPeriods = 2
 // bufferFloor returns the 20 ms buffer floor in frames: ceil(rate/50).
 func bufferFloor(rate int) int { return 1 + (rate-1)/50 }
 
-// minBuffer returns the smallest buffer to ask the device for, in frames, and
-// whether that is the default. The default is 2 s, whatever the period is: the
-// driver's buffer is the only part of a capture that runs on while the reader waits
-// for a CPU or for the Go scheduler, which can take over a second on a busy
-// machine. 0 means that Periods alone sets the buffer.
-func (c *Config) minBuffer() (frames int, byDefault bool) {
-	switch {
-	case c.BufferFrames > 0:
-		return max(c.BufferFrames, bufferFloor(c.Rate)), false
-	case c.Periods > 0:
-		return 0, false
-	default:
-		return 2 * min(c.Rate, math.MaxInt32/2), true // no overflow in a 32-bit int
+// minBuffer returns the smallest buffer to ask the device for, in frames. The default
+// is 2 s, whatever the period is: the driver's buffer is the only part of a capture
+// that runs on while the reader waits for a CPU or for the Go scheduler, which can take
+// over a second on a busy machine.
+func (c *Config) minBuffer() int {
+	if c.BufferFrames == 0 && c.Periods == 0 {
+		return 2 * min(c.Rate, math.MaxInt32/2) // no overflow in a 32-bit int
 	}
+	return max(c.BufferFrames, bufferFloor(c.Rate))
 }
 
 // checkGeometry rejects a negative period or buffer field, and one that does not fit

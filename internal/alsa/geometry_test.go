@@ -89,6 +89,9 @@ type fakeStepDevice struct {
 	// the bounds to the nearest members inside them, as snd_interval_list does.
 	periodsList []uint32
 
+	allocMax uint32   // HW_PARAMS fails with ENOMEM above this many buffer frames; 0 means never
+	commits  []uint32 // the period count of each HW_PARAMS
+
 	refineRmasks []uint32
 	hwParamsN    int
 	committed    HwParams
@@ -206,6 +209,10 @@ func (d *fakeStepDevice) ioctl(_ int, req uintptr, arg unsafe.Pointer) error {
 		}
 		if d.bufferMax != 0 && uint64(plo)*uint64(nlo) > uint64(d.bufferMax) {
 			return unix.EINVAL
+		}
+		d.commits = append(d.commits, nlo)
+		if d.allocMax != 0 && plo*nlo > d.allocMax {
+			return unix.ENOMEM
 		}
 		setInterval(hw, ParamBufferSize, plo*nlo, plo*nlo)
 		d.committed = *hw
@@ -352,8 +359,8 @@ func TestNegotiateGeometryUnchangedWhenTargetValid(t *testing.T) {
 }
 
 func TestVerifyRateMatchesNegotiate(t *testing.T) {
-	// Probe equals open: for the default geometry VerifyRate is true iff
-	// Negotiate commits, on devices that fail in different ways.
+	// Probe equals open: at the geometry where a default open ends its search,
+	// VerifyRate is true iff Negotiate commits, on devices that fail in different ways.
 	gapDevice := func() ioctlFunc {
 		d := plainDevice()
 		d.rates = map[uint32]bool{44100: true, 48000: true, 96000: true}
@@ -820,5 +827,37 @@ func TestNegotiateMinBufferProperties(t *testing.T) {
 		if err != nil || again != n {
 			t.Fatalf("%+v: renegotiating %+v = %+v, %v; want the same geometry", dev, n, again, err)
 		}
+	}
+}
+
+func TestNegotiateShortensARefusedBuffer(t *testing.T) {
+	const ms = 48 // frames
+	for _, tt := range []struct {
+		name               string
+		periodsList        []uint32
+		allocMax           uint32
+		periods, minBuffer int
+		commits            []uint32
+		refused            bool
+	}{
+		{"fits", nil, 0, 4, 2000 * ms, []uint32{100}, false},
+		{"half a second fits", nil, 500 * ms, 4, 2000 * ms, []uint32{100, 50, 25}, false},
+		{"only 20 ms x 4 fits", nil, 80 * ms, 4, 2000 * ms, []uint32{100, 50, 25, 12, 6, 4}, false},
+		{"nothing fits", nil, 1, 4, 2000 * ms, []uint32{100, 50, 25, 12, 6, 4}, true},
+		{"own period count", nil, 500 * ms, 100, 0, []uint32{100}, true},
+		{"discrete counts", []uint32{2, 4, 8, 16, 32, 64, 128}, 500 * ms, 4, 2000 * ms, []uint32{128, 64, 32, 16}, false},
+		{"one count only", []uint32{128}, 500 * ms, 4, 2000 * ms, []uint32{128, 128, 128, 128, 128, 128}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := plainDevice()
+			d.periodsMax, d.periodsList, d.allocMax = 1024, tt.periodsList, tt.allocMax
+			_, err := newPCM(-1, d.ioctl).Negotiate(48000, 2, FormatS16LE, 20*ms, tt.periods, tt.minBuffer)
+			if _, refused := errors.AsType[*GeometryError](err); refused != tt.refused || (err != nil) != tt.refused {
+				t.Errorf("err = %v", err)
+			}
+			if !slices.Equal(d.commits, tt.commits) {
+				t.Errorf("HW_PARAMS with %v periods, want %v", d.commits, tt.commits)
+			}
+		})
 	}
 }

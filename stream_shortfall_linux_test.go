@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/tphakala/go-audio-capture/internal/alsa"
 )
 
 const (
@@ -156,7 +158,7 @@ func TestShortfallCloseWinsOverFlag(t *testing.T) {
 		entered := c.now
 		n, err := paceFn()
 		// Close lands while the read that ends the window is in flight.
-		if s.winOn && entered-s.winStart >= s.window {
+		if s.run.at != 0 && entered-s.run.at >= s.window {
 			_ = s.Close()
 		}
 		return n, err
@@ -183,8 +185,11 @@ func newShortfallRing(t *testing.T, periodFrames, periods int, rateOffset int64)
 	return s, r, make([]byte, s.cfg.PeriodFrames*s.frameBytes)
 }
 
+// untilFull is how long the device needs to fill the rest of the ring.
+func (r *ringPCM) untilFull() int64 { return nsIn(r.ring()-r.avail(), int(r.rate())) }
+
 // overrun keeps the consumer away until past nanoseconds after the ring is full.
-func (r *ringPCM) overrun(past int64) { r.c.now += nsIn(r.ring()-r.avail(), int(r.rate())) + past }
+func (r *ringPCM) overrun(past int64) { r.c.now += r.untilFull() + past }
 
 // TestShortfallIsFoundAcrossOverruns pins that overruns do not hide a short device
 // from a consumer that empties the ring after each: the time to the error is the
@@ -414,9 +419,10 @@ func TestShortfallHalfPercentSlowDeviceOverAnHourDoesNotFlag(t *testing.T) {
 }
 
 // TestShortfallTellsTheReaderFromTheDevice lets the consumer of a 2 s buffer fall
-// behind again and again, for random times. The frames that wait in the ring must
-// neither hide a device that is 20 to 60% short nor flag a healthy one, whose consumer
-// also overruns, is paused inside ReadI, and may not learn when the stream stopped.
+// behind again and again, for random times, and pauses the process at a random clock
+// read or inside STATUS. The frames that wait in the ring must neither hide a device
+// that is 20 to 60% short nor flag a healthy one, whose consumer also overruns, is
+// paused inside ReadI, and may not learn when the stream stopped.
 func TestShortfallTellsTheReaderFromTheDevice(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	for i := range 600 {
@@ -435,9 +441,16 @@ func TestShortfallTellsTheReaderFromTheDevice(t *testing.T) {
 			if rng.IntN(1+i%7*10) == 0 {
 				away := rng.Int64N(2500 * ms)
 				if short { // no overrun, which Read reports in its own way
-					away = min(away, max(nsIn(r.ring()-r.avail(), int(r.rate()))-100*ms, 0))
+					away = min(away, max(r.untilFull()-100*ms, 0))
 				}
 				r.c.now += away
+			}
+			if room := r.untilFull() - 100*ms; room > 0 && rng.IntN(20) == 0 {
+				if rng.IntN(2) == 0 {
+					r.c.pauseIn, r.c.pauseFor = 1+rng.IntN(6), rng.Int64N(room)
+				} else {
+					r.statusIn, r.statusLate = 1, rng.Int64N(room)
+				}
 			}
 			if !short && rng.IntN(20) == 0 {
 				r.lateBy = rng.Int64N(4 * nsPerSec)
@@ -468,13 +481,32 @@ func TestShortfallRunStartsAtTheRecovery(t *testing.T) {
 	}
 }
 
+// TestShortfallPauseAtStatus pauses the process between the clock and the STATUS of a
+// window whose reader is half a second behind. The unread count then belongs to a later
+// time than the clock, and the next window must not take it for the earlier one.
+func TestShortfallPauseAtStatus(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		s, r, buf := newShortfallRing(t, shortfallPeriod, 100, 0)
+		if err := readFor(r.c, s, buf, 1700*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		r.c.now += 500 * ms
+		if late {
+			r.statusIn, r.statusLate = 1, 600*ms
+		} else {
+			r.c.pauseIn, r.c.pauseFor = 3, 600*ms // entered, returned, and the clock before STATUS
+		}
+		if err := readFor(r.c, s, buf, 10*time.Second); err != nil {
+			t.Errorf("pause after STATUS %v: Read = %v on a healthy device", late, err)
+		}
+	}
+}
+
 func TestShortfallNeedsTheUnreadCount(t *testing.T) {
 	// Without the unread count a short device looks like a consumer that is behind, so
 	// a window whose STATUS fails is not judged, and the next one is.
 	s, r, buf := newShortfallRing(t, shortfallPeriod, 100, shortOffset)
-	if _, err := s.Read(buf); err != nil {
-		t.Fatal(err)
-	}
+	mustRead(t, s, buf)
 	r.statusErr = unix.EIO
 	if err := readFor(r.c, s, buf, 10*time.Second); err != nil {
 		t.Fatalf("Read while STATUS fails: %v", err)
@@ -483,6 +515,31 @@ func TestShortfallNeedsTheUnreadCount(t *testing.T) {
 	err := readFor(r.c, s, buf, 4200*time.Millisecond)
 	if _, ok := errors.AsType[*ShortfallError](err); !ok {
 		t.Errorf("err = %v once STATUS answers again, want *ShortfallError", err)
+	}
+}
+
+// lateStatus is a process that is paused in every STATUS, for longer than a period.
+type lateStatus struct{ *ringPCM }
+
+func (l lateStatus) Status() (alsa.Status, error) {
+	st, err := l.ringPCM.Status()
+	l.c.now += 30 * ms
+	return st, err
+}
+
+func TestShortfallGivesUpOnALateStatus(t *testing.T) {
+	// An unread count that never belongs to a known time cannot tell a short device from
+	// a slow reader either, and Read must not go on asking.
+	r := &ringPCM{c: withFakeClock(t), rateOffset: shortOffset}
+	s, buf := newShortfallStream(t, lateStatus{r}, shortfallPeriod, 100)
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := readFor(r.c, s, buf, 10*time.Second); err != nil {
+		t.Errorf("Read = %v", err)
+	}
+	if most := 3 * (1 + 5); r.statuses > most {
+		t.Errorf("STATUS asked %d times in 10 s, want at most 3 at the first Read and per window", r.statuses)
 	}
 }
 

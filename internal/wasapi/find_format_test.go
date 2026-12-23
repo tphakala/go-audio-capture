@@ -590,23 +590,3 @@ func TestCloseWaitsForFormatSearch(t *testing.T) {
 		})
 	}
 }
-
-// A Read needs c.mu, so a rate query leaves it free, and a Close that gets it decides
-// the result of the query.
-func TestSupportedRatesYieldsToReadAndClose(t *testing.T) {
-	c, resume, result := parkSearch(t, queryRates)
-	if !c.mu.TryLock() {
-		resume()
-		t.Fatal("the query holds c.mu")
-	}
-	c.mu.Unlock()
-	closed := closeAsync(c)
-	for !c.closed.Load() {
-		time.Sleep(time.Millisecond)
-	}
-	resume()
-	if err := <-result; !errors.Is(err, ErrClosed) {
-		t.Errorf("SupportedRates = %v, want ErrClosed", err)
-	}
-	<-closed
-}

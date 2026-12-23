@@ -265,8 +265,9 @@ func (p *PCM) guardedIoctl(req uintptr, arg unsafe.Pointer) error {
 // driver accepts (see refineGeometry) and the result is reported in Negotiated.
 // minBufferFrames is the smallest buffer wanted (0 means none): it raises the
 // period count to what the granted period size needs to reach it, as far as the
-// device allows. A commit refused with EINVAL or ENOMEM after every refine passed
-// is a *GeometryError.
+// device allows, and gives way down to periods when the commit is refused. A commit
+// refused even then, with EINVAL or ENOMEM after every refine passed, is a
+// *GeometryError.
 func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods, minBufferFrames int) (Negotiated, error) {
 	var hw HwParams
 	hw.FillAny()
@@ -297,26 +298,11 @@ func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods
 	}
 
 	// Pin the exact rate, then the period size and count nearest the request that
-	// the driver accepts. A rate refused at the pin is a discrete gap inside the
-	// window. VerifyRate shares refineGeometry so the rate probe and the real open
-	// settle on identical geometry.
-	if err := p.refineGeometry(&hw, rate, periodFrames, periods, minBufferFrames); err != nil {
+	// the driver accepts, and commit them. A rate refused at the pin is a discrete
+	// gap inside the window.
+	if err := p.commitGeometry(&hw, rate, periodFrames, periods, minBufferFrames); err != nil {
 		if errors.Is(err, errRateRefused) {
 			return Negotiated{}, &BadRateError{Requested: rate, Min: int(rlo), Max: int(rhi)}
-		}
-		return Negotiated{}, err
-	}
-	// Every refine passed with the geometry fully pinned, so an EINVAL at commit
-	// is not a format or a window problem. On some USB devices it is the rate
-	// itself, which only the commit resolves; GeometryError's doc says so. ENOMEM
-	// mostly means the ring cannot be allocated, so a smaller buffer may work. The
-	// other errnos (EBUSY, ENOSPC for USB bandwidth, ENODEV, EBADFD, EIO) say
-	// nothing about the geometry and stay unclassified.
-	chosenPeriod, _ := hw.Interval(ParamPeriodSize)
-	chosenPeriods, _ := hw.Interval(ParamPeriods)
-	if err := p.hwParams(&hw); err != nil {
-		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOMEM) {
-			return Negotiated{}, &GeometryError{Rate: rate, PeriodFrames: int(chosenPeriod), Periods: int(chosenPeriods), Err: err}
 		}
 		return Negotiated{}, err
 	}
@@ -350,6 +336,33 @@ func (p *PCM) Negotiate(rate, channels int, format uint32, periodFrames, periods
 		return Negotiated{}, err
 	}
 	return n, nil
+}
+
+// commitGeometry commits the geometry refineGeometry picks. A driver can refuse the
+// buffer even then, mostly because the ring cannot be allocated (ENOMEM), and is then
+// asked for half as many periods, down to periods. A refused HW_PARAMS leaves the
+// stream in OPEN. The last refusal is a *GeometryError. On some USB devices its EINVAL
+// is about the rate, which only the commit resolves; GeometryError's doc says so. The
+// other errnos (EBUSY, ENOSPC for USB bandwidth, ENODEV, EBADFD, EIO) say nothing about
+// the geometry and are returned as they are.
+func (p *PCM) commitGeometry(hw *HwParams, rate, periodFrames, periods, minBufferFrames int) error {
+	base, count := *hw, math.MaxInt
+	for ask := periods; ; ask, minBufferFrames = count, 0 {
+		*hw = base
+		if err := p.refineGeometry(hw, rate, periodFrames, ask, minBufferFrames); err != nil {
+			return err
+		}
+		size, _ := hw.Interval(ParamPeriodSize)
+		chosen, _ := hw.Interval(ParamPeriods)
+		err := p.hwParams(hw)
+		if err == nil || !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOMEM) {
+			return err
+		}
+		if count = min(count, int(chosen)); count <= periods {
+			return &GeometryError{Rate: rate, PeriodFrames: int(size), Periods: int(chosen), Err: err}
+		}
+		count = max(count/2, periods)
+	}
 }
 
 // setSwParams sets avail_min to the period size and start_threshold past the
@@ -545,9 +558,9 @@ func (p *PCM) hwParams(hw *HwParams) error {
 }
 
 // DefaultPeriods is the smallest period count the streaming open asks for when a
-// caller does not specify one. A default open wants a 2 s buffer and shortens it down
-// to this count while the device refuses it. VerifyRate commits with this count, so a
-// rate it accepts is one that open can deliver (a target, like DefaultPeriodFrames).
+// caller does not specify one: commitGeometry shortens the buffer down to it while the
+// driver refuses it. VerifyRate commits with this count, so a rate it accepts is one a
+// default open can deliver (a target, like DefaultPeriodFrames).
 const DefaultPeriods = 4
 
 // DefaultPeriodFrames returns the streaming open's default period length in frames

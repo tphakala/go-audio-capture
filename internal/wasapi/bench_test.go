@@ -53,7 +53,7 @@ func benchClientSilent(frames uint32, bufFrames int) (c *Client, buf []byte) {
 const (
 	allocWindows     = 8       // measurement windows; the MINIMUM across them is the verdict
 	allocWindowIters = 128_000 // reads per window
-	allocWaitIters   = 10_000  // the same when every read makes a real wait; a regression there allocates once per read
+	allocWaitIters   = 10_000  // the same when every read has to wait; a regression there allocates once per read
 	allocSlack       = 1000    // pass ceiling for the minimum window
 )
 

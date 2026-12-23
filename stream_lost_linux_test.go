@@ -51,7 +51,7 @@ func (r *ringPCM) rate() int64 { return shortfallRate + r.rateOffset }
 // ring is the buffer Negotiate granted, in frames.
 func (r *ringPCM) ring() int64 { return int64(r.gotPeriodFrames) * int64(r.gotPeriods) }
 
-// ringFrames is the ring of the default geometry (960 x 4 at 48 kHz).
+// ringFrames is the ring of newRingStream (960 x 4 at 48 kHz).
 const ringFrames = 4 * shortfallPeriod
 
 // readTimeout is what READI_FRAMES waits for a silent device: 1.1 buffers, at
@@ -181,6 +181,7 @@ func (r *ringPCM) Recover(error) error {
 }
 
 func (r *ringPCM) Status() (alsa.Status, error) {
+	r.statuses++
 	if r.statusErr != nil {
 		return alsa.Status{}, r.statusErr
 	}
@@ -206,8 +207,8 @@ func (r *ringPCM) Status() (alsa.Status, error) {
 	return st, nil
 }
 
-// newRingStream opens and starts a stream on a fresh ringPCM with the default
-// geometry (960 x 4 at 48 kHz) and a fake clock.
+// newRingStream opens and starts a stream on a fresh ringPCM, which grants 960 x 4 at
+// 48 kHz when the geometry is left open, and a fake clock.
 func newRingStream(t *testing.T) (*Stream, *ringPCM) {
 	t.Helper()
 	s, r, _ := newShortfallRing(t, 0, 0, 0)

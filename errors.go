@@ -297,16 +297,17 @@ func (e *BadFormatError) Error() string {
 // commit, HW_REFINE when no nearby value could be pinned; on Windows
 // IAudioClient::Initialize with its HRESULT, for the last geometry tried).
 //
-// When Err is ENOMEM the buffer could not be allocated: a smaller one may work, and
-// so may a retry, because other streams on the card can hold the memory.
+// Open has shortened the buffer by then, on Linux down to Periods (4 when that is 0) and
+// on Windows down to 2 periods, so a smaller BufferFrames does not help. When Err is
+// ENOMEM the buffer could not be allocated even so: fewer Periods or a shorter
+// PeriodFrames may work, and so may a retry, because other streams on the card can hold
+// the memory.
 //
 // Some USB devices only reveal at the commit that they cannot deliver a rate they
-// advertised, and then fail here rather than with *BadRateError. If trying other
-// PeriodFrames, Periods and BufferFrames does not help, pick a rate from
-// SupportedRatesVerified, which lists the rates that commit at a 20 ms period and
-// 4 periods, where a default Open ends its search. The period count asked for is the
-// larger of Periods and what BufferFrames needs, so a smaller buffer takes lowering
-// both.
+// advertised, and then fail here rather than with *BadRateError. If trying another
+// PeriodFrames does not help, pick a rate from SupportedRatesVerified, which lists the
+// rates that commit at a 20 ms period and 4 periods, where a default Open ends its
+// search.
 type GeometryError struct {
 	Rate         int
 	PeriodFrames int

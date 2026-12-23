@@ -92,30 +92,19 @@ func (s *Stream) isStop(st alsa.Status, now int64) bool {
 // stored in s.last, and a stop before the next successful ReadI is counted from
 // there, not from the entry of this ReadI.
 //
-// It returns the frames STATUS found unread, or -1 when it asked nothing (a
-// stream never started) or STATUS failed.
-func (s *Stream) countLost(brk position, slept int64, n int) int64 {
-	unread := int64(-1)
+// here is the position STATUS gave after that ReadI; at is 0 when it failed.
+func (s *Stream) countLost(brk position, slept int64, n int, here position) {
 	if brk.at == 0 {
-		return unread // never started, so nothing was being captured
+		return // never started, so nothing was being captured
 	}
 	asleep := slept - s.slept
 	s.slept = slept
-	// The clock is read before STATUS, so a pause between the two makes the count too
-	// low by the frames captured meanwhile, at most one buffer. The other way around
-	// it would be too high, by the whole pause.
-	now := monoNow()
-	if st, err := s.pcm.Status(); err == nil {
-		if s.isStop(st, monoNow()) {
-			now = st.Trigger // stopped again already
-		}
-		s.last = position{at: now, unread: st.Avail}
-		unread = max(st.Avail, 0)
+	if here.at != 0 {
+		s.last = here
 	}
 	due := brk.unread + framesIn(s.last.at-brk.at+asleep, s.cfg.Rate) - int64(n)
-	s.last.unread = min(s.last.unread, due) // rounding, or such a pause
+	s.last.unread = min(s.last.unread, due) // rounding
 	s.lost.Add(uint64(due - s.last.unread))
-	return unread
 }
 
 // framesIn returns the frames a device at rate captures in ns nanoseconds. Whole

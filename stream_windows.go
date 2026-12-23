@@ -119,11 +119,10 @@ func openOn(cfg Config, sf wasapi.SampleFormat) (*Stream, error) {
 	if err != nil {
 		return nil, translateWASAPIError(err, cfg.Format)
 	}
-	buffer, _ := cfg.minBuffer()
 	n, err := dev.Negotiate(cfg.Rate, cfg.Channels, sf, wasapi.Geometry{
 		PeriodFrames: cfg.PeriodFrames,
 		Periods:      max(cfg.Periods, minPeriods),
-		BufferFrames: max(buffer, bufferFloor(cfg.Rate)),
+		BufferFrames: cfg.minBuffer(),
 	})
 	if err != nil {
 		_ = dev.Close()
