@@ -449,6 +449,7 @@ func TestSupportedRates(t *testing.T) {
 		{"unplugged in the sweep", SampleS32, []layout{s32}, s32, []int{44100, 48000}, 18, 2, 0, 0, ErrDeviceGone},
 		{"unplugged in the sweep, no default format", SampleS32, []layout{s32}, layout{}, []int{44100, 48000}, 18, 1, 0, 0, ErrDeviceGone},
 		{"unplugged before the sweep", SampleS32, []layout{s32}, s32, []int{44100, 48000}, 1, 2, 0, 0, ErrDeviceGone},
+		{"refuses what it took, but stays active", SampleS32, []layout{s32}, s32, []int{44100, 48000}, 18, 0, 0, 0, errRefused},
 		{"exclusive access disabled", SampleS32, []layout{s32}, layout{}, nil, 0, 0, 1, hrExclusiveNotAllowed, ErrExclusiveNotAllowed},
 	}
 	for _, tt := range tests {

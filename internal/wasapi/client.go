@@ -33,8 +33,8 @@ const (
 
 // While an endpoint is being unplugged it refuses every format before its state
 // changes (measured for up to 59 ms on a USB device), and Initialize fails with
-// AUDCLNT_E_UNSUPPORTED_FORMAT or ERROR_BUSY. confirmRefusal checks every
-// settleStep until settleBound has passed.
+// AUDCLNT_E_UNSUPPORTED_FORMAT or ERROR_BUSY. stillTakes checks every settleStep
+// until settleBound has passed.
 const (
 	settleStep  = 10 * time.Millisecond
 	settleBound = 200 * time.Millisecond
@@ -288,7 +288,8 @@ func (h hresult) refusesFormat() bool {
 	return h == sFALSE || h == hrUnsupportedFormat || h == hrInvalidArg
 }
 
-// errRefused is firstAccepted's answer when the endpoint refused every layout.
+// errRefused is the answer of firstAccepted when the endpoint refused every layout,
+// and of stillTakes when it refused the header and stayed active.
 var errRefused = errors.New("wasapi: format refused")
 
 // findFormat returns the header the endpoint takes for the exact rate, channel
@@ -328,27 +329,39 @@ func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveForma
 // confirmRefusal returns refusal, the error of a refused format or a failed
 // Initialize, or an error that wraps ErrDeviceGone when the endpoint is being
 // unplugged. Until its state changes, such an endpoint refuses every format, so
-// refusal holds only if it takes raw, its own default format.
-// While it refuses that too, the state decides, checked every settleStep for up to
-// settleBound. Without a default format, or with one whose cbSize would make the
+// refusal is returned at once only if it takes raw, its own default format
+// (stillTakes). Without a default format, or with one whose cbSize would make the
 // driver read past the header struct, there is nothing to ask for.
 func confirmRefusal(p formatProber, raw []byte, refusal error) error {
 	def := rawHeader(raw)
 	if def == nil || waveFormatExSize+uintptr(def.cbSize) > unsafe.Sizeof(*def) {
 		return refusal
 	}
+	if err := stillTakes(p, def); err != nil && !errors.Is(err, errRefused) {
+		return err
+	}
+	return refusal
+}
+
+// stillTakes returns nil when the endpoint takes f, its default format or a header
+// it took before. While it refuses f, the state decides, checked every settleStep
+// for up to settleBound: the error wraps ErrDeviceGone once the endpoint is no
+// longer active, and errRefused when it stays active.
+func stillTakes(p formatProber, f *waveFormatExtensible) error {
 	for waited := time.Duration(0); ; waited += settleStep {
-		switch hr := p.isFormatSupported(def); {
-		case hr == sOK:
-			return refusal
-		case !hr.refusesFormat():
-			return &hresultError{Op: "IsFormatSupported", HR: hr}
+		hr := p.isFormatSupported(f)
+		if hr == sOK {
+			return nil
 		}
-		if err := p.checkActive(); err != nil {
+		err := &hresultError{Op: "IsFormatSupported", HR: hr}
+		if !hr.refusesFormat() {
 			return err
 		}
+		if gone := p.checkActive(); gone != nil {
+			return gone
+		}
 		if waited >= settleBound {
-			return refusal
+			return fmt.Errorf("%w: %w", errRefused, err)
 		}
 		p.settleSleep(settleStep)
 	}
@@ -398,8 +411,8 @@ func (c *Client) SupportedRates(channels int, sf SampleFormat) ([]int, error) {
 
 // supportedRates asks for every layout findFormat would try, at each standard
 // rate. An endpoint unplugged during the sweep refuses the remaining rates, which
-// would shorten the list, so the answer is confirmed like a refusal: with the last
-// header the endpoint took, or with its default format when it took none.
+// would shorten the list, so the list counts only if the endpoint still takes the
+// last header it took. No rate at all is confirmed like any other refusal.
 func supportedRates(p formatProber, channels int, sf SampleFormat) ([]int, error) {
 	if channels < 1 || channels > math.MaxUint16 {
 		// As in findFormat: the header would ask for another count.
@@ -413,14 +426,11 @@ func supportedRates(p formatProber, channels int, sf SampleFormat) ([]int, error
 	if err != nil {
 		return nil, err
 	}
-	if last != nil {
-		raw = unsafe.Slice((*byte)(unsafe.Pointer(last)), unsafe.Sizeof(*last))
-	}
-	if err := confirmRefusal(p, raw, nil); err != nil {
-		return nil, err
-	}
 	if len(rates) == 0 {
-		return nil, &BadFormatError{Channels: channels, Format: sf}
+		return nil, confirmRefusal(p, raw, &BadFormatError{Channels: channels, Format: sf})
+	}
+	if err := stillTakes(p, last); err != nil {
+		return nil, err
 	}
 	return rates, nil
 }
@@ -770,7 +780,7 @@ func (c *Client) devicePeriods() (defPer, minPer int64, err error) {
 	return defPer, minPer, nil
 }
 
-// settleSleep waits between two checks of confirmRefusal.
+// settleSleep waits between two checks of stillTakes.
 func (c *Client) settleSleep(d time.Duration) { time.Sleep(d) }
 
 // defaultFormat returns the raw header of the endpoint's default format, or nil.

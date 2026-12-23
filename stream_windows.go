@@ -41,8 +41,10 @@ type Stream struct {
 // WASAPI endpoint-id string, or "" / "default" for the default capture endpoint.
 // The exact requested rate, channel count, and format are negotiated or Open
 // fails with a typed error (*BadRateError, *BadFormatError, ErrExclusiveNotAllowed,
-// ErrAccessDenied, ErrDeviceInUse or ErrDeviceGone). The returned stream is
-// prepared but not started; call Start before Read.
+// ErrAccessDenied, ErrDeviceInUse or ErrDeviceGone). A rate or channel count the
+// format header cannot hold, and FormatS24LE, which WASAPI does not have, are a
+// *ConfigError. The returned stream is prepared but not started; call Start before
+// Read.
 func Open(cfg Config) (*Stream, error) {
 	sf, err := validateStreamConfig(cfg)
 	if err != nil {
