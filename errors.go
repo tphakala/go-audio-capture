@@ -129,7 +129,8 @@ func (e *BadDeviceError) Unwrap() error { return e.Err }
 // already retires a device with errors.Is(err, ErrDeviceGone) needs no change,
 // while one that wants to tell a resolve-time absence (an id that resolved to
 // nothing) from a runtime invalidation (a device lost mid-stream) can use
-// errors.As.
+// errors.As. On Windows only Resolve returns it, for every id that matches no active
+// capture endpoint, so also for a malformed one and that of a playback endpoint.
 type DeviceNotFoundError struct {
 	ID string
 }
