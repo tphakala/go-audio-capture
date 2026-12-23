@@ -6,6 +6,7 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()` 
 |---|---|---|
 | Rate not supported | `*BadRateError` (carries the supported range) | pick a supported rate; `SupportedRates` lists them on Linux |
 | Channel count or sample format not supported | `*BadFormatError` (Linux: carries the accepted channel range) | pick another layout |
+| `FormatS24LE` requested (Windows, which has no such layout) | `*ConfigError` | use `FormatS32LE` (24 bits in 32) or `FormatS243LE` (packed) |
 | Period geometry refused (Linux) | `*GeometryError` from `Open` (wraps the driver's errno; `ENOMEM` when the buffer cannot be allocated); `SupportedRatesVerified` returns that `ENOMEM` unchanged | pass other `PeriodFrames`/`Periods`/`BufferFrames` (the count asked for is the larger of `Periods` and what `BufferFrames` needs, so lower both for a smaller buffer), or another rate or format; on `ENOMEM` a smaller buffer, or retry later; `SupportedRatesVerified` lists the rates that commit at the default geometry |
 | Non-negative period below 1 ms, fewer than 2 periods, or buffer below 20 ms requested (Linux) | none: raised before negotiation; the device may still grant less, and `Negotiated` reports the result | read `Negotiated` |
 | Negative `PeriodFrames`, `Periods` or `BufferFrames`, or one of these, `Rate` or `Channels` above 2147483647 (Linux; `Channels` also in `SupportedRates` and `SupportedRatesVerified`) | `*ConfigError` | fix the configuration |

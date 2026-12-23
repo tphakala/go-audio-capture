@@ -18,6 +18,9 @@
 //   - Requested rate, channel count, and sample format are sacred: an
 //     unsupported rate yields *BadRateError, an unsupported channel/format combo
 //     yields *BadFormatError, each carrying what the endpoint reported.
+//   - Valid bits, channel mask and header form are only spelling: drivers check them,
+//     but they do not change what Read delivers. They are tried in a fixed
+//     order (findFormat), and Negotiated reports the valid bits.
 //   - Typed errors name the failing COM call and its HRESULT, never an opaque
 //     "unspecified error".
 //

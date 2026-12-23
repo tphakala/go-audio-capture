@@ -1,0 +1,212 @@
+//go:build windows && (amd64 || arm64)
+
+package wasapi
+
+import (
+	"errors"
+	"slices"
+	"testing"
+	"unsafe"
+)
+
+// fakeEndpoint answers the format search like an exclusive-mode driver: it takes
+// one channel count and sample format, at its rates and in the spellings it lists.
+// It fails the test when a query asks for another channel count, container or
+// sample type.
+type fakeEndpoint struct {
+	t        *testing.T
+	channels int
+	sf       SampleFormat
+	accepts  []layout // plainHeader for the plain form
+	rates    []int
+	blob     []byte // the default format
+	failAt   int    // the query (from 1) that finds the device gone, 0 for none
+
+	queries, reads int
+}
+
+// plainHeader is the layout of a WAVEFORMATEX, which has no valid bits or mask.
+var plainHeader = layout{plain: true}
+
+// spelling returns the layout a driver sees in f.
+func spelling(f *waveFormatExtensible) layout {
+	if f.wFormatTag == 0x1 && f.cbSize == 0 {
+		return plainHeader
+	}
+	return layout{validBits: int(f.wValidBitsPerSample), mask: f.dwChannelMask}
+}
+
+func (e *fakeEndpoint) isFormatSupported(f *waveFormatExtensible) hresult {
+	e.t.Helper()
+	e.queries++
+	bytes := map[SampleFormat]int{SampleS16: 2, SampleS24: 3, SampleS32: 4}[e.sf]
+	block := e.channels * bytes
+	if int(f.nChannels) != e.channels || int(f.wBitsPerSample) != 8*bytes || f.subFormat != ksSubtypePCM ||
+		int(f.nBlockAlign) != block || int(f.nAvgBytesPerSec) != block*int(f.nSamplesPerSec) {
+		e.t.Errorf("query %d deviates from %d ch %v: %+v", e.queries, e.channels, e.sf, *f)
+	}
+	if e.queries == e.failAt {
+		return hrDeviceInvalidated
+	}
+	if slices.Contains(e.rates, int(f.nSamplesPerSec)) && slices.Contains(e.accepts, spelling(f)) {
+		return sOK
+	}
+	return hrUnsupportedFormat
+}
+
+func (e *fakeEndpoint) defaultFormat() []byte {
+	e.reads++
+	return e.blob
+}
+
+// formatBlob is the property value for a default format.
+func formatBlob(channels int, sf SampleFormat, l layout) []byte {
+	f := pcmFormat(48000, channels, sf, l)
+	return slices.Clone(unsafe.Slice((*byte)(unsafe.Pointer(f)), unsafe.Sizeof(*f)))
+}
+
+func TestFindFormat(t *testing.T) {
+	tests := []struct {
+		name     string
+		channels int
+		sf       SampleFormat
+		accepts  []layout
+		def      layout // spelling of the default format, none when zero
+		want     layout
+		queries  int
+		reads    int
+	}{
+		{"mono", 1, SampleS16, []layout{{validBits: 16, mask: 0x4}}, layout{}, layout{validBits: 16, mask: 0x4}, 1, 0},
+		{"24 bits in 32", 2, SampleS32, []layout{{validBits: 24, mask: 0x3}}, layout{}, layout{validBits: 24, mask: 0x3}, 2, 0},
+		{"20 bits in 32", 2, SampleS32, []layout{{validBits: 20, mask: 0x3}}, layout{}, layout{validBits: 20, mask: 0x3}, 3, 0},
+		{"most bits win", 2, SampleS32, []layout{{validBits: 24, mask: 0x3}, {validBits: 32, mask: 0x3}}, layout{}, layout{validBits: 32, mask: 0x3}, 1, 0},
+		{"packed 24 bits", 2, SampleS24, []layout{{validBits: 24, mask: 0x3}}, layout{}, layout{validBits: 24, mask: 0x3}, 1, 0},
+		{"20 bits in packed 24", 2, SampleS24, []layout{{validBits: 20, mask: 0x3}}, layout{}, layout{validBits: 20, mask: 0x3}, 2, 0},
+		{"no speaker positions", 10, SampleS32, []layout{{validBits: 24}}, layout{}, layout{validBits: 24}, 3, 0},
+		{"first positions", 8, SampleS32, []layout{{validBits: 24, mask: 0xFF}}, layout{}, layout{validBits: 24, mask: 0xFF}, 5, 0},
+		{"quad", 4, SampleS16, []layout{{validBits: 16, mask: 0x33}}, layout{}, layout{validBits: 16, mask: 0x33}, 3, 0},
+		{"5.1 with side speakers", 6, SampleS16, []layout{{validBits: 16, mask: 0x60F}}, layout{}, layout{validBits: 16, mask: 0x60F}, 3, 0},
+		{"7.1 with side speakers", 8, SampleS16, []layout{{validBits: 16, mask: 0x63F}}, layout{}, layout{validBits: 16, mask: 0x63F}, 3, 0},
+		{"mask of the default format", 4, SampleS16, []layout{{validBits: 16, mask: 0x107}}, layout{validBits: 16, mask: 0x107}, layout{validBits: 16, mask: 0x107}, 4, 1},
+		{"valid bits of the default format", 2, SampleS32, []layout{{validBits: 18, mask: 0x3}}, layout{validBits: 18, mask: 0x3}, layout{validBits: 18, mask: 0x3}, 4, 1},
+		{"plain header", 2, SampleS16, []layout{plainHeader}, layout{}, plainHeader, 2, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := &fakeEndpoint{t: t, channels: tt.channels, sf: tt.sf, accepts: tt.accepts, rates: []int{48000}}
+			if tt.def != (layout{}) {
+				e.blob = formatBlob(tt.channels, tt.sf, tt.def)
+			}
+			f, err := findFormat(e, 48000, tt.channels, tt.sf)
+			if err != nil {
+				t.Fatalf("findFormat: %v", err)
+			}
+			if got := spelling(f); got != tt.want || f.nSamplesPerSec != 48000 {
+				t.Errorf("header = %+v at %d Hz, want %+v at 48000 Hz", got, f.nSamplesPerSec, tt.want)
+			}
+			if e.queries != tt.queries || e.reads != tt.reads {
+				t.Errorf("%d queries and %d property reads, want %d and %d", e.queries, e.reads, tt.queries, tt.reads)
+			}
+		})
+	}
+}
+
+func TestFindFormatErrors(t *testing.T) {
+	// 24 valid bits in 32, stereo, at 44.1, 48 and 96 kHz.
+	endpoint := func(t *testing.T) *fakeEndpoint {
+		t.Helper()
+		return &fakeEndpoint{t: t, channels: 2, sf: SampleS32,
+			accepts: []layout{{validBits: 24, mask: 0x3}}, rates: []int{44100, 48000, 96000}}
+	}
+
+	t.Run("refused rate", func(t *testing.T) {
+		_, err := findFormat(endpoint(t), 192000, 2, SampleS32)
+		bre, ok := errors.AsType[*BadRateError](err)
+		if !ok || *bre != (BadRateError{Requested: 192000, Min: 44100, Max: 96000}) {
+			t.Errorf("err = %v, want *BadRateError for 192000 with 44100..96000", err)
+		}
+	})
+	t.Run("refused format", func(t *testing.T) {
+		e := endpoint(t)
+		e.accepts = nil
+		_, err := findFormat(e, 48000, 2, SampleS32)
+		bfe, ok := errors.AsType[*BadFormatError](err)
+		if !ok || *bfe != (BadFormatError{Rate: 48000, Channels: 2, Format: SampleS32}) {
+			t.Errorf("err = %v, want *BadFormatError for 48000 Hz, 2 ch, s32", err)
+		}
+	})
+
+	// At 192 kHz queries 1 to 3 are the usual layouts and the rest is the rate sweep.
+	for _, tt := range []struct {
+		name   string
+		failAt int
+	}{
+		{"lost at the first query", 1},
+		{"lost at the second layout", 2},
+		{"lost in the rate sweep", 5},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := endpoint(t)
+			e.failAt = tt.failAt
+			_, err := findFormat(e, 192000, 2, SampleS32)
+			if !errors.Is(err, ErrDeviceGone) {
+				t.Errorf("err = %v, want ErrDeviceGone", err)
+			}
+			if e.queries != tt.failAt {
+				t.Errorf("%d queries, want none after query %d", e.queries, tt.failAt)
+			}
+		})
+	}
+}
+
+// The default format is a user setting, so it must not pick between the spellings
+// of an endpoint that takes several.
+func TestDefaultFormatDoesNotDecide(t *testing.T) {
+	odd := layout{validBits: 16, mask: 0x5}
+	plainTag := formatBlob(2, SampleS16, odd)
+	plainTag[0], plainTag[1] = 0x1, 0x0
+	tests := []struct {
+		name     string
+		channels int
+		sf       SampleFormat
+		accepts  []layout
+		blobs    [][]byte
+		want     layout
+	}{
+		{"several usual layouts", 8, SampleS32,
+			[]layout{{validBits: 20}, {validBits: 24, mask: 0x63F}, {validBits: 24, mask: 0xFF}},
+			[][]byte{
+				nil,
+				formatBlob(8, SampleS32, layout{validBits: 20}),
+				formatBlob(8, SampleS32, layout{validBits: 24, mask: 0x63F}),
+				formatBlob(8, SampleS32, layout{validBits: 24, mask: 0xFF}),
+			},
+			layout{validBits: 24, mask: 0xFF}},
+		// Each blob shows the mask 0x5, which the endpoint takes, but is no stereo
+		// WAVEFORMATEXTENSIBLE.
+		{"unusable default format", 2, SampleS16,
+			[]layout{odd, plainHeader},
+			[][]byte{
+				nil,
+				formatBlob(2, SampleS16, odd)[:39],
+				plainTag,
+				formatBlob(4, SampleS16, odd),
+			},
+			plainHeader},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for i, blob := range tt.blobs {
+				e := &fakeEndpoint{t: t, channels: tt.channels, sf: tt.sf, accepts: tt.accepts, rates: []int{48000}, blob: blob}
+				f, err := findFormat(e, 48000, tt.channels, tt.sf)
+				if err != nil {
+					t.Errorf("default format %d: %v", i, err)
+					continue
+				}
+				if got := spelling(f); got != tt.want {
+					t.Errorf("default format %d: header = %+v, want %+v", i, got, tt.want)
+				}
+			}
+		})
+	}
+}

@@ -43,7 +43,7 @@ for {
 
 `Read` is blocking and single-consumer. `Close` may be called from another goroutine to unblock it. Overruns are recovered internally and counted in `Stream.Xruns()`; [Failure handling](errors.md) lists every error and what to do about it.
 
-`Stream.Negotiated` reports what the hardware agreed to.
+`Stream.Negotiated` reports what the hardware agreed to: a `Config` with the actual values, and `ValidBits`, the number of bits per sample the device declares as audio. On Linux `ValidBits` is always 0 (not known).
 
 ### Lost frames (Linux)
 
@@ -84,7 +84,7 @@ On Linux, `Config.PeriodFrames` and `Config.Periods` default to a 20 ms period a
 
 A driver that grants a shorter period than requested also shortens the buffer. Set `Config.BufferFrames` to ask for a smallest buffer instead: 540 ms at 48 kHz is `BufferFrames: 25920`, and a device limited to 20 ms periods then gets 27 of them. The buffer is a target too: when the device allows no more, `Open` succeeds with the largest count it takes, and `Negotiated().BufferFrames` is what was granted; a buffer the kernel cannot allocate is a `*GeometryError`. A deeper buffer also lengthens the window `Read` uses to notice a [device that falls short](errors.md#recovery-inside-read-linux).
 
-`Open` with a `Negotiated` config gives the same geometry again, except that a buffer under 20 ms, or a single period, is raised when the device can do more. Its `BufferFrames` is a minimum like any other, so set it to 0 when reopening with a smaller `PeriodFrames` or `Periods`. All three are counts, not durations: at another `Rate` set them again, or to 0 for the defaults.
+`Open` with the `Config` of a `Negotiated` gives the same geometry again, except that a buffer under 20 ms, or a single period, is raised when the device can do more. Its `BufferFrames` is a minimum like any other, so set it to 0 when reopening with a smaller `PeriodFrames` or `Periods`. All three are counts, not durations: at another `Rate` set them again, or to 0 for the defaults.
 
 On Windows the endpoint dictates the period and all three fields are ignored.
 
@@ -95,14 +95,14 @@ On Windows the endpoint dictates the period and all three fields are ignored.
 | `FormatS16LE` | signed 16-bit integer | 2 | Linux, Windows |
 | `FormatS32LE` | signed 32-bit integer | 4 | Linux, Windows |
 | `FormatF32LE` | 32-bit IEEE-754 float | 4 | Linux, Windows |
-| `FormatS243LE` | 24-bit integer packed in 3 bytes (ALSA `S24_3LE`) | 3 | Linux |
+| `FormatS243LE` | 24-bit integer packed in 3 bytes (ALSA `S24_3LE`) | 3 | Linux, Windows |
 | `FormatS24LE` | 24 valid bits in the low 3 bytes of a 4-byte word (ALSA `S24_LE`) | 4 | Linux |
 
 All are little-endian. The requested format is negotiated with the hardware exactly or `Open` fails, and `Read` returns the raw samples. A consumer that needs another width converts them itself.
 
 - Float is accepted only when the hardware itself offers it, which many devices do not.
-- Many USB Audio Class microphones expose only `FormatS243LE`. Many professional USB and PCI interfaces deliver `FormatS24LE`; its padding byte is passed through as the device wrote it.
-- The Windows backend rejects both 24-bit formats with a `*ConfigError`: exclusive WASAPI exposes 24-bit as 24-in-32, and that negotiation is not implemented yet.
+- Many USB Audio Class microphones expose only `FormatS243LE`. Some PCI interfaces deliver `FormatS24LE`; its padding byte is passed through as the device wrote it.
+- WASAPI has no layout with 24 bits in the low bytes, so the Windows backend rejects `FormatS24LE` with a `*ConfigError`. Open an endpoint with 24 bits in a 32-bit container as `FormatS32LE`: the 24 bits are the high ones, `Negotiated().ValidBits` is 24, and the low byte is passed through as delivered.
 
 ## Supported rates (Linux)
 

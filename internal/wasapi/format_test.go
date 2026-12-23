@@ -39,26 +39,14 @@ func TestPropVariantSize(t *testing.T) {
 	if got := unsafe.Sizeof(propVariant{}); got != 24 {
 		t.Errorf("sizeof(propVariant) = %d, want 24", got)
 	}
-}
-
-func TestChannelMask(t *testing.T) {
-	tests := []struct {
-		ch   int
-		want uint32
-	}{
-		{1, 0x4}, // FRONT_CENTER
-		{2, 0x3}, // FRONT_LEFT | FRONT_RIGHT
-		{4, 0x0}, // endpoint default
-	}
-	for _, tt := range tests {
-		if got := channelMask(tt.ch); got != tt.want {
-			t.Errorf("channelMask(%d) = %#x, want %#x", tt.ch, got, tt.want)
-		}
+	var b propVariantBlob
+	if size, data, total := unsafe.Offsetof(b.size), unsafe.Offsetof(b.data), unsafe.Sizeof(b); size != 8 || data != 16 || total != 24 {
+		t.Errorf("propVariantBlob: size at %d, data at %d, sizeof %d; want 8, 16, 24", size, data, total)
 	}
 }
 
 func TestPCMFormat(t *testing.T) {
-	f := pcmFormat(48000, 2, SampleS16)
+	f := pcmFormat(48000, 2, SampleS16, layout{validBits: 16, mask: 0x3})
 	if f.wFormatTag != 0xFFFE { // WAVE_FORMAT_EXTENSIBLE, pinned by literal
 		t.Errorf("wFormatTag = %#x, want 0xFFFE", f.wFormatTag)
 	}
@@ -86,23 +74,11 @@ func TestPCMFormat(t *testing.T) {
 	}
 }
 
-func TestPCMFormatUltrasonic(t *testing.T) {
-	// 256 kHz mono S16: the ultrasonic bat-audio case. No field overflows a
-	// uint32 (nAvgBytesPerSec = 256000*2 = 512000).
-	f := pcmFormat(256000, 1, SampleS16)
-	if f.nSamplesPerSec != 256000 || f.nChannels != 1 || f.nAvgBytesPerSec != 512000 {
-		t.Errorf("256k mono = %d Hz, %d ch, %d avg bytes", f.nSamplesPerSec, f.nChannels, f.nAvgBytesPerSec)
-	}
-	if f.dwChannelMask != 0x4 {
-		t.Errorf("mono mask = %#x, want 0x4", f.dwChannelMask)
-	}
-}
-
 func TestPCMFormatFloat(t *testing.T) {
 	// FormatF32LE maps to SampleF32: a 32-bit sample width carrying the IEEE-float
 	// subtype (not the integer PCM subtype), so the endpoint is asked for float
 	// exactly rather than an integer format the mixer might convert.
-	f := pcmFormat(48000, 1, SampleF32)
+	f := pcmFormat(48000, 1, SampleF32, layout{validBits: 32, mask: 0x4})
 	if f.wBitsPerSample != 32 || f.wValidBitsPerSample != 32 {
 		t.Errorf("float bits = %d/%d, want 32/32", f.wBitsPerSample, f.wValidBitsPerSample)
 	}
@@ -126,6 +102,7 @@ func TestSampleFormatBits(t *testing.T) {
 		wantSubtype windows.GUID
 	}{
 		{SampleS16, 16, "s16", ksSubtypePCM},
+		{SampleS24, 24, "s24_3le", ksSubtypePCM},
 		{SampleS32, 32, "s32", ksSubtypePCM},
 		{SampleF32, 32, "f32", ksSubtypeIEEEFloat},
 	}
@@ -136,7 +113,7 @@ func TestSampleFormatBits(t *testing.T) {
 		if got := tt.sf.String(); got != tt.str {
 			t.Errorf("SampleFormat(%d).String() = %q, want %q", int(tt.sf), got, tt.str)
 		}
-		// Pin which subtype each format dispatches to (S16/S32 -> PCM, F32 -> float).
+		// Pin which subtype each format dispatches to (S16/S24/S32 -> PCM, F32 -> float).
 		// The GUID byte values themselves are pinned against local literals in
 		// TestPCMFormat and TestPCMFormatFloat, which together guarantee PCM != float.
 		if got := tt.sf.subtype(); got != tt.wantSubtype {

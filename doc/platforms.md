@@ -61,10 +61,12 @@ s, err := capture.Open(capture.Config{
 
 The errors `Open` returns for a setting or a device limit:
 
-- `*BadRateError`: the exact rate is unsupported. It carries the endpoint's supported range when that can be determined.
+- `*BadRateError`: the exact rate is unsupported. It carries the lowest and highest standard rate the endpoint takes.
 - `*BadFormatError`: the channel count and sample format combination is unsupported. Exclusive endpoints commonly accept only specific layouts, such as stereo S16 but not mono.
 - `ErrExclusiveNotAllowed`: exclusive access is disabled for the endpoint.
 - `ErrAccessDenied`: the microphone privacy setting keeps the application off the device.
+
+Exclusive-mode drivers also check the valid bits and the channel mask of a format, so `Open` tries the usual ones for the requested format and channel count, then those of the endpoint's default format, and for `FormatS16LE` with one or two channels also the plain header without either. None of this changes the rate, the channel count or the sample format. `FormatS32LE` is tried with 32, 24 and 20 valid bits and `FormatS243LE` with 24 and 20; `Negotiated().ValidBits` reports the match. An endpoint with an unusual layout may open only while its default format, set in the Sound control panel, shows that layout.
 
 Capture is event-driven: `Read` waits on the audio-ready event and an internal close event, so `Close` unblocks a parked `Read` from another goroutine. One wait lasts at most 1 s, after which `Read` checks the endpoint: it returns `ErrDeviceGone` when the endpoint is invalidated, or when no frame arrives and it is no longer active, and a `*StallError` after about 5 s without a frame, which includes a `Read` on a stream that was never started (on some drivers its first `Read` returns one buffer of silence). A gap in the device position is counted in `Stream.Xruns()`; on a driver whose position does not move, `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` counts instead. The backend does not measure yet how much audio a discontinuity lost: `Stream.LostFrames()` is always 0. `Stream.QueuedFrames()` is always 0 too. Delivered frames are kept equal to the device's own advance (the packet `devicePosition`), so drivers that re-present buffers do not over-deliver and high-rate streams do not silently drop.
 

@@ -3,6 +3,7 @@
 package wasapi
 
 import (
+	"slices"
 	"sort"
 	"syscall"
 	"unsafe"
@@ -29,6 +30,13 @@ var pkeyDeviceFriendlyName = propertyKey{
 	pid:   14,
 }
 
+// pkeyDeviceFormat is PKEY_AudioEngine_DeviceFormat, the "Default Format" the user
+// picks in the Sound control panel.
+var pkeyDeviceFormat = propertyKey{
+	fmtid: windows.GUID{Data1: 0xF19F064D, Data2: 0x082C, Data3: 0x4E27, Data4: [8]byte{0xBC, 0x73, 0x68, 0x82, 0xA1, 0xBB, 0x8E, 0x4C}},
+	pid:   0,
+}
+
 // propVariant is PROPVARIANT (24 bytes on amd64); val holds the pointer union
 // member (pwszVal for VT_LPWSTR).
 type propVariant struct {
@@ -41,6 +49,20 @@ type propVariant struct {
 // vtLPWSTR is VT_LPWSTR: the only PROPVARIANT type whose val union member is a
 // wide-string pointer. Any other type must not be dereferenced as one.
 const vtLPWSTR = 31
+
+// propVariantBlob is PROPVARIANT holding a BLOB. The size must not be read through
+// propVariant.val: a pointer-typed variable holding a small integer makes the Go
+// runtime abort ("invalid pointer found on stack") when it grows the stack.
+type propVariantBlob struct {
+	vt   uint16
+	_    [6]byte
+	size uint32
+	_    uint32
+	data unsafe.Pointer
+}
+
+// vtBlob is VT_BLOB, the PROPVARIANT type that carries size and data.
+const vtBlob = 65
 
 // unknownEndpointName is the friendly-name fallback when the property is
 // missing, unreadable, or not a string.
@@ -182,25 +204,35 @@ func deviceID(dev unsafe.Pointer) (string, error) {
 	return s, nil
 }
 
-// deviceFriendlyName reads PKEY_Device_FriendlyName; on any failure it falls
-// back to a placeholder rather than erroring, since a missing friendly name
-// should not hide an otherwise usable endpoint.
-func deviceFriendlyName(dev unsafe.Pointer) string {
+// readProperty reads a property of dev into pv, a zeroed PROPVARIANT, and reports
+// whether it could. After a success the caller must release the value with
+// clearProperty.
+func readProperty(dev unsafe.Pointer, key *propertyKey, pv unsafe.Pointer) bool {
 	var store unsafe.Pointer
 	r, _, _ := syscall.SyscallN(methodAddr(dev, mDevOpenPropertyStore),
 		uintptr(dev), uintptr(stgmRead), uintptr(unsafe.Pointer(&store)))
 	if hresult(uint32(r)).failed() {
-		return unknownEndpointName
+		return false
 	}
 	defer release(store)
 
-	var pv propVariant
 	r, _, _ = syscall.SyscallN(methodAddr(store, mPropGetValue),
-		uintptr(store), uintptr(unsafe.Pointer(&pkeyDeviceFriendlyName)), uintptr(unsafe.Pointer(&pv)))
-	if hresult(uint32(r)).failed() {
+		uintptr(store), uintptr(unsafe.Pointer(key)), uintptr(pv))
+	return !hresult(uint32(r)).failed()
+}
+
+// clearProperty frees what the PROPVARIANT at pv holds.
+func clearProperty(pv unsafe.Pointer) { _, _, _ = procPropVariantClr.Call(uintptr(pv)) }
+
+// deviceFriendlyName reads PKEY_Device_FriendlyName; on any failure it falls
+// back to a placeholder rather than erroring, since a missing friendly name
+// should not hide an otherwise usable endpoint.
+func deviceFriendlyName(dev unsafe.Pointer) string {
+	var pv propVariant
+	if !readProperty(dev, &pkeyDeviceFriendlyName, unsafe.Pointer(&pv)) {
 		return unknownEndpointName
 	}
-	defer func() { _, _, _ = procPropVariantClr.Call(uintptr(unsafe.Pointer(&pv))) }()
+	defer clearProperty(unsafe.Pointer(&pv))
 	// Only VT_LPWSTR carries a wide-string pointer in val; a driver returning any
 	// other type (VT_EMPTY, VT_I4, ...) would otherwise be dereferenced as a
 	// string pointer and read arbitrary memory.
@@ -208,6 +240,22 @@ func deviceFriendlyName(dev unsafe.Pointer) string {
 		return unknownEndpointName
 	}
 	return windows.UTF16PtrToString((*uint16)(pv.val))
+}
+
+// deviceFormat returns the header in PKEY_AudioEngine_DeviceFormat, a WAVEFORMATEX
+// or WAVEFORMATEXTENSIBLE cut to the size of the latter, or nil when the endpoint
+// has none.
+func deviceFormat(dev unsafe.Pointer) []byte {
+	var pv propVariantBlob
+	if !readProperty(dev, &pkeyDeviceFormat, unsafe.Pointer(&pv)) {
+		return nil
+	}
+	defer clearProperty(unsafe.Pointer(&pv))
+	if pv.vt != vtBlob || pv.data == nil {
+		return nil
+	}
+	n := min(uintptr(pv.size), unsafe.Sizeof(waveFormatExtensible{}))
+	return slices.Clone(unsafe.Slice((*byte)(pv.data), n))
 }
 
 // activateAudioClient calls IMMDevice::Activate(IID_IAudioClient).

@@ -11,7 +11,9 @@ type Format int
 const (
 	// FormatS16LE is signed 16-bit little-endian integer PCM.
 	FormatS16LE Format = iota + 1
-	// FormatS32LE is signed 32-bit little-endian integer PCM.
+	// FormatS32LE is signed 32-bit little-endian integer PCM. On Windows it also
+	// opens endpoints that declare fewer valid bits in a 32-bit container, such as
+	// 24; Negotiated.ValidBits reports how many.
 	FormatS32LE
 	// FormatF32LE is 32-bit IEEE-754 little-endian float PCM. It will be the
 	// native capture format on the planned macOS CoreAudio backend, and is
@@ -20,26 +22,23 @@ const (
 	// converting, on both Linux and Windows).
 	FormatF32LE
 	// FormatS243LE is signed 24-bit little-endian integer PCM packed in 3 bytes
-	// (ALSA SNDRV_PCM_FORMAT_S24_3LE), the native capture format of USB Audio
-	// Class microphones that offer only 24-bit. It is Linux-only: the Windows
-	// WASAPI backend rejects it with a *ConfigError, because exclusive WASAPI
-	// exposes 24-bit as 24-in-32, not this 3-byte-packed layout. Like every
-	// format here it is passthrough: Read delivers the raw 3-byte little-endian
-	// samples and Negotiated reports FormatS243LE; the library never widens or
-	// converts them.
+	// (ALSA SNDRV_PCM_FORMAT_S24_3LE, WASAPI 24-bit PCM), the native capture format
+	// of USB Audio Class microphones that offer only 24-bit. Like every format here
+	// it is passthrough: Read delivers the raw 3-byte little-endian samples and
+	// Negotiated reports FormatS243LE; the library never widens or converts them.
 	FormatS243LE
 	// FormatS24LE is signed 24-bit little-endian integer PCM: 24 valid bits in the
 	// low 3 bytes of a 4-byte little-endian word (ALSA SNDRV_PCM_FORMAT_S24_LE),
-	// the 24-bit layout many professional USB and PCI interfaces deliver.
+	// the 24-bit layout some PCI interfaces deliver.
 	// BytesPerSample is 4, not 3: the sample occupies a full 32-bit word carrying
 	// 24 valid bits. Because this is passthrough, the most significant byte is
 	// whatever the device wrote there (zero padding on some devices, sign
 	// extension on others), so a consumer must not assume the four bytes already
-	// form a sign-extended int32. It is Linux-only for now; the Windows WASAPI
-	// backend rejects it with a *ConfigError, since a 24-valid-bits-in-32 endpoint
-	// negotiation is not yet implemented there. Read delivers the raw 4-byte words
-	// and Negotiated reports FormatS24LE; the library never masks, shifts, or
-	// converts them.
+	// form a sign-extended int32. It is Linux-only: WASAPI has no such layout, it
+	// puts the 24 bits in the high bytes, so the Windows backend rejects it with a
+	// *ConfigError. Use FormatS32LE there for 24 bits in 32, or FormatS243LE for
+	// packed samples. Read delivers the raw 4-byte words and Negotiated reports
+	// FormatS24LE; the library never masks, shifts, or converts them.
 	FormatS24LE
 )
 
@@ -233,6 +232,18 @@ type Config struct {
 	PeriodFrames int // frames per period; Linux: 0 => Rate/50 (20 ms), raised to at least 1 ms, negative rejected; ignored on Windows
 	Periods      int // periods per buffer; Linux: 0 => 4, at least 2, raised to reach a 20 ms buffer, negative rejected; ignored on Windows
 	BufferFrames int // smallest buffer wanted in frames; Linux: 0 => PeriodFrames x Periods, raised to at least 20 ms, negative rejected; ignored on Windows
+}
+
+// Negotiated is the configuration the hardware agreed to. Its Config can be passed
+// to Open again.
+type Negotiated struct {
+	Config
+	// ValidBits is how many bits of each sample the device declares as audio,
+	// counted from the most significant one. On Windows an s32 stream from a 24-bit
+	// converter reports 24. The bits below are passed through as delivered. 0 means
+	// not known: Linux always reports 0, because for USB and HDA devices the kernel
+	// gives the width of the format, not of the converter.
+	ValidBits int
 }
 
 // checkMax rejects a stream parameter above limit, the largest value that fits

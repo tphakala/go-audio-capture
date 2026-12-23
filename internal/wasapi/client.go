@@ -48,9 +48,10 @@ var (
 	clockNow   = time.Now
 )
 
-// standardRates is the ladder probed to classify an unsupported format as a
-// rate problem versus a channel/format problem, and to bound a *BadRateError.
-// It spans the usual PCM rates plus the ultrasonic rates used for bat audio.
+// standardRates is the ladder, in ascending order, probed to classify an
+// unsupported format as a rate problem versus a channel/format problem, and to
+// bound a *BadRateError. It spans the usual PCM rates plus the ultrasonic rates
+// used for bat audio.
 var standardRates = []int{8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000, 250000, 256000, 384000}
 
 // Client is an exclusive-mode WASAPI capture client over one endpoint. Read is
@@ -138,17 +139,15 @@ func Open(id string) (*Client, error) {
 // and sample format, or fails with a typed error (*BadRateError for an unsupported
 // rate, *BadFormatError for an unsupported channel/format combo, or a sentinel-
 // wrapped HRESULT for exclusive-disallowed / access-denied / device-in-use /
-// device-gone). On success the endpoint is initialized event-driven and prepared;
-// call Start. On error the Client may hold partially initialized state; the caller
+// device-gone). findFormat picks the valid bits, channel mask and header form, and
+// ValidBits reports the width. On success the endpoint is initialized event-driven
+// and prepared; call Start. On error the Client may hold partially initialized state; the caller
 // must still call Close (idempotent) to release it. The sole caller (the public
 // Stream) does this.
 func (c *Client) Negotiate(rate, channels int, sf SampleFormat) (Negotiated, error) {
-	format := pcmFormat(rate, channels, sf)
-	if hr := c.isFormatSupported(format); hr != sOK {
-		if hr == hrUnsupportedFormat {
-			return Negotiated{}, c.classifyUnsupported(rate, channels, sf)
-		}
-		return Negotiated{}, &hresultError{Op: "IsFormatSupported", HR: hr}
+	format, err := findFormat(c, rate, channels, sf)
+	if err != nil {
+		return Negotiated{}, err
 	}
 
 	if err := initializeStream(c, format); err != nil {
@@ -181,7 +180,7 @@ func (c *Client) Negotiate(rate, channels int, sf SampleFormat) (Negotiated, err
 	}
 	bufFrames := int(frames)
 	c.neg = Negotiated{
-		Rate: rate, Channels: channels, Bits: sf.Bits(),
+		Rate: rate, Channels: channels, Bits: sf.Bits(), ValidBits: int(format.wValidBitsPerSample),
 		PeriodFrames: bufFrames, Periods: 1, BufferFrames: bufFrames,
 	}
 	return c.neg, nil
@@ -242,27 +241,76 @@ func initializeStream(c streamInitializer, f *waveFormatExtensible) error {
 	return nil
 }
 
-// classifyUnsupported turns an AUDCLNT_E_UNSUPPORTED_FORMAT into a *BadRateError
-// or *BadFormatError by probing the same channel/format combo across the standard
-// rate ladder: if some rate works, the requested rate was the problem (and the
-// working rates bound the range); if none works, the channel/format combo is
-// unsupported.
-func (c *Client) classifyUnsupported(rate, channels int, sf SampleFormat) error {
-	lo, hi := 0, 0
-	for _, r := range standardRates {
-		if c.isFormatSupported(pcmFormat(r, channels, sf)) == sOK {
-			if lo == 0 || r < lo {
-				lo = r
-			}
-			if r > hi {
-				hi = r
-			}
+// formatProber is the part of Client that the format search drives, so it can be
+// tested without an endpoint.
+type formatProber interface {
+	isFormatSupported(f *waveFormatExtensible) hresult
+	defaultFormat() []byte
+}
+
+// errRefused is firstAccepted's answer when the endpoint refused every layout.
+var errRefused = errors.New("wasapi: format refused")
+
+// findFormat returns the header the endpoint takes for the exact rate, channel
+// count and sample format. It tries the usual layouts, then the ones the default
+// format adds and the plain header. If all are refused, it asks for all of them at
+// the standard rates: if some rate works, the requested rate was the problem
+// (*BadRateError with the working range), otherwise the channel/format combo is
+// unsupported (*BadFormatError).
+func findFormat(p formatProber, rate, channels int, sf SampleFormat) (*waveFormatExtensible, error) {
+	layouts := usualLayouts(channels, sf)
+	f, err := firstAccepted(p, rate, channels, sf, layouts)
+	if !errors.Is(err, errRefused) {
+		return f, err
+	}
+	def := parseDeviceFormat(p.defaultFormat())
+	extra := extraLayouts(channels, sf, layouts, &def)
+	f, err = firstAccepted(p, rate, channels, sf, extra)
+	if !errors.Is(err, errRefused) {
+		return f, err
+	}
+	rates, err := acceptedRates(p, channels, sf, append(layouts, extra...))
+	if err != nil {
+		return nil, err
+	}
+	if len(rates) == 0 {
+		return nil, &BadFormatError{Rate: rate, Channels: channels, Format: sf}
+	}
+	return nil, &BadRateError{Requested: rate, Min: rates[0], Max: rates[len(rates)-1]}
+}
+
+// firstAccepted returns the header of the first layout the endpoint takes, or
+// errRefused. An HRESULT that is no answer to the question, such as a lost device,
+// ends the search and is returned.
+func firstAccepted(p formatProber, rate, channels int, sf SampleFormat, layouts []layout) (*waveFormatExtensible, error) {
+	for _, l := range layouts {
+		f := pcmFormat(rate, channels, sf, l)
+		switch hr := p.isFormatSupported(f); hr {
+		case sOK:
+			return f, nil
+		case sFALSE, hrUnsupportedFormat:
+		default:
+			return nil, &hresultError{Op: "IsFormatSupported", HR: hr}
 		}
 	}
-	if hi == 0 {
-		return &BadFormatError{Rate: rate, Channels: channels, Format: sf}
+	return nil, errRefused
+}
+
+// acceptedRates returns the standard rates, in ascending order, at which the
+// endpoint takes any of the layouts. It is empty when there is none.
+func acceptedRates(p formatProber, channels int, sf SampleFormat, layouts []layout) ([]int, error) {
+	var rates []int
+	for _, r := range standardRates {
+		_, err := firstAccepted(p, r, channels, sf, layouts)
+		if errors.Is(err, errRefused) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		rates = append(rates, r)
 	}
-	return &BadRateError{Requested: rate, Min: lo, Max: hi}
+	return rates, nil
 }
 
 // Start begins capture (IAudioClient::Start). It holds c.mu so it cannot race a
@@ -602,6 +650,9 @@ func (c *Client) devicePeriods() (defPer, minPer int64, err error) {
 	}
 	return defPer, minPer, nil
 }
+
+// defaultFormat returns the raw header of the endpoint's default format, or nil.
+func (c *Client) defaultFormat() []byte { return deviceFormat(c.device) }
 
 func (c *Client) initialize(f *waveFormatExtensible, dur int64) hresult {
 	r, _, _ := syscall.SyscallN(methodAddr(c.client, mClientInitialize),

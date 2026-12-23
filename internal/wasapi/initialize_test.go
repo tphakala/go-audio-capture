@@ -79,7 +79,7 @@ func TestInitializeStream(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := initializeStream(&tt.f, pcmFormat(48000, 2, SampleS16))
+			err := initializeStream(&tt.f, pcmFormat(48000, 2, SampleS16, layout{validBits: 16, mask: 0x3}))
 			if !slices.Equal(tt.f.durs, tt.durs) {
 				t.Errorf("periods tried = %v, want %v", tt.f.durs, tt.durs)
 			}

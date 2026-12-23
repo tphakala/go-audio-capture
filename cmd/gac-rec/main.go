@@ -167,6 +167,9 @@ func record(cfg capture.Config, dur time.Duration, out string) error {
 		cfg.PeriodFrames, cfg.Periods, cfg.BufferFrames)
 	fmt.Fprintf(os.Stderr, "negotiated: %d Hz, %d ch, %s, period %d frames, %d periods, buffer %d frames (%.0f ms)\n",
 		n.Rate, n.Channels, n.Format, n.PeriodFrames, n.Periods, n.BufferFrames, 1000*float64(n.BufferFrames)/float64(n.Rate))
+	if n.ValidBits != 0 {
+		fmt.Fprintf(os.Stderr, "valid bits: %d\n", n.ValidBits)
+	}
 
 	w, err := os.Create(out) //nolint:gosec // path is an operator-supplied CLI flag
 	if err != nil {

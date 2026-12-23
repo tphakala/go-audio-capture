@@ -31,6 +31,7 @@ var openEndpoint = func(id string) (wasapiDevice, error) {
 type Stream struct {
 	dev        wasapiDevice
 	cfg        Config
+	validBits  int
 	frameBytes int
 	xruns      atomic.Uint64
 	closed     atomic.Bool
@@ -121,13 +122,16 @@ func openOn(cfg Config, sf wasapi.SampleFormat) (*Stream, error) {
 			Periods:      n.Periods,
 			BufferFrames: n.BufferFrames,
 		},
+		validBits:  n.ValidBits,
 		frameBytes: cfg.Channels * cfg.Format.BytesPerSample(),
 	}, nil
 }
 
 // Negotiated returns the configuration the endpoint accepted, with the actual
-// period and buffer size filled in.
-func (s *Stream) Negotiated() Config { return s.cfg }
+// period and buffer size and the valid bits filled in.
+func (s *Stream) Negotiated() Negotiated {
+	return Negotiated{Config: s.cfg, ValidBits: s.validBits}
+}
 
 // Start begins capture. Call it once before the first Read.
 func (s *Stream) Start() error {
@@ -205,15 +209,14 @@ func waFormat(f Format) (wasapi.SampleFormat, error) {
 		return wasapi.SampleS32, nil
 	case FormatF32LE:
 		return wasapi.SampleF32, nil
-	case FormatS24LE, FormatS243LE:
-		// 24-bit capture (S24_LE stored 24-in-32, and S24_3LE packed in 3 bytes)
-		// is a Linux/ALSA format here. Exclusive WASAPI would need a distinct
-		// negotiation that sets wValidBitsPerSample below the container width, not
-		// yet implemented, so reject it rather than request a layout the endpoint
-		// will not deliver.
-		return 0, &ConfigError{Field: fieldFormat, Reason: "24-bit capture (s24_le, s24_3le) is Linux-only"}
+	case FormatS243LE:
+		return wasapi.SampleS24, nil
+	case FormatS24LE:
+		// WASAPI puts 24 valid bits at the top of a 32-bit container and S24_LE has
+		// them at the bottom, so delivering S24_LE would take a conversion.
+		return 0, &ConfigError{Field: fieldFormat, Reason: "s24_le does not exist in WASAPI, which left-aligns 24-bit samples; use s32 (24 bits in 32) or s24_3le (packed)"}
 	default:
-		return 0, &ConfigError{Field: fieldFormat, Reason: "must be s16, s32, or f32"}
+		return 0, &ConfigError{Field: fieldFormat, Reason: "must be s16, s24_3le, s32, or f32"}
 	}
 }
 
