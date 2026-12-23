@@ -152,6 +152,7 @@ func TestHResultErrorClassifies(t *testing.T) {
 		{hrDeviceInvalidated, ErrDeviceGone},
 		{hrResourcesInvalidated, ErrDeviceGone},
 		{hrServiceNotRunning, ErrDeviceGone},
+		{hrNotFound, ErrDeviceGone},
 		{hrAccessDenied, ErrAccessDenied},
 	}
 	for _, tt := range tests {
