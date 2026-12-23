@@ -390,6 +390,22 @@ func TestShortfallUnknownStopDropsOnlyItsRun(t *testing.T) {
 				t.Errorf("err = %v within 0.7 s of the unknown stop, want *ShortfallError", err)
 			}
 		})
+		t.Run(tt.name+"/short device, again and again", func(t *testing.T) {
+			// The device is short by 15%. A run that does not count must not add a period of
+			// slack for its stop either, or that is never found.
+			s, r, buf := newShortfallRing(t, 3*shortfallPeriod, 32, -15*shortfallRate/100)
+			var err error
+			for end := r.c.now + 10*nsPerSec; err == nil && r.c.now < end; {
+				if err = readFor(r.c, s, buf, 1300*time.Millisecond); err == nil {
+					tt.stop(r)
+					_, err = s.Read(buf)
+					r.stamp, r.statusErr = nil, nil
+				}
+			}
+			if _, ok := errors.AsType[*ShortfallError](err); !ok {
+				t.Errorf("err = %v within 10 s, want *ShortfallError", err)
+			}
+		})
 		t.Run(tt.name+"/healthy device, consumer behind", func(t *testing.T) {
 			s, r, buf := newShortfallRing(t, shortfallPeriod, 4, 0)
 			for range 200 {
