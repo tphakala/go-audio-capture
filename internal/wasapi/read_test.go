@@ -115,8 +115,8 @@ func TestReadStallBoundIsPerRead(t *testing.T) {
 		}
 		for i := range 4 {
 			due = time.Now().Add(3500 * time.Millisecond)
-			if n, disc, err := c.Read(make([]byte, 8)); n != 4 || disc || err != nil {
-				t.Fatalf("Read %d = (%d, %v, %v), want (4, false, nil)", i, n, disc, err)
+			if n, lost, err := c.Read(make([]byte, 8)); n != 4 || lost != 0 || err != nil {
+				t.Fatalf("Read %d = (%d, %d, %v), want (4, 0, nil)", i, n, lost, err)
 			}
 			if late := time.Since(due); late > noticed {
 				t.Errorf("Read %d returned %v after its packet came, want at most %v", i, late, noticed)

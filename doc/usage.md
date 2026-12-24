@@ -45,9 +45,9 @@ for {
 
 `Stream.Negotiated` reports what the hardware agreed to: a `Config` with the actual values, and `ValidBits`, the number of bits per sample the driver accepted as audio. On Windows `FormatS32LE` is tried with 32, then 24, then 20 of them; on Linux `ValidBits` is always 0 (not known).
 
-### Lost frames (Linux)
+### Lost frames
 
-`Read` returns the next audio after an overrun, so frames counted from its results alone fall behind the clock. `Stream.LostFrames()` is the running total of frames lost to overruns, system suspends and restarted stalls. It is updated before the `Read` that recovered returns, so adding it keeps a position on the capture clock:
+`Read` returns the next audio after an overrun, so frames counted from its results alone fall behind the clock. `Stream.LostFrames()` is the running total of the frames that are missing: lost to overruns, on Linux also to system suspends and restarted stalls, and on Windows also those the device did not send. It is updated before the `Read` that reports the loss returns, so adding it keeps a position on the capture clock:
 
 ```go
 // var delivered int64, declared before the read loop
@@ -55,13 +55,13 @@ frames, err := s.Read(buf)
 if err != nil {
     log.Fatal(err)
 }
-pos := delivered + int64(s.LostFrames()) // frames from Start to buf[0]
+pos := delivered + int64(s.LostFrames()) // frames from Start (on Windows from the first Read) to buf[0]
 delivered += int64(frames)
 ```
 
-The number is an estimate, not a sample count ([how exact it is](errors.md#recovery-inside-read-linux)). On Windows it is always 0.
+On Linux the number is an estimate, not a sample count ([how exact it is](errors.md#recovery-inside-read-linux)). On Windows a loss that the driver shows is exact or right to a few ms. One that only the clock shows is an estimate, 10 to 20 ms too long in the measurements, and is added some packets late, so `pos` is behind until then ([which losses](platforms.md#lost-and-queued-frames)). What was lost before the first `Read` returned is not counted there.
 
-### Capture time (Linux)
+### Capture time
 
 `Read` returns audio that was captured some time before it returns, more so when the caller fell behind. `Stream.QueuedFrames()` estimates how many captured frames the last successful `Read` left in the buffer, so the first frame it returned was captured `frames + QueuedFrames()` frames before `Read` returned. Note the time right after `Read` returns to date what it read:
 
@@ -72,11 +72,15 @@ returned := time.Now()
 if err != nil {
     log.Fatal(err)
 }
-back := (time.Duration(frames) + time.Duration(s.QueuedFrames())) * time.Second / time.Duration(rate)
+back := time.Duration(float64(frames+s.QueuedFrames()) / float64(rate) * float64(time.Second))
 captured := returned.Add(-back) // when buf[0] was captured; pos from the example above is its position
 ```
 
-It is 0 while the caller keeps up and counts a backlog down as the caller drains it. The kernel reports the buffer level only to a query that can itself stop a full stream, so the estimate comes from the times `Read` returns, measured by the kernel at the first `Read`, after each recovery, and about once a second (every 10 periods when that is longer). It can be off by a period, the step in which some drivers report their position, and by the best wake-up latency. A pause longer than the buffer reads as the buffer. When the device stops delivering without an error yet, that time reads as queued until the stream recovers or until the next measurement after delivery goes on. Time the system spends suspended is not counted, so the frames of a `Read` that a suspend interrupted, and on a device that resumes in place the audio still in the buffer, were captured before the suspend and their dates come out late by the length of the suspend. The time from the microphone to the buffer is not included, nor the caller's own delay before it notes the time. On Windows it is always 0, so the example dates the first frame by the frames of the last `Read` alone and does not count a backlog.
+It stays close to 0 while the caller keeps up, on Windows within about two periods, and counts a backlog down as the caller drains it.
+
+On Linux the kernel reports the buffer level only to a query that can itself stop a full stream, so the estimate comes from the times `Read` returns, measured by the kernel at the first `Read`, after each recovery, and about once a second (every 10 periods when that is longer). It can be off by a period, the step in which some drivers report their position, and by the best wake-up latency. A pause longer than the buffer reads as the buffer. When the device stops delivering without an error yet, that time reads as queued until the stream recovers or until the next measurement after delivery goes on. Time the system spends suspended is not counted, so the frames of a `Read` that a suspend interrupted, and on a device that resumes in place the audio still in the buffer, were captured before the suspend and their dates come out late by the length of the suspend. The time from the microphone to the buffer is not included, nor the caller's own delay before it notes the time.
+
+On Windows the estimate also comes from the times packets arrive, with [other limits](platforms.md#lost-and-queued-frames). It includes audio that was lost behind what `Read` returned, so it can be more than the buffer. When a gap lies inside what `Read` returned, `pos` and `captured` are right on one side of the gap only.
 
 ## Period and buffer size
 

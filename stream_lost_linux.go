@@ -13,24 +13,6 @@ import (
 // it only offsets frames returned after at.
 type position struct{ at, unread int64 }
 
-// LostFrames returns the number of frames that were never delivered because
-// capture stopped and was restarted inside Read: overruns, system suspends (the
-// suspended time included) and restarted stalls. It is cumulative, like Xruns,
-// and is updated before the Read that recovered returns, so the difference
-// between two calls around a Read is the loss just before the first frame of that
-// Read. It stays at zero while nothing goes wrong, and a Read that returns an
-// error adds nothing. Like Xruns it may be called from any goroutine. It works on
-// Linux only: on Windows it returns 0 even when Xruns shows that audio was lost.
-//
-// The number is an estimate from the sample rate and the kernel's timestamps,
-// not a count of samples. When it is not known when capture stopped (a stall, a driver
-// that does not stamp the stop, a suspend that follows an overrun), it can be off by up
-// to two periods for that gap, and soon after Start also by the time the device took to
-// start. It can be too low when the process is paused while Read counts. After a suspend
-// on a device that resumes in place, the frames still in the buffer are delivered first,
-// so there the loss sits up to one buffer later than reported.
-func (s *Stream) LostFrames() uint64 { return s.lost.Load() }
-
 // originAt returns the position of a stream that starts at at with an empty ring,
 // taken where the ring is full: the same line, but past the START stamp and not
 // past any overrun, which is what isStop needs of it.

@@ -18,7 +18,8 @@ import (
 type wasapiDevice interface {
 	Negotiate(rate, channels int, sf wasapi.SampleFormat, g wasapi.Geometry) (wasapi.Negotiated, error)
 	Start() error
-	Read(buf []byte) (frames int, discontinuity bool, err error)
+	Read(buf []byte) (frames int, lost int64, err error)
+	Queued() int64
 	Close() error
 }
 
@@ -33,8 +34,8 @@ type Stream struct {
 	cfg        Config
 	validBits  int
 	frameBytes int
-	xruns      atomic.Uint64
 	closed     atomic.Bool
+	counters
 }
 
 // Open configures and opens an exclusive-mode capture stream. Config.Device is a
@@ -169,13 +170,13 @@ func (s *Stream) Start() error {
 }
 
 // Read fills buf with whole interleaved frames and returns the number of frames
-// read. It blocks until at least one frame is available. A gap in the device
-// position is counted as an xrun (Xruns is bumped) but is not an error; on a driver
-// whose position does not move, the DATA_DISCONTINUITY flag counts instead. Read
-// returns ErrClosed when the stream is closed, ErrDeviceGone when the endpoint is
-// invalidated, or when no frame arrives and it is no longer active, and a
-// *StallError after about 5 s without a frame, which includes a Read on a stream
-// that was never started. Any other device error is returned as-is.
+// read. It blocks until at least one frame is available. An overrun is not an error:
+// Xruns and LostFrames count it, from a jump of the device position or, where the
+// driver hides the loss, from the clock. Read returns ErrClosed when the stream is
+// closed, ErrDeviceGone when the endpoint is invalidated, or when no frame arrives
+// and it is no longer active, and a *StallError after about 5 s without a frame,
+// which includes a Read on a stream that was never started. Any other device error is
+// returned as-is.
 func (s *Stream) Read(buf []byte) (int, error) {
 	if s.closed.Load() {
 		return 0, ErrClosed
@@ -183,30 +184,20 @@ func (s *Stream) Read(buf []byte) (int, error) {
 	if len(buf)/s.frameBytes == 0 {
 		return 0, nil
 	}
-	n, discontinuity, err := s.dev.Read(buf)
+	n, lost, err := s.dev.Read(buf)
 	if err != nil {
 		if s.closed.Load() || errors.Is(err, wasapi.ErrClosed) {
 			return 0, ErrClosed
 		}
 		return 0, translateWASAPIError(err, s.cfg.Format)
 	}
-	if discontinuity {
+	if lost > 0 {
 		s.xruns.Add(1)
+		s.lost.Add(uint64(lost))
 	}
+	s.queued.Store(s.dev.Queued())
 	return n, nil
 }
-
-// Xruns returns the number of capture discontinuities seen so far. LostFrames
-// does not give their length on Windows.
-func (s *Stream) Xruns() uint64 { return s.xruns.Load() }
-
-// LostFrames always returns 0 on Windows: this backend counts discontinuities in
-// Xruns but does not measure yet how much audio they lost.
-func (s *Stream) LostFrames() uint64 { return 0 }
-
-// QueuedFrames always returns 0 on Windows: this backend does not estimate yet how
-// much captured audio a Read leaves in the buffer.
-func (s *Stream) QueuedFrames() int { return 0 }
 
 // Close stops and closes the stream. It is idempotent and unblocks a Read
 // currently parked in the driver.

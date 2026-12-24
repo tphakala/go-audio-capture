@@ -20,10 +20,11 @@ var errUnclassifiedProbe = errors.New("wasapi: unclassified probe error")
 // fakeDevice implements the wasapiDevice seam so Open/Read/Close are testable
 // with no audio hardware, mirroring fakePCM on the Linux side.
 type fakeDevice struct {
+	queued   int64
 	neg      wasapi.Negotiated
 	asked    wasapi.Geometry // what Negotiate was asked for
 	negErr   error
-	readFn   func() (int, bool, error)
+	readFn   func() (int, int64, error)
 	block    chan struct{} // closed by Close to unblock a parked Read
 	parked   chan struct{} // closed by readFn once it is about to park, if non-nil
 	started  bool
@@ -42,9 +43,10 @@ func (f *fakeDevice) Negotiate(rate, channels int, sf wasapi.SampleFormat, g was
 	return n, nil
 }
 func (f *fakeDevice) Start() error { f.started = true; return f.startErr }
-func (f *fakeDevice) Read(_ []byte) (frames int, discontinuity bool, err error) {
+func (f *fakeDevice) Read(_ []byte) (frames int, lost int64, err error) {
 	return f.readFn()
 }
+func (f *fakeDevice) Queued() int64 { return f.queued }
 func (f *fakeDevice) Close() error {
 	if f.block != nil {
 		close(f.block)
@@ -80,15 +82,20 @@ func TestOpenReportsNegotiated(t *testing.T) {
 	}
 }
 
-func TestReadCountsDiscontinuity(t *testing.T) {
+// TestReadCountsLoss checks that Xruns and LostFrames add up what the device returned, and
+// that QueuedFrames is what it said last.
+func TestReadCountsLoss(t *testing.T) {
+	reads := []struct {
+		lost, queued int64  // what the device says
+		xruns, total uint64 // what the stream has to report then
+	}{{960, 240, 1, 960}, {0, 100, 1, 960}, {40, 0, 2, 1000}, {0, 30, 2, 1000}}
 	calls := 0
-	f := &fakeDevice{readFn: func() (int, bool, error) {
+	f := &fakeDevice{}
+	f.readFn = func() (int, int64, error) {
 		calls++
-		if calls == 1 {
-			return 480, true, nil // discontinuity on the first read
-		}
-		return 480, false, nil
-	}}
+		f.queued = reads[calls-1].queued
+		return 480, reads[calls-1].lost, nil
+	}
 	defer swapOpenEndpoint(f)()
 	s, err := Open(Config{Device: "", Rate: 48000, Channels: 1, Format: FormatS16LE})
 	if err != nil {
@@ -99,28 +106,23 @@ func TestReadCountsDiscontinuity(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	}()
-
-	if n, err := s.Read(make([]byte, 480*2)); err != nil || n != 480 {
-		t.Fatalf("Read = %d, %v; want 480, nil", n, err)
-	}
-	if s.Xruns() != 1 {
-		t.Errorf("Xruns = %d, want 1", s.Xruns())
-	}
-	// A clean read does not bump the counter.
-	if _, err := s.Read(make([]byte, 480*2)); err != nil {
-		t.Fatalf("second Read: %v", err)
-	}
-	if s.Xruns() != 1 {
-		t.Errorf("Xruns after clean read = %d, want 1", s.Xruns())
+	for i, want := range reads {
+		if n, err := s.Read(make([]byte, 480*2)); err != nil || n != 480 {
+			t.Fatalf("Read %d = %d, %v; want 480, nil", i, n, err)
+		}
+		if s.Xruns() != want.xruns || s.LostFrames() != want.total || s.QueuedFrames() != int(want.queued) {
+			t.Errorf("after Read %d: Xruns %d, LostFrames %d, QueuedFrames %d, want %d, %d, %d",
+				i, s.Xruns(), s.LostFrames(), s.QueuedFrames(), want.xruns, want.total, want.queued)
+		}
 	}
 }
 
 func TestCloseUnblocksRead(t *testing.T) {
 	f := &fakeDevice{block: make(chan struct{}), parked: make(chan struct{})}
-	f.readFn = func() (int, bool, error) {
+	f.readFn = func() (int, int64, error) {
 		close(f.parked) // signal that Read has reached the park
 		<-f.block       // park until Close unblocks us
-		return 0, false, wasapi.ErrClosed
+		return 0, 0, wasapi.ErrClosed
 	}
 	defer swapOpenEndpoint(f)()
 	s, err := Open(Config{Device: "", Rate: 48000, Channels: 1, Format: FormatS16LE})
@@ -144,7 +146,7 @@ func TestCloseUnblocksRead(t *testing.T) {
 }
 
 func TestReadAfterCloseReturnsErrClosed(t *testing.T) {
-	defer swapOpenEndpoint(&fakeDevice{readFn: func() (int, bool, error) { return 0, false, nil }})()
+	defer swapOpenEndpoint(&fakeDevice{readFn: func() (int, int64, error) { return 0, 0, nil }})()
 	s, err := Open(Config{Device: "", Rate: 48000, Channels: 1, Format: FormatS16LE})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -201,7 +203,7 @@ func TestOpenRejectsS24LE(t *testing.T) {
 }
 
 func TestOpenRejectsBadConfig(t *testing.T) {
-	defer swapOpenEndpoint(&fakeDevice{readFn: func() (int, bool, error) { return 0, false, nil }})()
+	defer swapOpenEndpoint(&fakeDevice{readFn: func() (int, int64, error) { return 0, 0, nil }})()
 	tests := []Config{
 		{Device: "", Rate: 0, Channels: 1, Format: FormatS16LE},
 		{Device: "", Rate: 48000, Channels: 0, Format: FormatS16LE},
@@ -349,7 +351,7 @@ func TestOpenTranslatesEndpointErrors(t *testing.T) {
 // that keeps the cause and does not talk about Linux ioctls.
 func TestReadReportsStall(t *testing.T) {
 	cause := fmt.Errorf("%w: GetBuffer failed", wasapi.ErrStalled)
-	defer swapOpenEndpoint(&fakeDevice{readFn: func() (int, bool, error) { return 0, false, cause }})()
+	defer swapOpenEndpoint(&fakeDevice{readFn: func() (int, int64, error) { return 0, 0, cause }})()
 	s, err := Open(Config{Rate: 48000, Channels: 1, Format: FormatS16LE})
 	if err != nil {
 		t.Fatalf("Open: %v", err)

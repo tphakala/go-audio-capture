@@ -71,7 +71,7 @@ const (
 // path actually delivers audio, so a zero-alloc pass cannot be a vacuous early
 // return, and every read's error is checked so a path that bailed out early cannot
 // masquerade as allocation-free.
-func minMallocsPerWindow(tb testing.TB, iters int, read func([]byte) (int, bool, error), buf []byte) uint64 {
+func minMallocsPerWindow(tb testing.TB, iters int, read func([]byte) (int, int64, error), buf []byte) uint64 {
 	tb.Helper()
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	if frames, _, err := read(buf); err != nil || frames == 0 {

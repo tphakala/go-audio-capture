@@ -1,6 +1,6 @@
 # Failure handling
 
-Every failure is either recovered inside `Read` and counted in `Stream.Xruns()` (on Linux `Stream.LostFrames()` says how much audio that cost), or returned as a specific error that tells the caller what to do. Anything `Read` returns as an error leaves the stream unusable: `Close` it, and open a new one when appropriate.
+Every failure is either recovered inside `Read` and counted in `Stream.Xruns()` (`Stream.LostFrames()` says how much audio that cost), or returned as a specific error that tells the caller what to do. Anything `Read` returns as an error leaves the stream unusable: `Close` it, and open a new one when appropriate.
 
 | Condition | Error | What to do |
 |---|---|---|
@@ -31,7 +31,7 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()` 
 | Card unplugged during `OpenControls` or a control call, or a stable id's card swapped (Linux) | `ErrDeviceGone` ([see below](#unplug-during-a-call-linux) for a card that is still disconnecting) | close, wait for the device to reappear |
 | `Controls` used after `Close` (Linux) | `ErrClosed` | stop using it |
 | Two identical units with one serial (Linux) | `*AmbiguousDeviceError` | configure one of the listed ids |
-| Overrun: consumer too slow, or the process was paused for longer than the buffer | none: recovered and counted in `Xruns()`, on Linux with its length in `LostFrames()` | watch the counter |
+| Overrun: consumer too slow, or the process was paused for longer than the buffer | none: recovered and counted in `Xruns()`, with its length in `LostFrames()` (on Windows [sometimes some packets late](platforms.md#lost-and-queued-frames)) | watch the counter |
 | System suspend and resume (Linux) | none: recovered and counted, with its length in `LostFrames()` | nothing |
 | Driver stops delivering audio (Linux) | one restart, counted, with its length in `LostFrames()`; if it happens again, `*StallError` (`ErrDeviceStalled`; `ErrDeviceGone` instead if the device turns out to be gone) | close and reopen; on `ErrDeviceGone`, close and wait for the device to reappear |
 | No audio for about 5 s from a device that is still present (Windows) | `*StallError` (`ErrDeviceStalled`) | close and reopen |
@@ -44,7 +44,7 @@ Every failure is either recovered inside `Read` and counted in `Stream.Xruns()` 
 
 Overruns, resumes after a system suspend and restarted stalls are recovered without returning to the caller. Recovery is bounded per `Read` call: a repeated stall, or a ninth recoverable failure after 8 recoveries without any frames delivered, returns a `*StallError`, unless a probe at that point finds the device gone, in which case it returns `ErrDeviceGone`. A device that goes silent is reported after two read timeouts of the kernel, or up to four when it stopped in the middle of a `Read` or of a period: about 2.2 s each with the default 2 s buffer (1.1 buffers, at least 100 ms), and at least 10 s each on v6.1 and older.
 
-`Stream.LostFrames()` is the running total of frames these gaps cost, suspended time included ([how to use it](usage.md#lost-frames-linux)). It is an estimate from the sample rate and the kernel's timestamps. When it is not known when capture stopped (a stall, a driver that does not report it, a suspend that follows an overrun), it can be off by up to two periods for that gap, and soon after `Start` also by the time the device took to start. It can be too low when the process is paused while `Read` counts. After a suspend on a device that resumes in place, the frames still in the buffer are delivered first, so the loss sits up to one buffer later than reported.
+`Stream.LostFrames()` is the running total of frames these gaps cost, suspended time included ([how to use it](usage.md#lost-frames)). It is an estimate from the sample rate and the kernel's timestamps. When it is not known when capture stopped (a stall, a driver that does not report it, a suspend that follows an overrun), it can be off by up to two periods for that gap, and soon after `Start` also by the time the device took to start. It can be too low when the process is paused while `Read` counts. After a suspend on a device that resumes in place, the frames still in the buffer are delivered first, so the loss sits up to one buffer later than reported.
 
 `Read` also compares the frames the device captures with the time it runs and returns a `*ShortfallError` when they are markedly fewer than its rate implies. A slow device causes that, and so does a gap in delivery that ends without an error and lasts longer than 10% of the window plus one period. The window is at least 2 s and 20 periods long, whatever the buffer is, and moves on by half of that; long `Read`s and a caller that is held up make it longer. With the defaults and one period per `Read` a gap is found from about 0.22 s on, and nothing reports a shorter one. Audio that waits in the buffer because the caller is behind is not missing: `Read` asks the kernel how much it is at the end of every half window. The window counts only the time the device ran: overruns and suspends do not restart it, and the time they took is left out, so a slow device that also overruns is still found, with two limits. The time since the previous stop is dropped when capture ends in a read timeout, in an overrun the driver does not report the time of, or in a suspend that follows an overrun, so a device that is stopped like that every time is not reported. Every stop also makes the check less strict, by one period. A slow device that stops again every time before it falls behind by more than that and 10% of the time it ran is not reported either: no error while `Xruns()` keeps rising does not prove that the device keeps its rate. `*StallError` and `*ShortfallError` both match `errors.Is(err, capture.ErrDeviceStalled)`.
 
@@ -56,4 +56,4 @@ A control call can also succeed on a card that is already unplugged, until the d
 
 ## Platform gaps
 
-Windows does not detect a delivery shortfall yet, and `LostFrames` and `QueuedFrames` always return 0 there.
+Windows has no error for a device that delivers fewer frames than its rate yet. What is missing beyond about 1% shows in `Xruns()` and `LostFrames()`.
