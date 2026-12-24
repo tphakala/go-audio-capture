@@ -69,7 +69,32 @@ The errors `Open` returns for a setting or a device limit:
 
 Exclusive-mode drivers also check the valid bits and the channel mask of a format, so `Open` tries the usual ones for the requested format and channel count, then those of the endpoint's default format, and for `FormatS16LE` with one or two channels also the plain header without either. None of this changes the rate, the channel count or the sample format. `FormatS32LE` is tried with 32, 24 and 20 valid bits and `FormatS243LE` with 24 and 20; `Negotiated().ValidBits` reports the match. An endpoint with an unusual layout may open only while its default format, set in the Sound control panel, shows that layout.
 
-Capture is timer-driven, because an event-driven exclusive stream has a buffer of only two periods, mostly 20 ms, and loses audio whenever the reader is held up for longer. The buffer is 2 s by default, the longest that WASAPI allows, or as much as the driver takes ([details](usage.md#period-and-buffer-size)). `Read` asks for the next packet shortly before it is due and then in short steps, and `Close` ends its wait at once. When no frame arrives for a second `Read` also checks the endpoint: it returns `ErrDeviceGone` when the endpoint is invalidated or no longer active, and a `*StallError` after about 5 s without a frame, which includes a `Read` on a stream that was never started. A gap in the device position is counted in `Stream.Xruns()`; on a driver whose position does not move, `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` counts instead. The backend does not measure yet how much audio a discontinuity lost: `Stream.LostFrames()` is always 0. `Stream.QueuedFrames()` is always 0 too. Delivered frames are kept equal to the device's own advance (the packet `devicePosition`), so drivers that re-present buffers do not over-deliver and high-rate streams do not silently drop.
+Capture is timer-driven, because an event-driven exclusive stream has a buffer of only two periods, mostly 20 ms, and loses audio whenever the reader is held up for longer. The buffer is 2 s by default, the longest that WASAPI allows, or as much as the driver takes ([details](usage.md#period-and-buffer-size)). `Read` asks for the next packet shortly before it is due and then in short steps, and `Close` ends its wait at once. When no frame arrives for a second `Read` also checks the endpoint: it returns `ErrDeviceGone` when the endpoint is invalidated or no longer active, and a `*StallError` after about 5 s without a frame, which includes a `Read` on a stream that was never started. Frames are counted by the device's own position (the packet `devicePosition`), so a driver that hands out a buffer again does not over-deliver.
+
+### Lost and queued frames
+
+`Stream.Xruns()` and `Stream.LostFrames()` count the audio that is missing. How soon and how exactly depends on what shows it:
+
+| Shown by | Losses | Counted | Length |
+|---|---|---|---|
+| the position the driver reports | overruns on USB Audio 2.0 and HD Audio | by the `Read` that returns the audio after the gap | exact on USB Audio 2.0, within a few ms on HD Audio |
+| the clock | overruns on USB Audio 1.0, which many USB microphones use; on any device gaps in what it sends, for example while a USB controller resets | within 8 packets once the caller has caught up, sometimes in two parts; gaps that follow each other faster count as one | an estimate, 10 to 20 ms too long per overrun in the measurements, which adds up |
+
+The clock has limits:
+
+- A loss shorter than two periods, 30 ms and 5% of the time between two `Read` calls together may not be counted, nor the first 1% of audio that is missing all the time: a device may run that much slower than its nominal rate.
+- Audio lost before the first `Read` returned is not counted, and a gap during the first few calls may not be. What waited at the first `Read` is taken for nothing until the caller has caught up once. Until then `QueuedFrames()` is too low by it, and gaps are counted too short by it.
+- Audio that comes more than a period and 150 ms late is counted as lost, unless the caller has caught up with it within four times its length. On USB Audio 2.0 and HD Audio a period and 30 ms can be enough when the caller had a backlog.
+- On USB Audio 1.0 a caller that never finds the buffer empty, because it is always too slow or takes everything on a tick of a few whole periods, gets less exact numbers. The count can be wrong by about 120 ms per gap, which is what the driver holds on top of its buffer, and a loss has to be that much longer to be counted.
+- On USB Audio 2.0 and HD Audio, for a caller that takes one packet per tick of its own clock and always finds more waiting, a gap in what the device sends is counted too short, by up to 250 ms and 1% of the time since the caller last found nothing waiting, and not at all when it is shorter than what was waiting.
+- A system sleep that the stream survives counts as lost audio, which has been tested with a model only.
+
+`Stream.QueuedFrames()` is an estimate, right to about a period for a caller that catches up now and then, and it stays within about two periods while the caller keeps up. In an overrun it includes what was lost behind the audio just returned, so that this audio gets the right date. It has limits, too:
+
+- After an overrun on USB Audio 1.0 it can be wrong by a period and about 120 ms, for the same reason as the count.
+- Until a gap is counted it can be too high by up to the length of the gap, and a gap that is never counted can stay in it.
+- A gap can lie inside what a `Read` returned: behind the rest of a packet that did not fit into the buffer of the `Read` before, or anywhere when the device did not send the audio. The date and the position worked out from these numbers are then right on one side of the gap only. With a buffer of `Negotiated().BufferFrames` frames every `Read` returns one whole packet, and an overrun always lies in front of it.
+- For a caller that never catches up on USB Audio 2.0 or HD Audio it drifts with the difference between the two clocks, by 0.36 s an hour at 100 ppm.
 
 ### Validation
 

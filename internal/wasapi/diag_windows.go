@@ -15,7 +15,8 @@ import (
 // devicePosition is the authoritative stream position (frames) of the first
 // frame in a packet. For gap-free real-time capture each packet's devicePosition
 // must equal the previous packet's devicePosition + its frame count. A forward
-// jump means the driver dropped frames (an overrun); a backward jump means the
+// jump means the driver dropped frames (an overrun), but usbaudio.sys (USB Audio 1.0)
+// drops them without one, which only lossClock finds; a backward jump means the
 // driver re-presented frames the loop already delivered (a duplicate). Summing
 // numFrames and comparing it to the devicePosition span (last end - first) tells
 // whether the delivered frame count matches the device's own advance.

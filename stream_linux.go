@@ -98,10 +98,8 @@ type Stream struct {
 	pcm        pcm
 	cfg        Config
 	frameBytes int
-	xruns      atomic.Uint64
-	lost       atomic.Uint64
-	queued     atomic.Int64
 	closed     atomic.Bool
+	counters
 
 	// Shortfall check, touched only by Read (single-consumer). See checkShortfall.
 	window int64    // the run time judged at once in ns: max(2 s, 20 periods)
@@ -353,10 +351,9 @@ func (s *Stream) Start() error {
 // Recoverable failures are handled internally and counted (see Xruns): an overrun is
 // restarted, a system suspend is resumed, and a stalled stream (EIO, the kernel's read
 // timeout) gets one restart. A process that was paused for longer than the
-// buffer (SIGSTOP, the freezer) comes back to an overrun. LostFrames (Linux
-// only) estimates the frames lost to each of these, and QueuedFrames (Linux
-// only) estimates how much captured audio a Read leaves in the buffer. Recovery
-// is bounded per call: a second stall, or more than a handful of recoveries
+// buffer (SIGSTOP, the freezer) comes back to an overrun. LostFrames estimates the
+// frames lost to each of these, and QueuedFrames estimates how much captured audio a
+// Read leaves in the buffer. Recovery is bounded per call: a second stall, or more than a handful of recoveries
 // without any frames being delivered, returns a *StallError (which unwraps to
 // ErrDeviceStalled and to the last errno); if one PVERSION probe at that point
 // finds the device gone, it returns ErrDeviceGone instead.
@@ -702,11 +699,6 @@ func deviceDisconnected(p prober) bool {
 func probeShowsGone(perr error) bool {
 	return alsa.IsDeviceGone(perr) || errors.Is(perr, unix.EBADFD)
 }
-
-// Xruns returns the number of capture discontinuities recovered so far:
-// overruns, resumes after a system suspend, and restarted stalls. LostFrames
-// gives their length, on Linux only.
-func (s *Stream) Xruns() uint64 { return s.xruns.Load() }
 
 // Close stops and closes the stream. It is idempotent and may be called from
 // another goroutine: it wakes a Read parked in the driver, which then returns

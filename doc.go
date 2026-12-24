@@ -42,9 +42,9 @@
 //     so a caller can date what it read; a busy, missing, unplugged or stalled
 //     device is reported as ErrDeviceInUse, ErrDeviceGone or ErrDeviceStalled
 //     so the caller knows whether to retry, wait for the device or reopen. Open fails at once on a busy device, and
-//     Close always unblocks a parked Read. LostFrames, QueuedFrames, the
-//     shortfall check and the recovery from a system suspend or a stall are
-//     Linux-only so far: on Windows a stall ends the Read with ErrDeviceStalled.
+//     Close always unblocks a parked Read. The shortfall check and the recovery
+//     from a system suspend or a stall are Linux-only so far: on Windows a stall
+//     ends the Read with ErrDeviceStalled.
 //
 // SupportedRates queries which sample rates a device accepts for a given
 // channel count and format, using only the ALSA HW_REFINE ioctl on Linux and

@@ -2,7 +2,7 @@
 
 // Command gac-rec is a spike/debug tool: it records a few seconds of audio from
 // a capture device through go-audio-capture and writes a WAV file, printing the
-// negotiated parameters, the xrun count and the frames lost to them (Linux) on
+// negotiated parameters, the xrun count and the frames lost to them on
 // exit. It exists to validate capture on real hardware (including high-rate
 // ultrasonic mics), not as a supported end-user tool. It is cross-platform: the
 // ALSA (Linux) and WASAPI (Windows) backends are selected by build tag, and only
@@ -14,7 +14,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"runtime"
 	"strings"
 	"time"
 
@@ -222,17 +221,15 @@ func record(cfg capture.Config, dur time.Duration, out string) error {
 			totalFrames, audioSec, wall.Seconds(), audioSec/wall.Seconds())
 		// With the frames lost to overruns added, the total should match wall time
 		// again, short of what is still in the buffer, of what LostFrames can miss and
-		// of an overrun that no Read has met yet, such as a pause that ran past -t.
-		// After a system suspend it is higher: LostFrames includes the suspended time
+		// of an overrun that no Read has met yet, such as a pause that ran past -t. After
+		// a system suspend it is higher on Linux: LostFrames includes the suspended time
 		// and wall does not.
-		if runtime.GOOS == "linux" { // LostFrames and QueuedFrames are always 0 elsewhere
-			lost := s.LostFrames()
-			accounted := float64(totalFrames+int64(lost)) / float64(n.Rate)
-			fmt.Fprintf(os.Stderr, "lost: %d frames in %d xruns; delivered + lost = %.3fs (%+.1f ms against wall, which leaves out suspends)\n",
-				lost, s.Xruns(), accounted, 1000*(accounted-wall.Seconds()))
-			fmt.Fprintf(os.Stderr, "queue: at most %d frames (%.1f ms) left in the buffer when a Read returned\n",
-				maxQueued, 1000*float64(maxQueued)/float64(n.Rate))
-		}
+		lost := s.LostFrames()
+		accounted := float64(totalFrames+int64(lost)) / float64(n.Rate)
+		fmt.Fprintf(os.Stderr, "lost: %d frames in %d xruns; delivered + lost = %.3fs (%+.1f ms against wall)\n",
+			lost, s.Xruns(), accounted, 1000*(accounted-wall.Seconds()))
+		fmt.Fprintf(os.Stderr, "queue: at most %d frames (%.1f ms) captured behind what a Read returned\n",
+			maxQueued, 1000*float64(maxQueued)/float64(n.Rate))
 	}
 	return nil
 }

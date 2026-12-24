@@ -74,8 +74,8 @@ type Client struct {
 	longestWait time.Duration // the most that Read waits between two polls
 	lastPacket  time.Time     // when GetBuffer last returned new frames, or Start
 	// carryBuf retains whole-frame overflow from a packet larger than the caller's
-	// buffer; the still-unread bytes are carryBuf[carryOff:]. It is reset with
-	// carryBuf[:0] (not resliced past carryOff) so a fresh overflow appends into
+	// buffer; the still-unread bytes are carryBuf[carryOff:]. The next overflow is
+	// written from carryBuf[:0] (not resliced past carryOff), so it goes into
 	// the retained capacity instead of allocating, which makes Read amortized zero-alloc
 	// even when the caller under-sizes its buffer (only the first overflow, and any
 	// growth past the retained capacity, allocates).
@@ -86,7 +86,10 @@ type Client struct {
 	nextPos  uint64  // monotonic high-water mark of delivered device frames, for overlap/gap detection
 	havePos  bool    // whether nextPos has been seeded by the first packet
 	posLive  bool    // whether devicePosition has demonstrated a forward advance (arms overlap-skip)
-	lastHR   hresult // what the last GetBuffer returned, for stallError
+	lastHR   hresult // what the last GetBuffer returned
+
+	loss   lossClock // losses the device position does not show (used by Read only)
+	queued int64     // see Queued (used by Read only)
 
 	// getPacketFn/releaseFn are the IAudioCaptureClient seam fill() drives, and
 	// stateFn is IMMDevice::GetState; production wires the real calls, tests
@@ -515,16 +518,17 @@ func (c *Client) Start() error {
 }
 
 // Read fills buf with whole interleaved frames and returns the number of frames
-// read plus whether audio is missing before them (which the caller counts as an
-// xrun). It blocks until at least one frame is available. It returns ErrClosed
-// when Close is called (unblocking a parked Read), an error that wraps
-// ErrDeviceGone when the endpoint is invalidated, or when no frame arrives and it is
-// no longer active, and one that wraps ErrStalled after stallBound without a frame.
-// buf must be a whole number of frames.
-func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
+// read and how many were lost and not reported yet (which the caller counts as an
+// xrun): before the first of them, or behind the rest of a packet that they begin
+// with. It blocks until at least one frame is available. It returns ErrClosed when
+// Close is called (unblocking a parked Read), an error that wraps ErrDeviceGone when
+// the endpoint is invalidated, or when no frame arrives and it is no longer active,
+// and one that wraps ErrStalled after stallBound without a frame. buf must be a whole
+// number of frames.
+func (c *Client) Read(buf []byte) (frames int, lost int64, err error) {
 	frameBytes := c.neg.blockAlign()
 	if frameBytes == 0 || len(buf) < frameBytes {
-		return 0, false, nil
+		return 0, 0, nil
 	}
 	// Read returns with the first frame, so the time without one starts here.
 	var idle time.Duration
@@ -533,9 +537,9 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
-			return 0, false, ErrClosed
+			return 0, 0, ErrClosed
 		}
-		n, disc, err := c.fill(buf)
+		n, lost, err := c.fill(buf)
 		if n == 0 && err == nil && idle >= silenceStep {
 			err = c.checkActive()
 		}
@@ -546,11 +550,13 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 		c.mu.Unlock()
 		switch {
 		case err != nil:
-			return 0, false, err
+			return 0, 0, err
 		case n > 0:
-			return n, disc, nil
+			carried := (len(c.carryBuf) - c.carryOff) / frameBytes
+			c.queued = c.loss.queued(time.Now(), c.neg) + int64(carried)
+			return n, lost, nil
 		case idle >= stallBound:
-			return 0, false, c.stallError()
+			return 0, 0, c.stallError()
 		}
 
 		if c.timer == nil {
@@ -561,7 +567,7 @@ func (c *Client) Read(buf []byte) (frames int, discontinuity bool, err error) {
 		select {
 		case <-c.timer.C:
 		case <-c.closing:
-			return 0, false, ErrClosed
+			return 0, 0, ErrClosed
 		}
 		// A round that took longer than silenceStep was a system suspend or a paused
 		// process, not a silent device, so it counts as one step.
@@ -605,8 +611,18 @@ func (c *Client) stallError() error {
 	return ErrStalled
 }
 
-// fill serves any carry-over, then reads exactly ONE GetBuffer packet into buf.
-// It does not block and the caller holds c.mu.
+// Queued estimates the captured frames that the last Read which returned any left
+// behind: queued in the driver, or the rest of a packet larger than its buf. Lost ones that
+// are not reported yet and lie behind what it returned are among them. It belongs to the
+// goroutine that calls Read.
+func (c *Client) Queued() int64 { return c.queued }
+
+// fill copies what is left of the last packet into buf, and when that does not fill it,
+// reads exactly ONE GetBuffer packet behind it. It does not block and the caller holds
+// c.mu. lost is the audio missing before that packet, so before the first frame in buf or
+// behind the rest of the last packet: with the rest alone, a caller that does one Read per
+// tick would fall behind, and lose more. A loss that only the clock shows is reported some
+// packets later (see lossClock).
 //
 // A packet holds one period, or on usbaudio.sys, and after an overflow on other
 // drivers too, everything the driver has, up to the whole buffer. fill uses the
@@ -614,40 +630,36 @@ func (c *Client) stallError() error {
 // seen in event-driven mode) hand out a buffer again that was already delivered: a
 // packet behind the expected position is an overlap whose already-delivered prefix
 // is skipped, and a packet ahead is a gap (the device dropped frames on an overrun)
-// reported as a discontinuity. This keeps delivered frames equal to the device's own
-// advance on every driver.
-func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
+// whose length is returned as lost. This keeps delivered plus lost frames equal to the
+// device's own advance on every driver. lossClock adds the losses that the position
+// does not show. The DATA_DISCONTINUITY flag is not used: some drivers set it on every
+// packet, and usbaudio.sys sets it when nothing is missing and not after a loss.
+func (c *Client) fill(buf []byte) (frames int, lost int64, err error) {
 	frameBytes := c.neg.blockAlign()
-	whole := (len(buf) / frameBytes) * frameBytes
-	n := 0
-
-	if c.carryOff < len(c.carryBuf) {
-		m := copy(buf[:whole], c.carryBuf[c.carryOff:])
-		c.carryOff += m
-		n += m
-		if c.carryOff >= len(c.carryBuf) {
-			// Fully drained: reset to length 0 (keeping capacity) so the next
-			// overflow append reuses this backing array rather than allocating.
-			c.carryBuf = c.carryBuf[:0]
-			c.carryOff = 0
-		}
-		if n == whole {
-			return n / frameBytes, false, nil
-		}
+	buf = buf[:len(buf)/frameBytes*frameBytes]
+	n := copy(buf, c.carryBuf[c.carryOff:])
+	c.carryOff += n
+	if n == len(buf) {
+		return n / frameBytes, 0, nil
 	}
 
+	asked := time.Now()
 	pkt, hr := c.getPacketFn()
 	c.lastHR = hr
 	switch {
-	case hr == hrBufferEmpty || hr == hrBufferError:
+	case hr == hrBufferEmpty:
+		c.loss.noteEmpty(asked, c.neg)
+		return n / frameBytes, 0, nil
+	case hr == hrBufferError, hr.failed() && n > 0:
 		// BUFFER_ERROR is exclusive mode's "no packet was available, wait for the
-		// next pass"; Read bounds how long that can go on.
-		return n / frameBytes, false, nil
+		// next pass"; Read bounds how long that can go on. Any other failure comes
+		// again at the next call, after the rest of the last packet.
+		return n / frameBytes, 0, nil
 	case hr.failed():
-		return n / frameBytes, false, &hresultError{Op: opGetBuffer, HR: hr}
+		return 0, 0, &hresultError{Op: opGetBuffer, HR: hr}
 	case pkt.frames == 0:
 		c.releaseFn(0)
-		return n / frameBytes, false, nil
+		return n / frameBytes, 0, nil
 	}
 	c.diag.record(pkt.devPos, pkt.frames, pkt.flags)
 
@@ -664,18 +676,13 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 	if pkt.devPos > c.firstPos {
 		c.posLive = true
 	}
-	// The DATA_DISCONTINUITY flag counts only while there is no live position to
-	// go by, because some drivers set it on every packet. It is undefined on the
-	// first packet after Start.
-	disc, skip := false, uint32(0)
+	skip := uint32(0)
 	switch {
-	case !c.havePos: // first packet: nothing to compare it with
-	case !c.posLive:
-		disc = pkt.flags&bufferFlagsDataDiscontinuity != 0
+	case !c.posLive: // first packet, or no position to go by
 	case pkt.devPos < c.nextPos: // overlap: skip frames already delivered
 		skip = uint32(min(c.nextPos-pkt.devPos, uint64(pkt.frames)))
-	case pkt.devPos > c.nextPos: // gap: device dropped frames (overrun)
-		disc = true
+	default: // gap, if any: device dropped frames (overrun)
+		lost = int64(pkt.devPos - c.nextPos)
 	}
 	// nextPos is a monotonic high-water mark; never let a re-presented earlier
 	// packet rewind it, which would re-admit already-delivered frames as a fresh
@@ -687,33 +694,27 @@ func (c *Client) fill(buf []byte) (frames int, discontinuity bool, err error) {
 
 	if use := pkt.frames - skip; use > 0 {
 		c.lastPacket = time.Now()
-		off := int(skip) * frameBytes
+		lost += c.loss.notePacket(asked, c.lastPacket, int64(pkt.frames), int64(use)+lost, c.neg)
+		room := buf[n:]
 		pktBytes := int(use) * frameBytes
-		copied := min(pktBytes, whole-n)
+		m := min(pktBytes, len(room))
+		// What does not fit is kept for the next Read. carryBuf is drained here, so
+		// writing into carryBuf[:0] reuses its retained capacity instead of allocating.
+		c.carryOff = 0
 		if pkt.flags&bufferFlagsSilent != 0 || pkt.data == nil {
 			// SILENT: packet memory is undefined; deliver zeros.
-			clear(buf[n : n+copied])
+			clear(room[:m])
+			c.carryBuf = slices.Grow(c.carryBuf[:0], pktBytes-m)[:pktBytes-m]
+			clear(c.carryBuf)
 		} else {
-			copy(buf[n:n+copied], pkt.data[off:off+pktBytes])
+			data := pkt.data[int(skip)*frameBytes:][:pktBytes]
+			copy(room, data[:m])
+			c.carryBuf = append(c.carryBuf[:0], data[m:]...)
 		}
-		if copied < pktBytes {
-			// Overflow beyond the caller's buffer: keep the remainder for the next
-			// Read (SILENT contributes zeros). carryBuf is empty here (any prior
-			// carry was fully drained above), so these appends into carryBuf[:0]
-			// reuse its retained capacity instead of allocating.
-			c.carryOff = 0
-			if pkt.flags&bufferFlagsSilent != 0 || pkt.data == nil {
-				need := pktBytes - copied
-				c.carryBuf = slices.Grow(c.carryBuf[:0], need)[:need]
-				clear(c.carryBuf)
-			} else {
-				c.carryBuf = append(c.carryBuf[:0], pkt.data[off+copied:off+pktBytes]...)
-			}
-		}
-		n += copied
+		n += m
 	}
 	c.releaseFn(pkt.frames)
-	return n / frameBytes, disc, nil
+	return n / frameBytes, lost, nil
 }
 
 // opGetBuffer names the call in the errors fill and stallError build.

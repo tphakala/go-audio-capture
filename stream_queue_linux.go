@@ -6,28 +6,6 @@ package capture
 // ppm, the allowance for a device crystal that runs slower than the host's.
 const queueCreep = 1000
 
-// QueuedFrames returns an estimate of the frames the device had captured that the
-// last successful Read left in the buffer when it returned. The first frame that
-// Read returned was captured n + QueuedFrames() frames at the negotiated rate
-// before Read returned, so a caller that notes the time right after Read returns
-// can date what it read. It is 0 while the caller keeps up, and counts a backlog
-// down as the caller drains it. Like LostFrames it may be called from any
-// goroutine, and it reports the last Read that returned frames. It works on Linux
-// only: on Windows it returns 0.
-//
-// The number is inferred from the times Reads return, because the kernel reports
-// the buffer level only to a query that can itself stop a full stream; it is taken
-// from the kernel at the first Read, after each recovery, and about once a second. It
-// can be off by a period, the step in which some drivers report their position, and by
-// the best wake-up latency. A pause longer than the buffer reads as the buffer. When
-// the device stops delivering without an error yet, that time reads as queued until the
-// stream recovers or is measured again after delivery goes on. Time the system spends
-// suspended is not counted, so the frames of a Read that a suspend interrupted, and on
-// a device that resumes in place the audio still in the buffer, were captured before
-// the suspend and their dates come out late by the length of the suspend. The time from
-// the microphone to the buffer is not included.
-func (s *Stream) QueuedFrames() int { return int(s.queued.Load()) }
-
 // noteQueue updates the queue estimate after a successful ReadI that returned n
 // frames at returned (CLOCK_MONOTONIC_RAW).
 //

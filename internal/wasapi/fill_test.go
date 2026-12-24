@@ -26,7 +26,7 @@ func fillClient(channels, bits int, pkts []capturePacket) (*Client, *fakeCapture
 	fc := &fakeCapture{pkts: pkts}
 	c := &Client{neg: Negotiated{Channels: channels, Bits: bits}}
 	c.getPacketFn = func() (capturePacket, hresult) {
-		if fc.hr != sOK && fc.i == fc.hrAt {
+		if fc.hr != sOK && fc.i >= fc.hrAt {
 			fc.i++
 			return capturePacket{}, fc.hr
 		}
@@ -37,7 +37,10 @@ func fillClient(channels, bits int, pkts []capturePacket) (*Client, *fakeCapture
 		fc.i++
 		return p, sOK
 	}
-	c.releaseFn = func(frames uint32) { fc.released = append(fc.released, frames) }
+	c.releaseFn = func(frames uint32) {
+		clear(fc.pkts[fc.i-1].data) // the driver has its memory back
+		fc.released = append(fc.released, frames)
+	}
 	return c, fc
 }
 
@@ -64,9 +67,9 @@ func pcm16seq(frames int, base byte) []byte {
 func TestFillDeliversWholePacket(t *testing.T) {
 	c, fc := fillClient(1, 16, []capturePacket{{data: pcm16(4, 0xAA), frames: 4, devPos: 0}})
 	buf := make([]byte, 4*2)
-	n, disc, err := c.fill(buf)
-	if err != nil || disc || n != 4 {
-		t.Fatalf("fill = (%d, %v, %v), want (4, false, nil)", n, disc, err)
+	n, lost, err := c.fill(buf)
+	if err != nil || lost != 0 || n != 4 {
+		t.Fatalf("fill = (%d, %d, %v), want (4, 0, nil)", n, lost, err)
 	}
 	if !bytes.Equal(buf, pcm16(4, 0xAA)) {
 		t.Errorf("buf = %v, want 4 frames of 0xAA", buf)
@@ -125,18 +128,19 @@ func TestFillWholePacketOverlapDeliversNothing(t *testing.T) {
 
 // TestFillDevPosAlwaysZeroDeliversAll covers a driver that never advances
 // devicePosition (constant 0): its packets must not be dropped as false overlaps, not
-// even after one that is longer, as a late reader gets.
+// even after one that is longer, as a late reader gets. Nor does its DATA_DISCONTINUITY
+// flag count as a loss: usbaudio.sys sets it when nothing is missing.
 func TestFillDevPosAlwaysZeroDeliversAll(t *testing.T) {
 	c, _ := fillClient(1, 16, []capturePacket{
 		{data: pcm16(3, 0x01), frames: 3, devPos: 0},
 		{data: pcm16(6, 0x02), frames: 6, devPos: 0},
-		{data: pcm16(3, 0x03), frames: 3, devPos: 0},
+		{data: pcm16(3, 0x03), frames: 3, devPos: 0, flags: bufferFlagsDataDiscontinuity},
 	})
 	total := 0
 	for range 3 {
-		n, disc, err := c.fill(make([]byte, 6*2))
-		if err != nil || disc {
-			t.Fatalf("fill = (_, %v, %v), want no disc/err", disc, err)
+		n, lost, err := c.fill(make([]byte, 6*2))
+		if err != nil || lost != 0 {
+			t.Fatalf("fill = (_, %d, %v), want no loss or error", lost, err)
 		}
 		total += n
 	}
@@ -165,7 +169,7 @@ func TestFillFragmentedRepresentationNoDuplicate(t *testing.T) {
 	}
 }
 
-func TestFillForwardGapIsDiscontinuity(t *testing.T) {
+func TestFillForwardGapIsLost(t *testing.T) {
 	c, _ := fillClient(1, 16, []capturePacket{
 		{data: pcm16(4, 0x11), frames: 4, devPos: 0},  // 0..4
 		{data: pcm16(4, 0x22), frames: 4, devPos: 4},  // 4..8: advance, arms posLive
@@ -173,41 +177,12 @@ func TestFillForwardGapIsDiscontinuity(t *testing.T) {
 	})
 	_, _, _ = c.fill(make([]byte, 4*2))
 	_, _, _ = c.fill(make([]byte, 4*2))
-	n, disc, _ := c.fill(make([]byte, 4*2))
-	if !disc {
-		t.Error("forward devicePosition jump should report a discontinuity")
+	n, lost, _ := c.fill(make([]byte, 4*2))
+	if lost != 12 {
+		t.Errorf("lost = %d, want the 12 frames the position jumped by", lost)
 	}
 	if n != 4 {
 		t.Errorf("gap packet delivered %d frames, want 4 (new data still delivered)", n)
-	}
-}
-
-// TestFillDataDiscontinuityFlag pins when the DATA_DISCONTINUITY flag counts:
-// never on the first packet, and otherwise only while the device position is not
-// live. Some drivers set the flag on every packet.
-func TestFillDataDiscontinuityFlag(t *testing.T) {
-	const flag = bufferFlagsDataDiscontinuity
-	tests := []struct {
-		name string
-		pkts []capturePacket
-		want []bool
-	}{
-		{"set on every packet, position live", []capturePacket{
-			{frames: 4, devPos: 0, flags: flag}, {frames: 4, devPos: 4, flags: flag}, {frames: 4, devPos: 8, flags: flag},
-		}, []bool{false, false, false}},
-		{"set on a later packet, position constant", []capturePacket{
-			{frames: 4}, {frames: 4}, {frames: 4, flags: flag},
-		}, []bool{false, false, true}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c, _ := fillClient(1, 16, tt.pkts)
-			for i, want := range tt.want {
-				if n, disc, err := c.fill(make([]byte, 4*2)); n != 4 || disc != want || err != nil {
-					t.Errorf("packet %d: fill = (%d, %v, %v), want (4, %v, nil)", i, n, disc, err, want)
-				}
-			}
-		})
 	}
 }
 
@@ -221,26 +196,101 @@ func TestFillGetPacketError(t *testing.T) {
 	}
 }
 
-// TestFillBufferErrorKeepsCarry pins that a BUFFER_ERROR met after carried frames
-// were copied out returns those frames: it only means that no packet is ready.
-func TestFillBufferErrorKeepsCarry(t *testing.T) {
-	c, fc := fillClient(1, 16, []capturePacket{{data: pcm16seq(4, 0x10), frames: 4}})
-	fc.hr, fc.hrAt = hrBufferError, 1
-	if n, _, err := c.fill(make([]byte, 3*2)); n != 3 || err != nil {
-		t.Fatalf("first fill = (%d, %v), want (3, nil)", n, err)
+// TestFillRestAndNextPacket reads packets of 4 and 5 frames in pieces of 3. The next packet
+// goes behind the rest of the last one, also when audio is missing between the two: a caller
+// that does one Read per tick would fall behind with less.
+func TestFillRestAndNextPacket(t *testing.T) {
+	c, fc := fillClient(1, 16, []capturePacket{
+		{data: pcm16seq(4, 0x10), frames: 4, devPos: 0},
+		{data: pcm16seq(4, 0x18), frames: 4, devPos: 4},
+		{data: pcm16seq(5, 0x20), frames: 5, devPos: 13}, // 5 frames lost before it
+	})
+	fc.hr, fc.hrAt = hrDeviceInvalidated, 3
+	got := make([]byte, 0, 13*2)
+	for i, want := range []struct {
+		n    int
+		lost int64
+	}{{3, 0}, {3, 0}, {3, 5}, {3, 0}, {1, 0}} {
+		buf := make([]byte, 3*2+1) // the odd byte holds no frame
+		n, lost, err := c.fill(buf)
+		if n != want.n || lost != want.lost || err != nil {
+			t.Errorf("fill %d = (%d, %d, %v), want (%d, %d, nil)", i, n, lost, err, want.n, want.lost)
+		}
+		got = append(got, buf[:n*2]...)
 	}
-	if n, _, err := c.fill(make([]byte, 3*2)); n != 1 || err != nil {
-		t.Errorf("fill with one carried frame and BUFFER_ERROR = (%d, %v), want (1, nil)", n, err)
+	if want := slices.Concat(pcm16seq(4, 0x10), pcm16seq(4, 0x18), pcm16seq(5, 0x20)); !bytes.Equal(got, want) {
+		t.Errorf("delivered %v, want %v", got, want)
+	}
+	if _, _, err := c.fill(make([]byte, 3*2)); !errors.Is(err, ErrDeviceGone) {
+		t.Errorf("last fill = %v, want ErrDeviceGone", err)
+	}
+}
+
+// TestFillKeepsTheRest has the rest of a packet and then a GetBuffer that yields nothing
+// new, or silence. The rest must come unharmed.
+func TestFillKeepsTheRest(t *testing.T) {
+	rest, zeros := pcm16seq(4, 0x10)[3*2:], make([]byte, 2*2)
+	for _, tt := range []struct {
+		name string
+		hr   hresult
+		pkt  capturePacket
+		want []byte
+	}{
+		{"BUFFER_EMPTY", hrBufferEmpty, capturePacket{}, rest},
+		{"BUFFER_ERROR", hrBufferError, capturePacket{}, rest},
+		{"failure", hrDeviceInvalidated, capturePacket{}, rest},
+		{"no frames", sOK, capturePacket{devPos: 4}, rest},
+		{"old frames only", sOK, capturePacket{data: pcm16(2, 9), frames: 2, devPos: 2}, rest},
+		{"silence", sOK, capturePacket{data: pcm16(4, 9), frames: 4, devPos: 4, flags: bufferFlagsSilent}, slices.Concat(rest, zeros)},
+	} {
+		c, fc := fillClient(1, 16, []capturePacket{{data: pcm16seq(4, 0x10), frames: 4, devPos: 0}, tt.pkt})
+		fc.hr, fc.hrAt = tt.hr, 1
+		if n, _, err := c.fill(make([]byte, 3*2)); n != 3 || err != nil {
+			t.Fatalf("%s: first fill = %d, %v, want 3 frames", tt.name, n, err)
+		}
+		buf := bytes.Repeat([]byte{0xee}, 3*2)
+		n, lost, err := c.fill(buf)
+		if !bytes.Equal(buf[:n*2], tt.want) || lost != 0 || err != nil {
+			t.Errorf("%s behind the rest: fill = %v, %d lost, %v, want %v", tt.name, buf[:n*2], lost, err, tt.want)
+		}
+	}
+}
+
+// TestFillForgetsTheRest has a packet that fits behind the rest of the last one as a whole.
+// Neither may come again.
+func TestFillForgetsTheRest(t *testing.T) {
+	c, _ := fillClient(1, 16, []capturePacket{
+		{data: pcm16seq(4, 0x10), frames: 4, devPos: 0}, {data: pcm16seq(2, 0x14), frames: 2, devPos: 4},
+	})
+	all := pcm16seq(6, 0x10)
+	for i, want := range [][]byte{all[:3*2], all[3*2:], {}} {
+		buf := make([]byte, 3*2)
+		if n, _, err := c.fill(buf); !bytes.Equal(buf[:n*2], want) || err != nil {
+			t.Errorf("fill %d = %v, %v, want %v", i, buf[:n*2], err, want)
+		}
+	}
+}
+
+// TestFillIgnoresTheDiscontinuityFlag has a driver that sets the flag on every packet.
+func TestFillIgnoresTheDiscontinuityFlag(t *testing.T) {
+	const flag = bufferFlagsDataDiscontinuity
+	c, _ := fillClient(1, 16, []capturePacket{
+		{frames: 4, devPos: 0, flags: flag}, {frames: 4, devPos: 4, flags: flag}, {frames: 4, devPos: 8, flags: flag},
+	})
+	for i := range 3 {
+		if n, lost, err := c.fill(make([]byte, 4*2)); n != 4 || lost != 0 || err != nil {
+			t.Errorf("packet %d: fill = (%d, %d, %v), want (4, 0, nil)", i, n, lost, err)
+		}
 	}
 }
 
 // TestFillZeroFrameNonEmpty covers a packet of zero frames: nothing
-// delivered, ReleaseBuffer(0) still called, no discontinuity.
+// delivered, ReleaseBuffer(0) still called, no loss.
 func TestFillZeroFrameNonEmpty(t *testing.T) {
 	c, fc := fillClient(1, 16, []capturePacket{{frames: 0, devPos: 0}})
-	n, disc, err := c.fill(make([]byte, 4*2))
-	if n != 0 || disc || err != nil {
-		t.Errorf("fill = (%d, %v, %v), want (0, false, nil)", n, disc, err)
+	n, lost, err := c.fill(make([]byte, 4*2))
+	if n != 0 || lost != 0 || err != nil {
+		t.Errorf("fill = (%d, %d, %v), want (0, 0, nil)", n, lost, err)
 	}
 	if !slices.Equal(fc.released, []uint32{0}) {
 		t.Errorf("releaseFn calls = %v, want [0] (zero-frame packet still released)", fc.released)
@@ -263,14 +313,9 @@ func TestFillCarriesOverflow(t *testing.T) {
 	}
 }
 
-// TestFillCarrySpansManyReads drains ONE packet across several under-sized reads,
-// exercising the partial-drain path where carryOff advances to an intermediate
-// value (0 < carryOff < len(carryBuf)) and fill early-returns WITHOUT resetting,
-// the distinct bookkeeping the equal-size carry tests never reach. The whole
-// packet must come back, in order, across the reads.
+// TestFillCarrySpansManyReads drains one packet across several under-sized reads. It must
+// come back whole and in order.
 func TestFillCarrySpansManyReads(t *testing.T) {
-	// A 6-frame packet through 2-frame buffers: 3 reads, carryOff stepping
-	// 0 -> 4 (intermediate, no reset) -> 8 (drains, resets).
 	c, _ := fillClient(1, 16, []capturePacket{{data: pcm16seq(6, 0x10), frames: 6, devPos: 0}})
 	got := make([]byte, 0, 6*2)
 	for i := range 3 {
@@ -304,24 +349,23 @@ func TestFillSilentDeliversZeros(t *testing.T) {
 // TestFillSilentOverflowCarriesZeros covers the SILENT overflow-to-carry branch:
 // a silent packet larger than buf carries a zeroed remainder.
 func TestFillSilentOverflowCarriesZeros(t *testing.T) {
-	c, _ := fillClient(1, 16, []capturePacket{{data: nil, frames: 4, devPos: 0, flags: bufferFlagsSilent}})
-	buf := bytes.Repeat([]byte{0xFF}, 2*2) // room for 2 of the 4 silent frames
-	n, _, _ := c.fill(buf)
-	if n != 2 || !bytes.Equal(buf, make([]byte, 2*2)) {
-		t.Fatalf("silent overflow first fill = %d frames %v, want 2 zeroed frames", n, buf)
-	}
-	buf2 := bytes.Repeat([]byte{0xFF}, 2*2)
-	n, _, _ = c.fill(buf2)
-	if n != 2 || !bytes.Equal(buf2, make([]byte, 2*2)) {
-		t.Fatalf("silent carry fill = %d frames %v, want 2 zeroed frames", n, buf2)
+	c, _ := fillClient(1, 16, []capturePacket{
+		{data: pcm16(4, 0x55), frames: 4, devPos: 0}, // its rest leaves audio in carryBuf
+		{data: nil, frames: 4, devPos: 4, flags: bufferFlagsSilent},
+	})
+	for i, want := range []byte{0x55, 0x55, 0, 0} {
+		buf := bytes.Repeat([]byte{0xFF}, 2*2) // room for 2 of the 4 frames
+		if n, _, err := c.fill(buf); n != 2 || err != nil || !bytes.Equal(buf, pcm16(2, want)) {
+			t.Fatalf("fill %d = %d frames %v, %v, want 2 of %#x", i, n, buf, err, want)
+		}
 	}
 }
 
 func TestFillEmptyPacket(t *testing.T) {
 	c, _ := fillClient(1, 16, nil)
-	n, disc, err := c.fill(make([]byte, 4*2))
-	if n != 0 || disc || err != nil {
-		t.Errorf("empty fill = (%d, %v, %v), want (0, false, nil)", n, disc, err)
+	n, lost, err := c.fill(make([]byte, 4*2))
+	if n != 0 || lost != 0 || err != nil {
+		t.Errorf("empty fill = (%d, %d, %v), want (0, 0, nil)", n, lost, err)
 	}
 }
 
